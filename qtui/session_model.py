@@ -189,6 +189,14 @@ def auto_name(c: dict, zone=True) -> str:
     elif t in ("height", "precise_y"):
         y = _yr(p, -64, 320, bool(p.get("invert")))
         name = (("Exact " if t == "precise_y" else "Approx ") + y) if y else type_name(t)
+    elif t == "ravine":                              # (08/12)
+        op = p.get("mode", "open") != "any"
+        if op:
+            bits.append("open")
+        for k, w in (("min_len", "long"), ("min_depth", "deep" if op else "tall"), ("min_width", "wide")):
+            v = int(p.get(k, 0) or 0)
+            if v:
+                bits.append(f"≥ {v} {w}")
     elif t in ("dungeon", "lava_lake"):
         y = _yr(p, 0, 255)
         if variant in labels:

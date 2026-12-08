@@ -102,6 +102,7 @@
 #define CTYPE_SPAWN_FEATURE       22   /* (09/10) 1.16 fallback spawn: dungeon / lava lake */
 #define CTYPE_FEATURE116          23   /* (10/10) 1.16 dungeons / lava lakes in an area */
 #define CTYPE_ELYTRA_SPAWN        24   /* (24/10) an End ship elytra teleported to the End spawn */
+#define CTYPE_RAVINE              25   /* (08/12) ravines (canyon carver), ravine.inc.c */
 
 #define VARIANT_NONE          0
 #define VARIANT_ABANDONED     1
@@ -209,6 +210,12 @@ typedef struct {
      * cubiomes-viewer start-piece table (g_start_pieces, Condition::varstart) */
     uint32_t var_start_lo;
     uint32_t var_start_hi;
+
+    /* (08/12) CTYPE_RAVINE: 0 any ravine, 1 open to the sky; minimum length / depth / width (blocks) */
+    int32_t  rav_mode;
+    int32_t  rav_len;
+    int32_t  rav_depth;
+    int32_t  rav_width;
 } SsaCond;
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -849,8 +856,24 @@ typedef int (*cv_top_fn)(void *, int, int);
 typedef int (*cv_chunk_fn)(void *, int, int, const int *, int, uint8_t *, int);
 static cv_alloc_fn TF_ALLOC = NULL;
 static cv_init_fn  TF_INIT = NULL;
+/* (09/12) Large Biomes: the climate's _large noises shape the terrain. The world type of a terrain call: the
+   thread's (set where an SsaEnv starts, or by the Python callers; -1: none) else SSA's setting (process) */
+typedef int (*cv_init_large_fn)(void *, int, uint64_t, int);
+static cv_init_large_fn TF_INIT_L = NULL;
+static int TF_LARGE_G = 0;
+static __thread int TF_LARGE_T = -1;
+EXPORT void ssa_set_terrain_init_large(void *f) { TF_INIT_L = (cv_init_large_fn)f; }
+EXPORT void ssa_tf_set_large(int on) { TF_LARGE_G = on != 0; }
+EXPORT void ssa_tf_set_large_thread(int on) { TF_LARGE_T = on < 0 ? -1 : on != 0; }
+static inline int tf_large(void) { return TF_LARGE_T >= 0 ? TF_LARGE_T : TF_LARGE_G; }
 static cv_top_fn   TF_SURF = NULL, TF_SOLID = NULL;
 static cv_chunk_fn TF_CHUNK = NULL;
+typedef int (*cv_both_fn)(void *, int, int, uint8_t *, uint8_t *);
+static cv_both_fn TF_BOTH = NULL;               /* (08/12) a chunk before and after the carvers (ravines) */
+EXPORT void ssa_set_terrain_both(void *both) { TF_BOTH = (cv_both_fn)both; }
+typedef int (*cv_bands_fn)(void *, int, int, const int *, int, uint8_t *, int, uint64_t);
+static cv_bands_fn TF_BANDS = NULL;             /* (09/12) the 8-block layers asked only (ravines) */
+EXPORT void ssa_set_terrain_bands(void *bands) { TF_BANDS = (cv_bands_fn)bands; }
 
 EXPORT void ssa_set_terrain_fns(void *alloc, void *init, void *surf, void *solid, void *chunk)
 {
@@ -861,13 +884,13 @@ EXPORT void ssa_set_terrain_fns(void *alloc, void *init, void *surf, void *solid
 
 /* 1.18+ chunks of the terrain library (codes 0 solid, 1 air, 2 water, 3 lava;
    [((y + 64) * 16 + z) * 16 + x]), a few per thread */
-static __thread struct { int ok, mc, cx, cz; uint64_t seed; uint8_t *b; } TF_C[6];
+static __thread struct { int ok, mc, cx, cz, large; uint64_t seed; uint8_t *b; } TF_C[6];
 static __thread int TF_NEXT;
 
 static const uint8_t *tf_chunk(void *ctx, int mc, uint64_t seed, int cx, int cz)
 {
     for (int i = 0; i < 6; i++)
-        if (TF_C[i].ok && TF_C[i].mc == mc && TF_C[i].seed == seed &&
+        if (TF_C[i].ok && TF_C[i].mc == mc && TF_C[i].seed == seed && TF_C[i].large == tf_large() &&
             TF_C[i].cx == cx && TF_C[i].cz == cz) return TF_C[i].b;
     int k = TF_NEXT++ % 6;
     if (!TF_C[k].b && !(TF_C[k].b = (uint8_t *)malloc(384 * 256))) return NULL;
@@ -875,6 +898,7 @@ static const uint8_t *tf_chunk(void *ctx, int mc, uint64_t seed, int cx, int cz)
     int dummy = 0;
     if (TF_CHUNK(ctx, cx, cz, &dummy, 0, TF_C[k].b, 0) < 0) return NULL;
     TF_C[k].ok = 1; TF_C[k].mc = mc; TF_C[k].seed = seed; TF_C[k].cx = cx; TF_C[k].cz = cz;
+    TF_C[k].large = tf_large();
     return TF_C[k].b;
 }
 
@@ -890,15 +914,17 @@ static int tf_get(void *ctx, int mc, uint64_t seed, int x, int y, int z)
 
 static __thread void *TF_CTX = NULL;
 static __thread uint64_t TF_SEED;
-static __thread int TF_MC = -1;
+static __thread int TF_MC = -1, TF_LG = 0;
 
 static void *tf_ctx(int mc, uint64_t seed)
 {
     if (!TF_ALLOC || !TF_INIT || !TF_SURF || !TF_SOLID || !TF_CHUNK) return NULL;
     if (!TF_CTX) { TF_CTX = TF_ALLOC(); if (!TF_CTX) return NULL; TF_MC = -1; }
-    if (TF_MC != mc || TF_SEED != seed) {
-        if (!TF_INIT(TF_CTX, mc, seed)) { TF_MC = -1; return NULL; }
-        TF_MC = mc; TF_SEED = seed;
+    int lg = tf_large();
+    if (lg && !TF_INIT_L) return NULL;          /* an older terrain library: no Large Biomes terrain */
+    if (TF_MC != mc || TF_SEED != seed || TF_LG != lg) {
+        if (!(TF_INIT_L ? TF_INIT_L(TF_CTX, mc, seed, lg) : TF_INIT(TF_CTX, mc, seed))) { TF_MC = -1; return NULL; }
+        TF_MC = mc; TF_SEED = seed; TF_LG = lg;
     }
     return TF_CTX;
 }
@@ -994,6 +1020,8 @@ EXPORT int ssa_tf_surface(int mc, uint64_t seed, int x, int z)
 }
 
 EXPORT int ssa_tf_ready(void) { return TF_ALLOC && TF_INIT && TF_SURF && TF_SOLID && TF_CHUNK; }
+
+#include "ravine.inc.c"
 
 /* populated 1.16 / 1.17 chunks, a few per thread */
 #define WELL_NC 6
@@ -2573,14 +2601,65 @@ static int eval_condition(SsaEnv *env, const SsaCond *c, int cond_idx,
         return 1; }
 
     case CTYPE_FIRST_STRONGHOLD: {
+        /* (20/11) the REAL first stronghold (biome-snapped by nextStronghold, the one
+         * the map, /locate and the eye filters use). initFirstStronghold alone is
+         * cubiomes-viewer's « first stronghold (inaccurate) » estimate: up to ~120
+         * blocks away, so the area, the result's position and the children were
+         * judged at the wrong place. The estimate stays a quick filter: the real
+         * stronghold is within SH_SNAP blocks of it on each axis (locateBiome
+         * radius 112 at 1:4, then the chunk's (4, 4)). */
+        enum { SH_SNAP = 136 };
         StrongholdIter it;
         Pos p = initFirstStronghold(&it, env->mc, env->seed);
+        int64_t rmax_v = c->rmax > 0 ? (int64_t)(c->rmax-1)*(c->rmax-1) + 1 : 0;
+        int sure_in = 0;
         if (c->rmax > 0) {
-            int64_t dx = p.x - at_x, dz = p.z - at_z;
-            int64_t rmax_v = (int64_t)(c->rmax-1)*(c->rmax-1) + 1;
-            if (dx*dx + dz*dz > rmax_v) return 0;
-        } else if (p.x < x1 || p.x > x2 || p.z < z1 || p.z > z2) {
-            return 0;
+            int64_t ax = llabs((int64_t)p.x - at_x), az = llabs((int64_t)p.z - at_z);
+            int64_t nx = ax > SH_SNAP ? ax - SH_SNAP : 0, nz = az > SH_SNAP ? az - SH_SNAP : 0;
+            if (nx*nx + nz*nz > rmax_v) return 0;               /* even the nearest spot is out */
+            sure_in = (ax + SH_SNAP)*(ax + SH_SNAP) + (az + SH_SNAP)*(az + SH_SNAP) <= rmax_v;
+        } else {
+            if (p.x + SH_SNAP < x1 || p.x - SH_SNAP > x2 || p.z + SH_SNAP < z1 || p.z - SH_SNAP > z2)
+                return 0;
+            sure_in = p.x - SH_SNAP >= x1 && p.x + SH_SNAP <= x2 && p.z - SH_SNAP >= z1 && p.z + SH_SNAP <= z2;
+        }
+        int need_pos = env->explain || c->skip_ref;            /* where it is matters */
+        for (int k = 0; k < n_conds && !need_pos; k++)
+            if (all_conds[k].parent_idx == c->cond_idx && all_conds[k].cond_idx != c->cond_idx)
+                need_pos = 1;
+        if (need_pos && !env->explain) {
+            /* (20/11) the exact position costs a biome search (1.18+: ~3 ms). First a
+             * necessary test of its structure children at the ESTIMATE, their area
+             * widened by SH_SNAP: a structure near the real stronghold is near the
+             * estimate too. Only « at least N » structures (no exclusion): widening
+             * the area can only make them pass more. */
+            for (int k = 0; k < n_conds; k++) {
+                const SsaCond *ch = &all_conds[k];
+                if (ch->parent_idx != c->cond_idx || ch->cond_idx == c->cond_idx) continue;
+                if (ch->ctype != CTYPE_STRUCTURE_OW && ch->ctype != CTYPE_MINESHAFT) continue;
+                if (ch->exclude || ch->min_count < 1) continue;
+                SsaCond wide = *ch;
+                if (wide.rmax > 0) {
+                    wide.rmax += SH_SNAP * 1415 / 1000 + 2;
+                } else {
+                    wide.x1 -= SH_SNAP; wide.z1 -= SH_SNAP;
+                    wide.x2 += SH_SNAP; wide.z2 += SH_SNAP;
+                }
+                wide.skip_ref = 0;
+                if (!eval_condition(env, &wide, wide.cond_idx, p.x, p.z, all_conds, n_conds, caches))
+                    return 0;
+            }
+        }
+        if (!sure_in || need_pos) {
+            env_set_dim(env, DIM_OVERWORLD);
+            if (nextStronghold(&it, &env->g) >= 0 && (it.pos.x || it.pos.z))
+                p = it.pos;
+            if (c->rmax > 0) {
+                int64_t dx = p.x - at_x, dz = p.z - at_z;
+                if (dx*dx + dz*dz > rmax_v) return 0;
+            } else if (p.x < x1 || p.x > x2 || p.z < z1 || p.z > z2) {
+                return 0;
+            }
         }
         if (c->skip_ref && p.x == at_x && p.z == at_z) return 0;   /* CV skipref */
         env_push(env, cond_idx, p.x, p.z);
@@ -2670,6 +2749,26 @@ static int eval_condition(SsaEnv *env, const SsaCond *c, int cond_idx,
         /* (10/10 ter) its Y goes with its position (the children's height link) */
         if (min_count == 1) env_push_y(env, cond_idx, fb[0].x, fb[0].y, fb[0].z);
         else env_push_y(env, cond_idx, (int32_t)(xs / m), (int32_t)(ys / m), (int32_t)(zs / m));
+        return 1; }
+
+    case CTYPE_RAVINE: {                         /* (08/12) ravines, ravine.inc.c */
+        int min_count = c->min_count <= 0 ? 1 : c->min_count;
+        int exclude = c->exclude;
+        SsaRavine rb[64];
+        int n = rv_collect(env->mc, env->seed, c->rav_mode, c->rav_len, c->rav_depth, c->rav_width,
+                           x1, z1, x2, z2, rmax_sq, at_x, at_z, rb, 64, exclude ? 1 : min_count);
+        if (exclude) {
+            if (n > 0) return 0;
+            env_push(env, cond_idx, cx_def, cz_def);
+            return 1;
+        }
+        if (n < min_count) return 0;
+        int64_t xs = 0, zs = 0;
+        for (int i = 0; i < n; i++) {
+            xs += c->rav_mode ? rb[i].ox : rb[i].cx;
+            zs += c->rav_mode ? rb[i].oz : rb[i].cz;
+        }
+        env_push(env, cond_idx, (int32_t)(xs / n), (int32_t)(zs / n));
         return 1; }
 
     case CTYPE_SLIME: {
@@ -4416,7 +4515,8 @@ static int cond_cost_heuristic(const SsaCond *c) {
         case CTYPE_SLIME:           v = 1; break;
         case CTYPE_SPAWN_FEATURE:   v = 300; break;
         case CTYPE_ELYTRA_SPAWN:    v = 1; break;     /* 48 bits cached, then 1-4 gateways (24/10) */   /* 48 bits first, then the exact terrain (10/10 bis) */
-        case CTYPE_FEATURE116:      v = 50 + 1500 * area_cells(c, 16); break;    /* exact terrain: ~1.5 ms a chunk (10/10 bis) */
+        case CTYPE_FEATURE116:      v = 50 + 1500 * area_cells(c, 16); break;
+        case CTYPE_RAVINE:          v = 2 + area_cells(c, 16) * (c->rav_mode ? 600.0 : 1.5); break;   /* (08/12) */    /* exact terrain: ~1.5 ms a chunk (10/10 bis) */
         case CTYPE_LOGIC_OR:        v = 0.2; break;
         case CTYPE_LOGIC_NOT:       v = 0.2; break;
         case CTYPE_SCALE_TO_NETHER: v = 0.2; break;
@@ -4698,6 +4798,7 @@ static void worker_run(EngineState *st) {
     env.co = st->co;
     env.mc = st->mc;
     env.large = st->large;
+    TF_LARGE_T = env.large ? 1 : 0;                 /* (09/12) this thread's terrain: the search's world type */
     env.current_dim = -2;
     env.gbn_seed = ~0ULL;
     env.gbn_nmax = -999;
@@ -5337,6 +5438,7 @@ EXPORT int ssa_ctype_mineshaft(void)          { return CTYPE_MINESHAFT; }
 EXPORT int ssa_ctype_slime(void)              { return CTYPE_SLIME; }
 EXPORT int ssa_ctype_spawn_feature(void)      { return CTYPE_SPAWN_FEATURE; }
 EXPORT int ssa_ctype_elytra_spawn(void)       { return CTYPE_ELYTRA_SPAWN; }
+EXPORT int ssa_ctype_ravine(void)             { return CTYPE_RAVINE; }
 EXPORT int ssa_ctype_feature116(void)         { return CTYPE_FEATURE116; }
 EXPORT int ssa_ctype_spawn(void)              { return CTYPE_SPAWN; }
 EXPORT int ssa_ctype_biome_filter(void)       { return CTYPE_BIOME_FILTER; }
@@ -5486,7 +5588,7 @@ static int64_t test_seeds_batch_impl(
     env.co = co;
     env.prof = prof;                    /* per-condition stats (NULL = off) */
     env.stop_flag = stop;               /* (18/10) NULL = not stoppable */
-    env.mc = mc; env.large = large;
+    env.mc = mc; env.large = large; TF_LARGE_T = large ? 1 : 0;
     env.current_dim = -2;
     env.gbn_seed = ~0ULL; env.gbn_nmax = -999;
     for (int i = 0; i < NP_MAX; i++)
@@ -5646,7 +5748,7 @@ EXPORT int64_t ssa_test_lows48(
     SsaEnv env;
     memset(&env, 0, sizeof(env));
     env.co = co;
-    env.mc = mc; env.large = large;
+    env.mc = mc; env.large = large; TF_LARGE_T = large ? 1 : 0;
     env.current_dim = -2;
     env.gbn_seed = ~0ULL; env.gbn_nmax = -999;
     for (int i = 0; i < NP_MAX; i++)
@@ -5716,7 +5818,7 @@ EXPORT int ssa_struct_collect_one(const SsaCond *cond, int mc, int large, int64_
     if (!cond) return -1;
     SsaEnv *env = (SsaEnv *)calloc(1, sizeof(SsaEnv));
     if (!env) return -1;
-    env->mc = mc; env->large = large;
+    env->mc = mc; env->large = large; TF_LARGE_T = large ? 1 : 0;
     env->current_dim = -2;
     setupGenerator(&env->g, mc, large ? LARGE_BIOMES : 0);
     env->seed = (uint64_t)seed;
@@ -6321,7 +6423,7 @@ static int eval_single_impl(const SsaCond *conds, int mc, int large, int64_t see
     SsaEnv env;
     memset(&env, 0, sizeof(env));
     env.co = co;
-    env.mc = mc; env.large = large;
+    env.mc = mc; env.large = large; TF_LARGE_T = large ? 1 : 0;
     env.current_dim = -2;
     env.gbn_seed = ~0ULL; env.gbn_nmax = -999;
     for (int i = 0; i < NP_MAX; i++)
@@ -6382,7 +6484,7 @@ static int explain_impl(const SsaCond *conds, int n_conds, int mc, int large, in
     CondCache *caches = (CondCache *)calloc(MAX_CONDS, sizeof(CondCache));
     if (!env || !caches) { free(co); free(env); free(caches); return 0; }
     env->co = co;
-    env->mc = mc; env->large = large;
+    env->mc = mc; env->large = large; TF_LARGE_T = large ? 1 : 0;
     env->current_dim = -2;
     env->gbn_seed = ~0ULL; env->gbn_nmax = -999;
     for (int i = 0; i < NP_MAX; i++)
@@ -6522,7 +6624,7 @@ static int64_t expand_lows_impl(
         SsaEnv env;
         memset(&env, 0, sizeof(env));
         env.co = co;
-        env.mc = mc; env.large = large; env.current_dim = -2;
+        env.mc = mc; env.large = large; env.current_dim = -2; TF_LARGE_T = large ? 1 : 0;
         env.gbn_seed = ~0ULL; env.gbn_nmax = -999;
         for (int i = 0; i < NP_MAX; i++)
             for (int s = 0; s < CLIM_NSLOT; s++) {

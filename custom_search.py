@@ -1091,6 +1091,48 @@ def _c_eval_single(ctx, cond, cond_idx, all_conds, px, pz, want_samples=False):
     return bool(ok), int(out[0]), int(out[1])
 
 
+def ravines_in(raw, mc, seed, params, x1, z1, x2, z2):
+    """(08/12) the ravines of an area that pass the condition's minimums: [(x, z, length, depth, width)]
+    — x, z: the middle of the ravine (open mode: of its open part). None: the library is too old."""
+    import ctypes as ct
+    f = getattr(raw, "ssa_ravines", None)
+    if f is None:
+        return None
+
+    class SsaRavine(ct.Structure):
+        _fields_ = [(n, ct.c_int32) for n in ("sx", "sz", "cx", "cy", "cz", "len")] + \
+                   [("width", ct.c_float), ("height", ct.c_float)] + \
+                   [(n, ct.c_int32) for n in ("open", "open_len", "depth", "owidth", "ox", "oz")]
+    try:
+        if int(raw.ssa_sizeof_ravine()) != ct.sizeof(SsaRavine):
+            return None
+    except Exception:
+        return None
+    if (params or {}).get("mode", "open") == "open":
+        try:
+            import desert_well as _dw
+            _dw.register_terrain(raw)
+        except Exception:
+            pass
+    f.argtypes = [ct.c_int, ct.c_uint64] + [ct.c_int32] * 4 + [ct.c_int] * 4 + [ct.POINTER(SsaRavine), ct.c_int]
+    f.restype = ct.c_int
+    cap = 256
+    out = (SsaRavine * cap)()
+    p = params or {}
+    op = p.get("mode", "open") == "open"
+    n = f(int(mc), int(seed) & _U64, int(x1), int(z1), int(x2), int(z2), 1 if op else 0,
+          int(p.get("min_len", 0) or 0), int(p.get("min_depth", 0) or 0), int(p.get("min_width", 0) or 0),
+          out, cap)
+    res = []
+    for i in range(max(0, min(n, cap))):
+        r = out[i]
+        if op:
+            res.append((r.ox, r.oz, r.open_len, r.depth, r.owidth))
+        else:
+            res.append((r.cx, r.cz, r.len, int(r.height), int(r.width)))
+    return res
+
+
 def _evaluate_condition(ctx: EvalContext, cond: dict, cond_idx: int,
                          all_conds: List[dict]) -> bool:
     t = cond.get("type", "")
@@ -1196,6 +1238,24 @@ def _evaluate_condition(ctx: EvalContext, cond: dict, cond_idx: int,
         pos = ctx.lib._lib.initFirstStronghold(
             ctypes.byref(it), ctx.mc_version,
             ctypes.c_uint64(ctx.seed & _U64))
+        # (20/11) the REAL first stronghold (biome-snapped, as the map / /locate / the
+        # eye filters): initFirstStronghold is only an estimate, up to ~120 blocks away.
+        # The estimate first rejects what cannot be inside (as the C engine).
+        _M = 136
+        if rmax_sq:
+            _nx = max(0, abs(pos.x - px) - _M)
+            _nz = max(0, abs(pos.z - pz) - _M)
+            if _nx * _nx + _nz * _nz >= rmax_sq:
+                return False
+        elif (pos.x + _M < x1 or pos.x - _M > x2 or pos.z + _M < z1 or pos.z - _M > z2):
+            return False
+        try:
+            _sh0 = ctx.lib.find_strongholds(max_count=1, radius_blocks=None)
+        except Exception:
+            _sh0 = []
+        if _sh0:
+            pos = type("P", (), {})()
+            pos.x, pos.z = int(_sh0[0][0]), int(_sh0[0][1])
         if rmax_sq:
             if (pos.x - px)**2 + (pos.z - pz)**2 >= rmax_sq:
                 return False
@@ -1372,6 +1432,28 @@ def _evaluate_condition(ctx: EvalContext, cond: dict, cond_idx: int,
         avg_x = sum(p[0] for p in positions) // len(positions)
         avg_z = sum(p[1] for p in positions) // len(positions)
         ctx.push_position(cond_idx, (avg_x, avg_z))
+        return True
+
+    # ── Ravine (08/12): libcubiomes ssa_ravines (cubiomes_src/ravine.inc.c), as the C search ──
+    if t == "ravine":
+        min_count = _cond_min_count(cond)
+        exclude = (min_count <= 0)
+        found = ravines_in(ctx.lib._lib, int(ctx.mc_version), int(ctx.seed), params, x1, z1, x2, z2)
+        if found is None:
+            raise RuntimeError("The Ravine condition needs a newer libcubiomes — rebuild it "
+                               "(py tools/build_native.py --cubiomes)")
+        positions = [(r[0], r[1]) for r in found]
+        if rmax_sq:
+            positions = [(bx, bz) for bx, bz in positions if (bx - px) ** 2 + (bz - pz) ** 2 < rmax_sq]
+        if exclude:
+            if positions:
+                return False
+            ctx.push_position(cond_idx, ((x1 + x2) // 2, (z1 + z2) // 2))
+            return True
+        if len(positions) < min_count:
+            return False
+        ctx.push_position(cond_idx, (sum(q[0] for q in positions) // len(positions),
+                                     sum(q[1] for q in positions) // len(positions)))
         return True
 
     # ── Structures (every dimension: _struct_collect sends the Nether /
@@ -2472,6 +2554,7 @@ def _get_ctype_map(lib) -> dict:
         "crunchiness":         "crunchiness",
         "spawn_feature116":    "spawn_feature",     # (09/10) 1.16 fallback point
         "elytra_spawn":        "elytra_spawn",      # (24/10) End ship elytra -> End spawn
+        "ravine":              "ravine",            # (08/12) cubiomes_src/ravine.inc.c
         "dungeon":             "feature116",        # (10/10) 1.16 per-chunk features
         "lava_lake":           "feature116",
     }
@@ -2645,8 +2728,8 @@ def _build_ssacond_array(conditions: List[dict], lib) -> Optional[object]:
         sz = int(lib.ssa_sizeof_ssacond())
     except AttributeError:
         return None
-    if any(c.get("type") == "desert_well" for c in conditions):
-        try:                     # (30/10) 1.18+ wells: the terrain library's surface
+    if any(c.get("type") in ("desert_well", "ravine") for c in conditions):
+        try:                     # (30/10) 1.18+ wells (08/12: and ravines): the terrain library
             import desert_well as _dw
             _dw.register_terrain(lib)
         except Exception:
@@ -2734,6 +2817,10 @@ def _build_ssacond_array(conditions: List[dict], lib) -> Optional[object]:
             ("dy_max",              ct.c_int32),     # (10/10 ter) height link to the parent
             ("var_start_lo",        ct.c_uint32),    # (18/10) VARIANT_START pieces
             ("var_start_hi",        ct.c_uint32),
+            ("rav_mode",            ct.c_int32),     # (08/12) ravine: 0 any, 1 open to the sky
+            ("rav_len",             ct.c_int32),
+            ("rav_depth",           ct.c_int32),
+            ("rav_width",           ct.c_int32),
         ]
 
     # Verify size matches C
@@ -2814,6 +2901,13 @@ def _build_ssacond_array(conditions: List[dict], lib) -> Optional[object]:
         if t == "spawn_feature116":          # (09/10) kind: 0 dungeon, 1 lava lake
             s.struct_type = 1 if params.get("kind") == "lava_lake" else 0
             s.min_count, s.exclude = 1, 0
+        if t == "ravine":                     # (08/12) mode and minimums (ravine.inc.c)
+            s.rav_mode = 1 if params.get("mode", "open") == "open" else 0
+            for _f, _k in (("rav_len", "min_len"), ("rav_depth", "min_depth"), ("rav_width", "min_width")):
+                try:
+                    setattr(s, _f, max(0, int(params.get(_k, 0) or 0)))
+                except (TypeError, ValueError):
+                    setattr(s, _f, 0)
         if t in ("dungeon", "lava_lake"):     # (10/10) kind + lake variant + Y range
             s.struct_type = 1 if t == "lava_lake" else 0
             s.variant_filter = {"underground": 5, "surface": 6}.get(params.get("variant"), 0)

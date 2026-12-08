@@ -55,6 +55,7 @@ SPEC = {
     "end_gateway":      ("End gateway",       "#3a3548"),
     "end_city_ship":    ("End city with a ship", "#c79be0"),
     "mineshaft":        ("Mineshaft",         "#8b6a3c"),
+    "ravine":           ("Ravine",            "#8a7a66"),
     "desert_well":      ("Desert well",       "#d6bd78"),
     "dungeon":          ("Dungeon",           "#5f6b75"),
     "dungeon_ok":       ("Dungeon (in Minecraft)", "#3f8f62"),
@@ -343,6 +344,14 @@ def _glyph(k: str, p: QPainter, ink: QColor, bg: QColor):
         p.setBrush(QColor("#0b0a14")); R(8, 6, 4, 5)     # the portal
         p.setBrush(QColor("#c78bff")); R(8.8, 7.0, 0.9, 0.9); R(10.6, 8.6, 0.9, 0.9)
         p.setBrush(QColor("#7fe0d2")); R(9.4, 9.6, 0.8, 0.8)
+        p.setBrush(fill)
+    elif k == "ravine":                              # (08/12) ground split by a canyon, grass on top
+        p.drawPolygon(_poly((3, 8.2), (10.4, 8.2), (11.3, 11.6), (10.2, 14.6), (11.4, 19.8), (3, 19.8)))
+        p.drawPolygon(_poly((13.4, 8.2), (21, 8.2), (21, 19.8), (12.8, 19.8), (13.9, 15.8), (12.7, 12.2)))
+        p.setBrush(QColor("#5fae48"))
+        p.drawRect(QRectF(3, 6.6, 7.6, 2.2)); p.drawRect(QRectF(13.3, 6.6, 7.7, 2.2))
+        p.setBrush(QColor("#3d8fe6"))
+        p.drawRect(QRectF(11.0, 18.2, 2.2, 1.6))
         p.setBrush(fill)
     elif k == "mineshaft":                           # pickaxe
         stroke(2.2)

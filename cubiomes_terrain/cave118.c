@@ -48,6 +48,7 @@ typedef struct {
     void *work;                     /* per-context buffers (one context per thread) */
     void *ccache;                   /* (31/10) cv_top's corner columns (kept across seeds) */
     void *pscache;                  /* (31/10) preliminary surfaces (aquifers), per position */
+    int large;                      /* (09/12) Large Biomes: the climate's _large noises (the terrain's shape) */
 } CaveCtx;
 
 /* ------------------------------------------------------------------ Mth --- */
@@ -100,14 +101,19 @@ static int initHelper(DoublePerlinNoise *dpn, Xoroshiro xr, uint64_t m0, uint64_
 CV_EXPORT void *cv_alloc(void) { return calloc(1, sizeof(CaveCtx)); }
 
 static int g_skip_mc;            /* (tentative: defined with its value below) */
-CV_EXPORT int cv_init(void *p, int mc, uint64_t seed)
+/* (09/12) the world type too: Large Biomes uses the climate's _large noises, which shape the terrain */
+CV_EXPORT int cv_init_large(void *p, int mc, uint64_t seed, int large)
 {
     CaveCtx *c = (CaveCtx *)p;
     sin_init();
     void *work = c->work, *cc = c->ccache, *ps = c->pscache;
+    if (c->large != (large != 0)) {                 /* the caches are keyed by seed and version only */
+        free(cc); free(ps); cc = ps = NULL;
+    }
     memset(c, 0, sizeof(*c));
     c->work = work; c->ccache = cc; c->pscache = ps;
-    if (!setupTerrainNoise(&c->tn, mc < MC_1_18 ? MC_1_18 : mc, 0)) return 0;   /* 1.18 → 26.2 */
+    c->large = large != 0;
+    if (!setupTerrainNoise(&c->tn, mc < MC_1_18 ? MC_1_18 : mc, large ? LARGE_BIOMES : 0)) return 0;   /* 1.18 → 26.2 */
     if (!initTerrainNoise(&c->tn, seed, DIM_OVERWORLD)) return 0;
     c->mc = mc; c->seed = seed;
     /* (31/10) also for cv_top (before: set by cv_chunk only). skipSamplingAboveY
@@ -125,6 +131,8 @@ CV_EXPORT int cv_init(void *p, int mc, uint64_t seed)
     c->aqLo = xNextLong(&aq); c->aqHi = xNextLong(&aq);                             /* .forkPositional() */
     return 1;
 }
+
+CV_EXPORT int cv_init(void *p, int mc, uint64_t seed) { return cv_init_large(p, mc, seed, 0); }
 
 /* climate at block (bx,bz) (shift_a etc. evaluated at block*0.25, as the game) */
 static void climateAt(CaveCtx *c, double bx, double bz, float np[4], double *erosion)
@@ -163,6 +171,7 @@ static int prelimSurface(CaveCtx *c, int x, int z)
     return v;
 }
 
+static int SINK_MAX_MC = MC_1_21_6;   /* (28/11) last version whose preliminary surface is Integer.MAX_VALUE when none: checked on servers <= 1.21.5 yes, 1.21.11 no (1.21.6 assumed, no jar) */
 static int prelimSurface_(CaveCtx *c, int x, int z)
 {
     float np[4]; climateAt(c, x, z, np, NULL);
@@ -171,7 +180,12 @@ static int prelimSurface_(CaveCtx *c, int x, int z)
     double ub = 128.0 + -128.0 * (0.2734375 * (1.0 / factor) + -1.0 * offset);
     ub = mclamp(ub, -40.0, 320.0);
     int top = mfloor(ub / 8.0) * 8;
-    if (top <= -64) return -64;
+    /* (28/11) 1.18.2 – 1.19.2: no cell above the threshold → Integer.MAX_VALUE (+ 8 wraps: the aquifer then takes
+     * the lava's status from such a column); 1.19.3+ (find_top_surface): the bottom */
+    static int env_done = 0;
+    if (!env_done) { const char *e = getenv("CV_SINKMC"); if (e) SINK_MAX_MC = atoi(e); env_done = 1; }
+    int none = c->mc <= SINK_MAX_MC ? 0x7fffffff : -64;
+    if (top <= -64) return none;
     for (int y = top; y >= -64; y -= 8) {
         double depth = cvClampedMap(y, -64, 320, 1.5, -1.5) + offset;
         double q = depth * factor;                                  /* quarter_negative(mul(depth,factor)) */
@@ -184,7 +198,7 @@ static int prelimSurface_(CaveCtx *c, int x, int z)
         d = -0.390625 + d;
         if (d > 0.0) return y;
     }
-    return -64;
+    return none;
 }
 
 /* --------------------------------------------------------------- aquifer --- */
@@ -230,8 +244,10 @@ static void aq_init(Aquifer *a, CaveCtx *c, int cx, int cz)
                 int v = aq_surface(a, x, z);
                 if (v > mx) mx = v;
             }
-        int gy = cvFloorDiv(mx + 8 + 12, 12) + 1;
-        a->skipAbove = gy * 12 + 11 - 1;
+        if (mx != 0x7fffffff) {                 /* (28/11) ≤ 1.19.2: a column without surface — no shortcut */
+            int gy = cvFloorDiv(mx + 8 + 12, 12) + 1;
+            a->skipAbove = gy * 12 + 11 - 1;
+        }
     }
 }
 
@@ -267,7 +283,12 @@ static int isDeepDark(Aquifer *a, int x, int y, int z)
 
 static Fluid aq_computeFluid(Aquifer *a, int x, int y, int z)
 {
-    static const int OFF[13][2] = {{0,0},{-2,-1},{-1,-1},{0,-1},{1,-1},{-3,0},{-2,0},{-1,0},{1,0},{-2,1},{-1,1},{0,1},{1,1}};
+    static const int OFF_NEW[13][2] = {{0,0},{-2,-1},{-1,-1},{0,-1},{1,-1},{-3,0},{-2,0},{-1,0},{1,0},{-2,1},{-1,1},{0,1},{1,1}};
+    /* (28/11) 1.18.2 – 1.19.2: the chunk itself came 8th — a neighbour column far below (a "sinkhole", |weirdness|
+     * ~1.8 far out) answered first with the lava's status: the pit stays dry down to the lava. 1.19.3 put the
+     * chunk first (the pit fills with water: a deep lake). */
+    static const int OFF_OLD[13][2] = {{-2,-1},{-1,-1},{0,-1},{1,-1},{-3,0},{-2,0},{-1,0},{0,0},{1,0},{-2,1},{-1,1},{0,1},{1,1}};
+    const int (*OFF)[2] = a->c->mc <= MC_1_19_2 ? OFF_OLD : OFF_NEW;
     Fluid global = globalFluid(y);
     int lowest = 0x7fffffff;
     int top = y + 12, bottom = y - 12;
@@ -521,6 +542,9 @@ typedef struct {
     uint8_t mask[384 * 256];
     int nCarved;
     uint64_t bands;            /* (31/10) the 8-block layers computed (bit cy = y -64 + 8 cy) */
+    uint8_t *cset;             /* (27/11) optional: each cell a carver reached → its carve state + 1 (whatever the
+                                  block: the surface extensions — eroded badlands pillars, frozen-ocean icebergs —
+                                  are carved in the game too) */
 } Carve;
 
 static void carve_cell(Carve *cv, int lx, int y, int lz)
@@ -530,11 +554,13 @@ static void carve_cell(Carve *cv, int lx, int y, int lz)
     if (cv->mask[id]) return;
     cv->mask[id] = 1;
     uint8_t cur = cv->out[id];
-    if (cur != B_SOLID && cur != B_WATER) return;          /* air / lava: not replaceable */
+    if (!cv->cset && cur != B_SOLID && cur != B_WATER) return;   /* air / lava: not replaceable */
     int st;
     if (y <= -56) st = B_LAVA;
     else st = aq_substance(cv->aq, (cv->cx << 4) + lx, y, (cv->cz << 4) + lz, 0.0);
     if (st == B_SOLID) return;                              /* barrier: kept */
+    if (cv->cset) cv->cset[id] = (uint8_t)(st + 1);
+    if (cur != B_SOLID && cur != B_WATER) return;
     cv->out[id] = (uint8_t)st;
     cv->nCarved++;
 }
@@ -719,6 +745,8 @@ typedef struct {
     double cor[5][5][49][5]; Aquifer aq; Carve cv;
     Aquifer taq; int ta_ok, ta_cx, ta_cz, ta_mc; uint64_t ta_seed;   /* (31/10) cv_top's, per chunk */
     void *priv;                      /* (31/10) 25 private corner columns (cc_pin) */
+    uint8_t *rawcopy;                /* (22/11) the 3D view: the noise before the carvers, copied here */
+    uint8_t *csetcopy;               /* (27/11) the 3D view: the carvers' cells (Carve.cset) */
 } Work;
 
 CV_EXPORT void cv_free(void *p) { if (p) { if (((CaveCtx *)p)->work) free(((Work *)((CaveCtx *)p)->work)->priv); free(((CaveCtx *)p)->work); free(((CaveCtx *)p)->ccache); free(((CaveCtx *)p)->pscache); free(p); } }
@@ -913,8 +941,11 @@ static int cv_chunk_impl(void *p, int cx, int cz, const int *boxes, int nbox,
         }
     }
     if (flags & 2) return 0;
+    if (w->rawcopy) { memcpy(w->rawcopy, out, 384 * 256); w->rawcopy = NULL; }
     Carve *cvp = &w->cv;
     memset(cvp->mask, 0, sizeof cvp->mask);
+    cvp->cset = w->csetcopy; w->csetcopy = NULL;
+    if (cvp->cset) memset(cvp->cset, 0, 384 * 256);
     cvp->out = out; cvp->aq = aqp; cvp->cx = cx; cvp->cz = cz; cvp->nCarved = 0; cvp->bands = bands;
     JR r;
     for (int dx = -8; dx <= 8; dx++)
@@ -938,6 +969,50 @@ static int cv_chunk_impl(void *p, int cx, int cz, const int *boxes, int nbox,
  * aquifer included. Returns -65 if the column is empty. */
 static int cv_top(void *p, int x, int z, int solid_only);
 CV_EXPORT int cv_surface(void *p, int x, int z) { return cv_top(p, x, z, 0); }
+/* (21/11) router.preliminary_surface_level at a block column (SurfaceRules' above_preliminary_surface) */
+/* (22/11) the 3D view: the chunk before (raw) and after the carvers (out) in one pass */
+CV_EXPORT int cv_chunk_both(void *p, int cx, int cz, uint8_t *raw, uint8_t *out)
+{
+    CaveCtx *c = (CaveCtx *)p;
+    if (!c->work) c->work = calloc(1, sizeof(Work));
+    if (!c->work) return -1;
+    ((Work *)c->work)->rawcopy = raw;
+    int r = cv_chunk_impl(p, cx, cz, NULL, 0, NULL, 0, NULL, 0, out, 0, ~0ULL);
+    ((Work *)c->work)->rawcopy = NULL;
+    return r;
+}
+
+/* (27/11) the same with the structures' Beardifier (rig = nrig × 8 ints, jun = njun × 3, as cv_chunk_ex) */
+CV_EXPORT int cv_chunk_both_ex(void *p, int cx, int cz, const int *rig, int nrig, const int *jun, int njun,
+                               uint8_t *raw, uint8_t *out)
+{
+    CaveCtx *c = (CaveCtx *)p;
+    if (!c->work) c->work = calloc(1, sizeof(Work));
+    if (!c->work) return -1;
+    ((Work *)c->work)->rawcopy = raw;
+    int r = cv_chunk_impl(p, cx, cz, NULL, 0, rig, nrig, jun, njun, out, 0, ~0ULL);
+    ((Work *)c->work)->rawcopy = NULL;
+    return r;
+}
+
+/* (27/11) + cset: each cell a carver reached → its carve state + 1 (0: none) */
+CV_EXPORT int cv_chunk_both_ex2(void *p, int cx, int cz, const int *rig, int nrig, const int *jun, int njun,
+                                uint8_t *raw, uint8_t *out, uint8_t *cset)
+{
+    CaveCtx *c = (CaveCtx *)p;
+    if (!c->work) c->work = calloc(1, sizeof(Work));
+    if (!c->work) return -1;
+    ((Work *)c->work)->rawcopy = raw;
+    ((Work *)c->work)->csetcopy = cset;
+    int r = cv_chunk_impl(p, cx, cz, NULL, 0, rig, nrig, jun, njun, out, 0, ~0ULL);
+    ((Work *)c->work)->rawcopy = NULL;
+    ((Work *)c->work)->csetcopy = NULL;
+    Carve *cvp = &((Work *)c->work)->cv;
+    cvp->cset = NULL;
+    return r;
+}
+
+CV_EXPORT int cv_prelim(void *p, int x, int z) { return prelimSurface((CaveCtx *)p, x, z); }
 /* highest block with density > 0 (solid), as terrain.exact_y means it */
 CV_EXPORT int cv_solid_top(void *p, int x, int z) { return cv_top(p, x, z, 1); }
 /* density > 0 only (no aquifer barriers): what a GPU-friendly surface sees */

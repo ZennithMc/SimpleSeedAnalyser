@@ -3522,6 +3522,36 @@ class MapView(QWidget):
             else:
                 super().keyPressEvent(e)
 
+    def _prestart_3d(self, x, z):
+        """(06/12) "View in 3D" hovered: a part of the 3D view's processes start now, ready for (x, z)."""
+        try:
+            seed, mc, large = self.world.key
+            from .view3d import prestart
+            prestart(seed, mc, large, x, z, None)        # the version is looked up in its thread
+        except Exception:
+            pass
+
+    def open_3d(self, x, z):
+        """(21/11) The 3D view of the world around (x, z)."""
+        seed, mc, large = self.world.key
+        try:
+            import world3d as w3
+            ver = w3.data_for(mc).get("version")
+            if w3.data_for(mc).get("surface_rule") is None:
+                raise ValueError("the 3D view doesn't support this version yet")
+        except Exception as ex:
+            from PySide6.QtWidgets import QMessageBox
+            QMessageBox.information(self, "3D view", str(ex))
+            return
+        from .view3d_intro import confirm_first          # (09/12) the first time ever: a short note
+        if not confirm_first(self.window()):
+            return
+        from .view3d import View3DWindow
+        w = View3DWindow(seed, mc, x, z, large=large, version=ver)
+        self._v3d = getattr(self, "_v3d", [])
+        self._v3d = [v for v in self._v3d if v.isVisible()] + [w]
+        w.show()
+
     def contextMenuEvent(self, e):
         if self._pick is not None:
             return
@@ -3530,6 +3560,13 @@ class MapView(QWidget):
             return
         x, z = (int(math.floor(v)) for v in self.to_world(e.pos().x(), e.pos().y()))
         m = QMenu(self)
+        # (06/12) "View in 3D" first, as a coloured banner (it was one line among the others)
+        want_3d = []
+        if self.dim == 0 and self.world.mc >= cw.MC_VERSIONS["Java 1.18"]:
+            from .menu_banner import add_banner
+            add_banner(m, "cube3d", "View in 3D", f"Fly over the real world at X {x}, Z {z}",
+                       lambda: want_3d.append(True), on_hover=lambda: self._prestart_3d(x, z))
+            m.addSeparator()
         # (18/10) a structure under the cursor: its bubble only (no menu as well:
         # two bubbles at once, Édouard) — the /tp are copied from the bubble
         shit = self.icon_hit_at(e.pos().x(), e.pos().y())
@@ -3587,6 +3624,9 @@ class MapView(QWidget):
         if self.pin is not None:
             a_pin = m.addAction(icons.icon("pin", 16), "Remove the pin")
         act = m.exec(e.globalPos())
+        if want_3d:
+            self.open_3d(x, z)
+            return
         if act is not None and act is a_clim:
             self.show_biome_climate(x, z)
             return
@@ -3717,7 +3757,7 @@ class MapView(QWidget):
                 eng = self._ui_libs.get(key)
                 if eng is None:
                     import terrain
-                    eng = terrain.TerrainEngine(self.world.seed, self.world.mc)
+                    eng = terrain.TerrainEngine(self.world.seed, self.world.mc, bool(self.world.key[2]))
                     self._ui_libs[key] = eng
                 return f"Y {eng.exact_y(x, z, caves=self.ov['caves'])}"
         except Exception:

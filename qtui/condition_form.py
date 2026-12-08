@@ -14,6 +14,7 @@ kept untouched when the condition is saved (before: they were dropped).
 from __future__ import annotations
 
 import copy
+import math
 
 from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPen, QPixmap
@@ -409,7 +410,7 @@ class TypePicker(QWidget):
     # 1.16 features (any structure not listed: after, in its usual order)
     STRUCT_ORDER = ["village", "first_stronghold", "desert_pyramid", "jungle_temple", "igloo", "hut",
                     "outpost", "mansion", "abandoned_camp", "monument", "shipwreck", "ocean_ruin",
-                    "treasure", "ruined_portal", "mineshaft", "ancient_city", "trial_chambers",
+                    "treasure", "ruined_portal", "mineshaft", "ravine", "ancient_city", "trial_chambers",
                     "trail_ruins", "desert_well", "dungeon", "lava_lake"]
 
     @classmethod
@@ -849,6 +850,12 @@ class ConditionForm(QWidget):
             self.pw = {}
             lay.addSpacing(4)
             self._build_village(lay, c)
+            specs = {}
+        self.rv = None
+        if t == "ravine":                      # (08/12) its own panel
+            self.pw = {}
+            lay.addSpacing(4)
+            self._build_ravine(lay, c)
             specs = {}
         self.rp = None
         if t == "ruined_portal":               # (07/11) its own panel
@@ -1486,6 +1493,143 @@ class ConditionForm(QWidget):
                         vg["variant"].value(), "any"),
                     types=vg["types"].value(), houses=rng("houses"), smiths=rng("smiths"),
                     use_gpu=vg["gpu"].isChecked())
+
+    # ── ravine (08/12) ─────────────────────────────────────────────────────
+    def _build_ravine(self, lay, c):
+        """Open to the sky or any ravine (two pictures), and its minimum length, depth and width dragged on
+        the ravine itself (across: rims and floor; from above: its end), with fields for exact values."""
+        from .ravine_visuals import MAX_DEPTH, MAX_LEN, MAX_WIDTH, RavineModePicker, RavineScene
+        p = c.get("params", {}) or {}
+        rv = self.rv = {}
+        hdr = QHBoxLayout(); hdr.setSpacing(6)
+        hdr.addWidget(section_title("Ravine")); hdr.addStretch(1)
+        st = QLabel("ⓘ  How"); st.setObjectName("Muted")
+        st.setCursor(Qt.CursorShape.WhatsThisCursor)
+        st.setToolTip("Where a ravine starts and the path it carves come from the seed, as in the game\n"
+                      "(1.16 – 1.17: 1 chunk in 50 starts one; 1.18+: 1 in 100). Its position is the\n"
+                      "middle of its path, or of its open part.\n"
+                      "Open to the sky: SSA builds the exact terrain along it; a column is open when the\n"
+                      "ravine carved the top of the ground away. Its depth: from that top down to the first\n"
+                      "block that isn't air (water at the bottom stops it). Its length: the part of its path\n"
+                      "that is open. Its width: the widest open cut across it.\n"
+                      "Any ravine: its whole path, its tallest and widest cut — even deep underground.")
+        hdr.addWidget(st)
+        lay.addLayout(hdr)
+        mode = p.get("mode", "open") if p.get("mode") in ("open", "any") else "open"
+        rv["mode"] = RavineModePicker(mode)
+        lay.addWidget(rv["mode"])
+        lay.addSpacing(6)
+        rv["scene"] = RavineScene(mode, int(p.get("min_len", 0) or 0), int(p.get("min_depth", 0) or 0),
+                                  int(p.get("min_width", 0) or 0))
+        rv["scene"].setToolTip("Drag the rims (width), the floor (depth) and the end of the crack seen from\n"
+                               "above (length). Double-click one: no minimum.")
+        lay.addWidget(rv["scene"])
+        row = QHBoxLayout(); row.setSpacing(8)
+        spins, labels = {}, {}
+        for key, label, mx in (("len", "Length", MAX_LEN), ("depth", "Depth", MAX_DEPTH),
+                               ("width", "Width", MAX_WIDTH)):
+            sp = QSpinBox(); sp.setRange(0, mx); sp.setSpecialValueText("Any"); sp.setSuffix(" blocks")
+            sp.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            sp.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+            labels[key] = body(label, muted=True, wrap=False)
+            row.addWidget(labels[key]); row.addWidget(sp, 1)
+            spins[key] = sp
+        rv["spins"] = spins
+
+        def name_depth(m):
+            """open: down from the surface; any: the whole cut, top to bottom"""
+            labels["depth"].setText("Depth" if m == "open" else "Height")
+        name_depth(mode)
+        lay.addLayout(row)
+        card = QFrame(); card.setObjectName("Card")
+        cl = QVBoxLayout(card); cl.setContentsMargins(12, 10, 12, 10); cl.setSpacing(3)
+        rv["sum_title"] = QLabel(""); rv["sum_title"].setObjectName("PanelTitle")
+        rv["sum_text"] = body("", muted=True, small=True)
+        cl.addWidget(rv["sum_title"]); cl.addWidget(rv["sum_text"])
+        lay.addSpacing(6); lay.addWidget(card)
+
+        def put_spins():
+            ln, dp, wd = rv["scene"].values()
+            for k, v in (("len", ln), ("depth", dp), ("width", wd)):
+                spins[k].blockSignals(True); spins[k].setValue(v); spins[k].blockSignals(False)
+
+        def from_scene(*_):
+            put_spins(); self._sync_ravine(); self._changed()
+
+        def from_spins(*_):
+            rv["scene"].set_values(spins["len"].value(), spins["depth"].value(), spins["width"].value())
+            self._sync_ravine(); self._changed()
+
+        def from_mode(v):
+            rv["mode"].set_value(v)
+            rv["scene"].set_mode(v)
+            name_depth(v)
+            self._sync_ravine(); self._changed()
+        rv["scene"].changed.connect(from_scene)
+        for sp in spins.values():
+            sp.valueChanged.connect(from_spins)
+        rv["mode"].chosen.connect(from_mode)
+        put_spins()
+        self._sync_ravine()
+
+    def _ravine_params(self):
+        rv = self.rv
+        ln, dp, wd = rv["scene"].values()
+        return dict(mode=rv["mode"].value_, min_len=int(ln), min_depth=int(dp), min_width=int(wd))
+
+    def _sync_ravine(self):
+        """the summary: how rare such a ravine is and how sure that is (any: computed from the game's draws;
+        open to the sky: measured on real terrain), and the cost"""
+        rv = self.rv
+        if not rv:
+            return
+        import ravine_stats
+        pr = self._ravine_params()
+        try:
+            mc = int(self.mc)
+        except (TypeError, ValueError, AttributeError):
+            mc = None
+        d = ravine_stats.detail(pr["mode"], pr["min_len"], pr["min_depth"], pr["min_width"], mc)
+        if d is None or not math.isfinite(d["every"]) or d["every"] <= 0:
+            rv["sum_title"].setText("Ravine")
+            rv["sum_text"].setText("")
+            return
+
+        def num(v):
+            return f"{int(v):,}".replace(",", " ")
+
+        def pct(f):
+            f *= 100.0
+            return f"{f:.0f} %" if f >= 10 else f"{f:.1f} %" if f >= 1 else \
+                f"{f:.2f} %" if f >= 0.01 else f"{f:.4f} %"
+        every = d["every"]
+        side = num(int(round(every / 50.0)) * 50 if every < 5000 else int(round(every / 500.0)) * 500)
+        is_any = pr["mode"] == "any"
+        what = "ravines" if is_any else "open ravines"
+        n, ok = d["n"], d["ok"]
+        if is_any:
+            basis = f"Computed from the game's own draws ({num(n)} ravines)."
+            cost = "Fast: the seed alone tells."
+        else:
+            basis = f"Measured on {num(n)} real open ravines (terrain built)."
+            cost = "Slower: SSA builds the terrain along each ravine that could reach the surface."
+        if ok == 0:
+            rv["sum_title"].setText(f"Rarer than 1 in {num(n)} {what}")
+            rv["sum_text"].setText(
+                (f"None in {num(n)} ravines drawn: practically impossible" if is_any else
+                 f"None of the {num(n)} measured: fewer than one every {side} × {side} blocks, maybe none at all")
+                + ". Loosen a minimum.")
+            return
+        if d["frac"] >= 0.995:
+            title = "Every ravine" if is_any else "Every ravine open to the sky"
+        else:
+            rough = not is_any and ok < 30
+            title = ("≈ " if rough else "") + pct(d["frac"]) + f" of the {what}"
+        rv["sum_title"].setText(title)
+        if not is_any and ok < 30:
+            basis = (f"Rough: only {ok} of the {num(n)} measured open ravines are like it "
+                     f"(somewhere between {pct(d['lo'])} and {pct(d['hi'])}).")
+        rv["sum_text"].setText(f"About one every {side} × {side} blocks.  {basis}  {cost}")
 
     # ── ruined portal (07/11) ──────────────────────────────────────────────
     def _build_ruined_portal(self, lay, c):
@@ -2136,6 +2280,8 @@ class ConditionForm(QWidget):
             params.pop("smith_kind", None)
         if t == "ruined_portal" and getattr(self, "rp", None):
             params.update(self._ruined_params())
+        if t == "ravine" and getattr(self, "rv", None):
+            params.update(self._ravine_params())
         if t == "first_stronghold" and self.sh is not None:
             params.update(self._stronghold_params())
             for old in ("eye_enabled", "scan_128"):      # pre-rework keys (now explicit)

@@ -100,7 +100,7 @@ def _thread_terrain(world_key):
     import terrain
     eng = getattr(_TLS, "terrain", None)
     if eng is None or getattr(_TLS, "terrain_key", None) != world_key:
-        eng = terrain.TerrainEngine(world_key[0], world_key[1])
+        eng = terrain.TerrainEngine(world_key[0], world_key[1], bool(world_key[2]))
         _TLS.terrain = eng
         _TLS.terrain_key = world_key
     return eng
@@ -213,7 +213,7 @@ def _exact_grid_par(world_key, x0, z0, n, step, caves, still=None):
     import terrain
     if _GPU_LANE.acquire(blocking=False):
         try:
-            if terrain._gpu() is not None:
+            if terrain._gpu() is not None and not world_key[2]:      # (09/12) GPU: normal worlds only
                 return _thread_terrain(world_key).surface_grid(x0, z0, n, n, step=step, caves=caves)
         finally:
             _GPU_LANE.release()
@@ -227,7 +227,7 @@ def _exact_grid_par(world_key, x0, z0, n, step, caves, still=None):
         if still is not None and not still():
             return None
         return terrain.surface_grid_exact(world_key[1], world_key[0], x0, z0 + b[0] * step, n,
-                                          b[1] - b[0], step=step, caves=caves)
+                                          b[1] - b[0], step=step, caves=caves, large=bool(world_key[2]))
     parts = list(_EXACT_EXEC.map(band, bands))
     if any(q is None for q in parts):
         return None
@@ -241,12 +241,12 @@ def _exact_grid(world_key, x0, z0, n, step, caves):
     import terrain
     if _GPU_LANE.acquire(blocking=False):
         try:
-            if terrain._gpu() is not None:
+            if terrain._gpu() is not None and not world_key[2]:      # (09/12) GPU: normal worlds only
                 return _thread_terrain(world_key).surface_grid(x0, z0, n, n, step=step, caves=caves)
         finally:
             _GPU_LANE.release()
     return terrain.surface_grid_exact(world_key[1], world_key[0], x0, z0, n, n,
-                                      step=step, caves=caves)
+                                      step=step, caves=caves, large=bool(world_key[2]))
 
 
 # ── palettes ────────────────────────────────────────────────────────────────

@@ -235,9 +235,10 @@ class Piece:
         return f"Piece({self.el.kind}:{self.loc or self.el.feature}, rot {self.rot}, {self.box})"
 
 
-def _ytop(seed, mc):
+def _ytop(seed, mc, large=None):
+    """(09/12) large: Large Biomes (None: SSA's setting), carried by the function (_large) to the C engine"""
     import terrain
-    ctx = terrain._cv_ctx(seed, mc)
+    ctx = terrain._cv_ctx(seed, mc, large)
     if ctx is None:
         return None
     lib = terrain._LIB
@@ -250,6 +251,7 @@ def _ytop(seed, mc):
             v = cache[k] = int(lib.cv_surface(ctx, int(x), int(z))) + 1
         return v
     first_free._hmode = 1                      # (31/10) the C engine's height mode
+    first_free._large = terrain._want_large(large)
     return first_free
 
 
@@ -384,7 +386,7 @@ def _c_data(g, raw):
     return g._c
 
 
-def _generate_c(seed, mc, st, cx, cz, g, hmode):
+def _generate_c(seed, mc, st, cx, cz, g, hmode, large=None):
     """generate() in C, or None when it cannot (old library, no terrain, data)."""
     import ctypes as ct
     raw = _c_lib()
@@ -398,6 +400,13 @@ def _generate_c(seed, mc, st, cx, cz, g, hmode):
                 return None
         except Exception:
             return None
+        f = getattr(raw, "ssa_tf_set_large_thread", None)          # (09/12) the world type of the heights
+        if f is not None:
+            f.argtypes = [ct.c_int]
+            f.restype = None
+            f(-1 if large is None else (1 if large else 0))
+        elif large:
+            return None                            # an older library: the Python version
     cd = _c_data(g, raw)
     if cd is None:
         return None
@@ -414,15 +423,39 @@ def _generate_c(seed, mc, st, cx, cz, g, hmode):
     out = (ct.c_int32 * (13 * cap))()
     jout = (ct.c_int32 * (5 * capj))()
     cen = (ct.c_int32 * 3)()
-    f = raw.ssa_jig_generate
-    f.argtypes = [ct.c_void_p, ct.c_int, ct.c_uint64, ct.c_int, ct.c_int, ct.POINTER(ct.c_int32), ct.c_int,
-                  ct.c_int, ct.c_int, ct.c_int, ct.c_int, ct.c_int, ct.c_int, ct.c_int, ct.c_int,
-                  ct.POINTER(ct.c_int32), ct.c_int, ct.POINTER(ct.c_int32), ct.c_int, ct.POINTER(ct.c_int32)]
-    f.restype = ct.c_int
-    n = f(hd, int(mc), ct.c_uint64(int(seed) & ((1 << 64) - 1)), int(cx), int(cz), starts, len(sps),
-          int(st.get("start_height", {}).get("absolute", 0)), int(st["size"]), int(mh), int(mv),
-          int(sname), 1 if st.get("use_expansion_hack") else 0, 1 if st.get("legacy_1182") else 0,
-          int(hmode), out, cap, jout, capj, cen)
+    sh = st.get("start_height", {})
+    uni = str(sh.get("type", "")).endswith("uniform")
+    no_proj = bool(st.get("no_projection"))
+    pad = int(st.get("dimension_padding", 0) or 0)
+    if uni or no_proj or pad:
+        # (03/12) trial chambers: start Y drawn first, no heightmap, padding (ssa_jig_generate2)
+        if not hasattr(raw, "ssa_jig_generate2"):
+            return None                           # an older library: the Python version
+        if uni:
+            lo, hi = int(sh["min_inclusive"]["absolute"]), int(sh["max_inclusive"]["absolute"])
+        else:
+            lo = int(sh.get("absolute", 0))
+            hi = lo - 1
+        f = raw.ssa_jig_generate2
+        f.argtypes = [ct.c_void_p, ct.c_int, ct.c_uint64, ct.c_int, ct.c_int, ct.POINTER(ct.c_int32), ct.c_int,
+                      ct.c_int, ct.c_int, ct.c_int, ct.c_int,
+                      ct.c_int, ct.c_int, ct.c_int, ct.c_int, ct.c_int, ct.c_int, ct.c_int,
+                      ct.POINTER(ct.c_int32), ct.c_int, ct.POINTER(ct.c_int32), ct.c_int, ct.POINTER(ct.c_int32)]
+        f.restype = ct.c_int
+        n = f(hd, int(mc), ct.c_uint64(int(seed) & ((1 << 64) - 1)), int(cx), int(cz), starts, len(sps),
+              lo, hi, 1 if no_proj else 0, pad, int(st["size"]), int(mh), int(mv),
+              int(sname), 1 if st.get("use_expansion_hack") else 0, 1 if st.get("legacy_1182") else 0,
+              int(hmode), out, cap, jout, capj, cen)
+    else:
+        f = raw.ssa_jig_generate
+        f.argtypes = [ct.c_void_p, ct.c_int, ct.c_uint64, ct.c_int, ct.c_int, ct.POINTER(ct.c_int32), ct.c_int,
+                      ct.c_int, ct.c_int, ct.c_int, ct.c_int, ct.c_int, ct.c_int, ct.c_int, ct.c_int,
+                      ct.POINTER(ct.c_int32), ct.c_int, ct.POINTER(ct.c_int32), ct.c_int, ct.POINTER(ct.c_int32)]
+        f.restype = ct.c_int
+        n = f(hd, int(mc), ct.c_uint64(int(seed) & ((1 << 64) - 1)), int(cx), int(cz), starts, len(sps),
+              int(sh.get("absolute", 0)), int(st["size"]), int(mh), int(mv),
+              int(sname), 1 if st.get("use_expansion_hack") else 0, 1 if st.get("legacy_1182") else 0,
+              int(hmode), out, cap, jout, capj, cen)
     if n < 0:
         return None
     if n == 0:
@@ -453,7 +486,7 @@ def generate(seed, mc, struct_key, cx, cz, gen=None, height=None, hmode=None, si
         if hm is None:
             hm = hmode
         if hm is not None:
-            got = _generate_c(seed, mc, st, cx, cz, g, hm)
+            got = _generate_c(seed, mc, st, cx, cz, g, hm, getattr(height, "_large", None))
             if got is False:
                 return None
             if got is not None:
@@ -684,7 +717,7 @@ def layout(seed, mc, key, cx, cz, large=None):
             _LAYOUTS.clear()
         _LAYOUTS[k] = res
         return res
-    height = _ytop(seed, mc)
+    height = _ytop(seed, mc, large)
     if height is None:
         return None
     entries = list(g.d["sets"][_SET_OF[key]]["structures"])
@@ -730,7 +763,7 @@ def layout_type(seed, mc, key, cx, cz, large=None):
     if not (MC_OLD <= int(mc) <= MC_LAST):
         return None
     g = _gen(mc)
-    height = _ytop(seed, mc)
+    height = _ytop(seed, mc, large)
     if height is None:
         return None
     entries = list(g.d["sets"][_SET_OF[key]]["structures"])

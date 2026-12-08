@@ -130,20 +130,55 @@ LEVELS = {
     2: [(-12000, -10500, "Mushroom islands"), (-10500, -4550, "Deep ocean"), (-4550, -1900, "Ocean"),
         (-1900, -1100, "Coast"), (-1100, 300, "Near inland"), (300, 3000, "Mid inland"),
         (3000, 10000, "Far inland")],
-    3: [(-10000, -7800, "E0"), (-7800, -3750, "E1"), (-3750, -2225, "E2"), (-2225, 500, "E3"),
-        (500, 4500, "E4"), (4500, 5500, "E5"), (5500, 10000, "E6")],
+    # (09/12) named instead of E0 … E6 (the game's erosion indexes 0 … 6, kept in ERO_INDEX)
+    3: [(-10000, -7800, "Jagged"), (-7800, -3750, "Mountainous"), (-3750, -2225, "Plateau"), (-2225, 500, "Hilly"),
+        (500, 4500, "Flat"), (4500, 5500, "Windswept"), (5500, 10000, "Swamp")],
+    # weirdness: its slices are the peaks & valleys levels (key 6) on each side; its sign picks the variant
     5: [(-10000, -9333, "Mid"), (-9333, -7666, "High"), (-7666, -5666, "Peaks"),
         (-5666, -4000, "High"), (-4000, -2666, "Mid"), (-2666, -500, "Low"), (-500, 500, "Valleys"),
         (500, 2666, "Low"), (2666, 4000, "Mid"), (4000, 5666, "High"), (5666, 7666, "Peaks"),
         (7666, 9333, "High"), (9333, 10000, "Mid")],
+    # (09/12) peaks & valleys, from the weirdness: PV = 1 - |3 |W| - 2|
+    6: [(-10000, -8500, "Valleys"), (-8500, -2000, "Low"), (-2000, 2000, "Mid"), (2000, 7000, "High"),
+        (7000, 10000, "Peaks")],
 }
+ERO_INDEX = {"Jagged": 0, "Mountainous": 1, "Plateau": 2, "Hilly": 3, "Flat": 4, "Windswept": 5, "Swamp": 6}
+PV = 6                                         # the derived parameter's key (not one of the 6 of a box)
+
+
+def pv_of(w):
+    """peaks & valleys of a weirdness (×10000), as the game: 1 - |3 |W| - 2|"""
+    return int(round(10000 - abs(3 * abs(w) - 20000)))
+
+
+def pv_range(lo, hi):
+    """(min, max) of the peaks & valleys over a weirdness interval (×10000). The game's weirdness slices
+    are its PV levels rounded (0.56666 …): ends within 10 of a level edge are put on it."""
+    lo, hi = max(lo, -10000), min(hi, 10000)
+    pts = [lo, hi] + [t for t in (-20000 / 3, 0, 20000 / 3) if lo < t < hi]
+    v = [10000 - abs(3 * abs(t) - 20000) for t in pts]
+
+    def snap(x):
+        for e in (-10000, -8500, -2000, 0, 2000, 7000, 10000):
+            if abs(x - e) <= 10:
+                return e
+        return int(round(x))
+    return snap(min(v)), snap(max(v))
+
+
+def pv_list(ivs):
+    """the peaks & valleys intervals of a union of weirdness intervals"""
+    return _merge_list([pv_range(a, b) for a, b in ivs])
 LEVEL_HINT = {
     0: "Temperature",
     1: "Humidity",
     2: "Continentalness — how far from the ocean",
-    3: "Erosion — E0 = most mountainous … E6 = flattest",
-    5: "Weirdness — the terrain shape (valleys, low, mid, high, peaks); "
-       "its sign picks the variant biomes",
+    3: "Erosion — the game's levels 0 to 6:\n"
+       "Jagged 0 · Mountainous 1 · Plateau 2 · Hilly 3 · Flat 4 · Windswept 5 · Swamp 6",
+    5: "Weirdness — its sign picks the variant biomes (Normal: W < 0, Variant: W > 0);\n"
+       "how far from 0 gives the peaks & valleys",
+    6: "Peaks & valleys — from the weirdness: PV = 1 − |3|W| − 2|\n"
+       "Valleys · Low · Mid · High · Peaks",
     4: "Depth — below the surface (cave biomes)",
 }
 
@@ -157,29 +192,42 @@ def level_names(k, lo, hi):
         if min(hi, b) - max(lo, a) > 2:           # overlaps (± the tables' 1-unit edges)
             if not out or out[-1] != name:
                 out.append(name)
-    if k == 5 and out:
+    if k == 5:
+        return [w_side(lo, hi)]
+    if k == 6 and out:
         order = ["Valleys", "Low", "Mid", "High", "Peaks"]
         uniq = [n for n in order if n in out]
-        side = " (W > 0)" if lo >= -2 else " (W < 0)" if hi <= 2 else ""
         if len(uniq) == 5:
-            return ["Any shape" + side]
+            return ["Any shape"]
         if len(uniq) == 4:
             miss = next(n for n in order if n not in uniq)
-            return [f"Any but {miss}" + side]
-        return [" & ".join(uniq) + side]
+            return [f"Any but {miss}"]
+        return [" & ".join(uniq)]
     if k in (0, 1, 2, 3) and len(out) > 2:
         return [f"{out[0]} → {out[-1]}"]
     return [" · ".join(out)] if out else ["—"]
+
+
+def w_side(lo, hi):
+    """(09/12) the weirdness by its sign: Normal (W < 0) picks the usual biomes, Variant (W > 0) the
+    variant ones (OverworldBiomeBuilder: weirdness.max() < 0 → the normal table)"""
+    if lo <= -10000 and hi >= 10000:
+        return "Any"
+    if hi <= 2:
+        return "Normal (W < 0)"
+    if lo >= -2:
+        return "Variant (W > 0)"
+    return "Both sides"
 
 
 def level_of(k, v):
     """The game's level name of one value (the spot strip)."""
     if k == 4:
         return "Surface" if 0 <= v <= 10000 else "Underground"
+    if k == 5:
+        return "Normal (W < 0)" if v < 0 else "Variant (W > 0)"
     for a, b, name in LEVELS.get(k, []):
         if a <= v < b:
-            if k == 5:
-                return f"{name} (W {'>' if v >= 0 else '<'} 0)"
             return name
     lv = LEVELS.get(k)
     return (lv[0][2] if v < lv[0][0] else lv[-1][2]) if lv else "—"
@@ -192,10 +240,11 @@ def hull_name(k, lo, hi):
     if fmt_range(k, lo, hi) == "any":
         return "Any"
     if k == 5:
-        if -500 <= lo <= 500 and hi >= 10000:
-            return "W > 0 side" + (" (+ valleys)" if lo < 0 else "")
-        if lo <= -10000 and -500 <= hi <= 500:
-            return "W < 0 side" + (" (+ valleys)" if hi > 0 else "")
+        if -500 <= lo < -2 and hi >= 10000:
+            return "Variant (W > 0) + valleys"
+        if lo <= -10000 and 2 < hi <= 500:
+            return "Normal (W < 0) + valleys"
+        return w_side(lo, hi)
     n = level_names(k, lo, hi)[0]
     return n
 

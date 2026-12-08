@@ -89,6 +89,13 @@ hiddenimports = (
         "topy_family", "topy_gpu", "lake_portals", "mc_checker", "session_confirm", "spawn_check",
         "feature116", "qtui.feature_confirm",
         "loot_native", "loot_exact", "loot_finder", "ruined_portal_filter", "spawn_exact",
+        # (09/12) the 3D view (its worker processes unpickle world3d_jobs; struct3d imports the jigsaw
+        # structures with importlib) and the Ravine condition
+        "world3d", "world3d_jobs", "world3d_models", "world3d_mesh", "world3d_263", "deco", "deco_core",
+        "deco_features", "deco_trees", "deco_cave", "deco_noise", "deco_vm", "struct3d", "struct3d_tpl",
+        "struct3d_scattered", "struct3d_stronghold", "struct3d_monument", "struct3d_legacy", "blocks3d",
+        "shaderpack", "mc_assets", "mcnoise", "surface_ice", "ancient_city_loot", "jigsaw_extra", "jigsaw",
+        "ravine_stats", "desert_well",
         # Qt: the stylesheet uses url(*.svg) → qsvg image-format plugin → Qt6Svg
         "PySide6.QtSvg",
         # map_engine noise resize

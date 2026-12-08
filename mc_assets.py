@@ -264,7 +264,12 @@ class Assets:
         p = f"assets/minecraft/textures/{ref}.png"
         img = None
         if self.has(p):
-            img = QImage.fromData(self.read(p))
+            data = self.read(p)
+            # (06/12) the format named: without it Qt asks its image plugins one by one what the data is, for each
+            # texture (a plugin that fails to load on some PCs: 0xc0000139 in crash.log at every start)
+            img = QImage.fromData(data, "PNG")
+            if img.isNull():
+                img = QImage.fromData(data)
             if not img.isNull():
                 img = img.convertToFormat(QImage.Format.Format_ARGB32)
                 w, h = img.width(), img.height()

@@ -23,6 +23,17 @@ from PySide6.QtWidgets import QWidget
 from . import motion, theme
 
 LIGHT_R = 300.0          # the light under the blocks
+_HOLD = [0.0]            # (09/12) monotonic time until which Home's animations wait (a list scrolls)
+
+
+def hold(seconds=0.3):
+    """(09/12) a list of Home is being scrolled: the light and the hero's map pause their frames meanwhile
+    (each of their frames repaints what is under them: the scroll went at a fraction of its rate)"""
+    _HOLD[0] = max(_HOLD[0], time.monotonic() + seconds)
+
+
+def held() -> bool:
+    return time.monotonic() < _HOLD[0]
 RIM_R = 230.0            # the reach of the lit rims
 MAX_SPARKS = 20
 
@@ -66,6 +77,7 @@ class HomeLights(QObject):
         self._acc = 0.0
         self._clock = time.monotonic()
         self._dirty = QRect()
+        self._sig = None                # (09/12) what the last frame drew: unchanged → nothing repainted
         self._sprites = {}
         self._timer = QTimer(host)
         self._timer.setTimerType(Qt.TimerType.PreciseTimer)
@@ -161,7 +173,13 @@ class HomeLights(QObject):
         self.rings = [r for r in self.rings if now - r[2] < 0.9]
         new = self._bounds()
         dirty = old.united(new)
-        if not dirty.isEmpty():
+        # (09/12) a light that has settled (the mouse still, no sparks) or a list being scrolled: no repaint —
+        # the layers lie over the whole page, so each repaint also redrew the cards under it, ~140 × / s
+        sig = None if self.pos is None else (round(self.pos.x() * 2), round(self.pos.y() * 2), round(self.a * 100),
+                                             self.col.rgba())
+        settled = sig is not None and sig == self._sig and not self.sparks and not self.rings
+        self._sig = sig
+        if not dirty.isEmpty() and not settled and not held():
             self.over.update(dirty)
         if not inside and self.a < 0.01 and not self.sparks and not self.rings:
             self.a = 0.0

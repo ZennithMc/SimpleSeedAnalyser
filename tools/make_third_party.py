@@ -33,6 +33,16 @@ sec("seed-checker — jellejurre (Minecraft check, tools/checker)\n"
     "Used to confirm results with the real Minecraft world generation. SSA ships a\n"
     "modified copy of its SeedChunkGenerator.java (tools/checker/overrides); the\n"
     "upstream repository does not state a licence. Used with credit.")
+_ph = sorted(glob.glob(os.path.join(ROOT, "assets", "shaderpacks", "photon*.zip")))
+if _ph:
+    import zipfile
+    sec("Photon Shaders — SixthSurge (Benjamin Stott) — 3D view shader pack (assets/shaderpacks)\n"
+        "https://github.com/sixthsurge/photon",
+        "The 3D view can render the world with the Photon shader pack, shipped unmodified\n"
+        "as assets/shaderpacks/%s (its LICENSE is inside the zip). SSA is free\n"
+        "and Photon is redistributed for free, under the terms below; it stays a separate\n"
+        "file and is not covered by SSA's GPL. Thanks to SixthSurge.\n\n" % os.path.basename(_ph[-1])
+        + zipfile.ZipFile(_ph[-1]).read("LICENSE").decode("utf-8", "replace").replace("\r", ""))
 sec("Qt 6 and PySide6 / Shiboken6 — The Qt Company (LGPL-3.0)\nhttps://www.qt.io  ·  https://pypi.org/project/PySide6/",
     "SimpleSeedAnalyser uses Qt 6 through PySide6 under the GNU Lesser General Public\n"
     "License v3. The Qt / PySide6 libraries are shipped unmodified as separate shared\n"

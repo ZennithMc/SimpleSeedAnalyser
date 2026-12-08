@@ -1,4 +1,4 @@
-## SimpleSeedAnalyser (SSA)  v2.0.0
+## SimpleSeedAnalyser (SSA)  v2.1.0
 A free seedfinding tool for Minecraft Java (1.16 → 26.3, Overworld, Large Biomes), built on **Cubiomes**.
 Think of it as an improved Cubiomes Viewer: many additional seedfinding features, and it will keep getting updates.
 
@@ -39,6 +39,7 @@ SimpleSeedAnalyser stands on the shoulders of the Minecraft seedfinding communit
 - **[12-eye](https://github.com/Gaider10/12-eye)** by Gaider10 — the stronghold piece simulator used to find exact portal rooms (CPU and GPU layout search).
 - **[TreeCracker](https://github.com/Gaider10/TreeCracker)** / **PopulationCrr** by Gaider10, **[tree-cracker](https://github.com/Nel-S/tree-cracker)** by NelS and **[SeedCrackerX](https://github.com/19MisterX98/SeedcrackerX)** by 19MisterX98 — the methods that SSA's Crack tab follows (its code is written from scratch; full list in `THIRD_PARTY_LICENSES.txt`).
 - **[seed-checker](https://github.com/jellejurre/seed-checker)** by jellejurre — runs the real Minecraft world generation to confirm results (broken portals, spawn checks). SSA ships a modified copy of its `SeedChunkGenerator.java` (`tools/checker/overrides`).
+- **[Photon Shaders](https://github.com/sixthsurge/photon)** by SixthSurge — the shader pack the 3D view can render with (Settings → Shaders). Shipped unmodified and for free as `assets/shaderpacks/photon_v1.4.zip`, under its own license (included in the zip and in `THIRD_PARTY_LICENSES.txt`).
 - **[Qt / PySide6](https://www.qt.io)** (LGPL-3.0), **NumPy**, **Pillow**, **python-zstandard**, **PyInstaller**.
 - The **Minecraft seedfinding community** — for documenting the algorithms (LCG seeds, stronghold rings, biome noise) that make tools like SSA possible.
 - Minecraft is a trademark of **Mojang Studios / Microsoft**. SSA is an unofficial third-party tool, not affiliated with them. The game data in `loot_tables/` (loot tables, structure templates) is Mojang's; textures are read from your own Minecraft installation, never shipped.

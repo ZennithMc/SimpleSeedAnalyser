@@ -125,6 +125,27 @@ def register_terrain(raw):
             f(addr(T.cv_alloc), addr(T.cv_init), addr(T.cv_surface), addr(T.cv_solid_top),
               addr(T.cv_chunk))
             ok = True
+            b = getattr(raw, "ssa_set_terrain_both", None)          # (08/12) ravines: one pass
+            if b is not None and hasattr(T, "cv_chunk_both"):
+                b.argtypes = [ct.c_void_p]
+                b.restype = None
+                b(addr(T.cv_chunk_both))
+            b = getattr(raw, "ssa_set_terrain_init_large", None)    # (09/12) Large Biomes terrain
+            if b is not None and hasattr(T, "cv_init_large"):
+                b.argtypes = [ct.c_void_p]
+                b.restype = None
+                b(addr(T.cv_init_large))
+                g = getattr(raw, "ssa_tf_set_large", None)
+                if g is not None:
+                    import cubiomes_wrap
+                    g.argtypes = [ct.c_int]
+                    g.restype = None
+                    g(1 if cubiomes_wrap.get_large_biomes() else 0)
+            b = getattr(raw, "ssa_set_terrain_bands", None)         # (09/12) ravines: the layers needed
+            if b is not None and hasattr(T, "cv_chunk_bands"):
+                b.argtypes = [ct.c_void_p]
+                b.restype = None
+                b(addr(T.cv_chunk_bands))
     except Exception:
         ok = False
     _REG[id(raw)] = ok

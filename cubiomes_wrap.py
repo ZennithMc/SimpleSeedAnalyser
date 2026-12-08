@@ -73,6 +73,15 @@ def set_large_biomes(active: bool) -> None:
     global _large_biomes_active
     _large_biomes_active = bool(active)
     os.environ["SSA_LARGE_BIOMES"] = "1" if _large_biomes_active else "0"
+    try:                                  # (09/12) the C engine's terrain (wells, ravines, villages' heights…)
+        lib = _singleton._lib if _singleton is not None else None
+        f = getattr(lib, "ssa_tf_set_large", None) if lib is not None else None
+        if f is not None:
+            f.argtypes = [ctypes.c_int]
+            f.restype = None
+            f(1 if _large_biomes_active else 0)
+    except Exception:
+        pass
 
 
 def apply_large_ctx(lib, ctx) -> None:

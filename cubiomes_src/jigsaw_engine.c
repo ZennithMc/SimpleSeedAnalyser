@@ -436,11 +436,13 @@ static inline int jdiv2(int a) { return a / 2; }     /* C: toward zero, as Java 
 /* out: per piece 13 ints (el, pos xyz, rot, box 6, gld, njunc), then the junctions
  * (x, y, z, dy, rigid) of every piece in piece order; centre[3]. Returns the number
  * of pieces, 0 none (empty start / no named jigsaw), -1 error / too small. */
-JEXPORT int ssa_jig_generate(void *dp, int mc, uint64_t seed, int cx, int cz,
-                             const int32_t *starts, int nstarts, int start_y, int size,
-                             int mh, int mv, int start_name, int hack, int legacy, int hmode,
-                             int32_t *out, int cap_pieces, int32_t *jout, int cap_junc,
-                             int32_t *centre)
+/* (03/12) + trial chambers: start Y drawn uniformly in [start_y, start_hi] first (start_hi < start_y: fixed
+ * start_y), no_proj: no heightmap (bottom = the start's Y), pad: dimension_padding (the outer box stays pad
+ * blocks from the world's bottom and top). */
+static int jig_generate(void *dp, int mc, uint64_t seed, int cx, int cz,
+                        const int32_t *starts, int nstarts, int start_y, int start_hi, int no_proj, int pad,
+                        int size, int mh, int mv, int start_name, int hack, int legacy, int hmode,
+                        int32_t *out, int cap_pieces, int32_t *jout, int cap_junc, int32_t *centre)
 {
     const JData *d = (const JData *)dp;
     if (!d) return -1;
@@ -456,6 +458,7 @@ JEXPORT int ssa_jig_generate(void *dp, int mc, uint64_t seed, int cx, int cz,
     JCtx C;
     memset(&C, 0, sizeof C);
     C.d = d; C.r = &r; C.h = &H; C.depth_max = size; C.hack = hack; C.legacy = legacy;
+    if (start_hi >= start_y) start_y += nextInt(&r, start_hi - start_y + 1);   /* (03/12) trial chambers */
     int sp = starts[0];
     if (nstarts > 1) sp = starts[nextInt(&r, nstarts)];     /* 1.16.1 bastions */
     int crot = nextInt(&r, 4);
@@ -476,7 +479,7 @@ JEXPORT int ssa_jig_generate(void *dp, int mc, uint64_t seed, int cx, int cz,
     int box[6];
     if (!ebox(d, cel, pos, crot, box)) goto done;
     int centerX = jdiv2(box[3] + box[0]), centerZ = jdiv2(box[5] + box[2]);
-    int bottomY = start_name >= 0 ? pos[1] : pos[1] + height_at(&H, centerX, centerZ);
+    int bottomY = (start_name >= 0 || no_proj) ? pos[1] : pos[1] + height_at(&H, centerX, centerZ);
     int dy = bottomY - (box[1] + 1);
     box[1] += dy; box[4] += dy;
     int ppos[3] = {pos[0], pos[1] + dy, pos[2]};
@@ -484,8 +487,8 @@ JEXPORT int ssa_jig_generate(void *dp, int mc, uint64_t seed, int cx, int cz,
     int centerY = bottomY + vy;
     if (centre) { centre[0] = centerX; centre[1] = centerY; centre[2] = centerZ; }
     if (size > 0) {
-        int outer[6] = {centerX - mh, imax(centerY - mv, J_MIN_Y), centerZ - mh,
-                        centerX + mh + 1, imin(centerY + mv + 1, J_MAX_Y + 1), centerZ + mh + 1};
+        int outer[6] = {centerX - mh, imax(centerY - mv, J_MIN_Y + pad), centerZ - mh,
+                        centerX + mh + 1, imin(centerY + mv + 1, J_MAX_Y + 1 - pad), centerZ + mh + 1};
         int f0 = new_free(&C, outer);
         if (f0 >= 0) {
             free_add(&C.fr[f0], box);
@@ -531,4 +534,25 @@ done:
     free(C.fr); free(C.pc); free(C.jn); free(C.q);
     free(H.keys); free(H.vals);
     return ret;
+}
+
+JEXPORT int ssa_jig_generate(void *dp, int mc, uint64_t seed, int cx, int cz,
+                             const int32_t *starts, int nstarts, int start_y, int size,
+                             int mh, int mv, int start_name, int hack, int legacy, int hmode,
+                             int32_t *out, int cap_pieces, int32_t *jout, int cap_junc,
+                             int32_t *centre)
+{
+    return jig_generate(dp, mc, seed, cx, cz, starts, nstarts, start_y, start_y - 1, 0, 0, size, mh, mv,
+                        start_name, hack, legacy, hmode, out, cap_pieces, jout, cap_junc, centre);
+}
+
+/* (03/12) the same with the trial chambers' start height, no projection and padding */
+JEXPORT int ssa_jig_generate2(void *dp, int mc, uint64_t seed, int cx, int cz,
+                              const int32_t *starts, int nstarts, int start_lo, int start_hi, int no_proj,
+                              int pad, int size, int mh, int mv, int start_name, int hack, int legacy,
+                              int hmode, int32_t *out, int cap_pieces, int32_t *jout, int cap_junc,
+                              int32_t *centre)
+{
+    return jig_generate(dp, mc, seed, cx, cz, starts, nstarts, start_lo, start_hi, no_proj, pad, size, mh, mv,
+                        start_name, hack, legacy, hmode, out, cap_pieces, jout, cap_junc, centre);
 }

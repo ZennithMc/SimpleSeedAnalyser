@@ -7,8 +7,9 @@ humidity, sometimes depth) and a list of TERRAINS (continentalness + erosion +
 weirdness). A spot gets the biome when it matches one climate of a group AND
 one terrain of that same group (biome_climate.grouped: exactly the game's
 parameter boxes). Each value is shown with the game's own level name (Cold,
-Far inland, E2, Peaks…) and its exact range ×10000, the unit of SSA's climate
-conditions.
+Far inland, Peaks…; erosion named from Jagged to Swamp — 09/12) and its exact range
+×10000, the unit of SSA's climate conditions. Peaks & valleys (09/12) is worked out
+from the weirdness, as the game does.
 
 Opened from the Tools menu, or from the map (right-click, overworld 1.18+)
 with the spot's values: what the spot meets is green, what it misses red.
@@ -25,7 +26,8 @@ from PySide6.QtWidgets import (QDialog, QFrame, QGridLayout, QHBoxLayout, QLabel
 from . import theme
 
 NAMES = {0: "Temperature", 1: "Humidity", 2: "Continentalness", 3: "Erosion", 4: "Depth",
-         5: "Weirdness"}
+         5: "Weirdness", 6: "Peaks & valleys"}
+PV = 6           # (09/12) peaks & valleys: not one of the game's 6 parameters, made from the weirdness
 OK_COL, BAD_COL = "#3fd6a0", "#e5737a"
 
 
@@ -91,9 +93,11 @@ class BiomeClimateDialog(QDialog):
         self.scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         right.addWidget(self.scroll, 1)
-        foot = QLabel("Erosion: E0 = the most mountainous … E6 = the flattest.   "
-                      "Weirdness: the terrain shape (valleys · low · mid · high · peaks); "
-                      "its sign (W > 0 / W < 0) picks the variant biomes.   "
+        foot = QLabel("Erosion (the game's levels 0 → 6): Jagged · Mountainous · Plateau · Hilly · Flat · "
+                      "Windswept · Swamp.   "
+                      "Weirdness: its sign picks the biome — Normal (W < 0) or its Variant (W > 0).   "
+                      "Peaks & valleys: worked out from the weirdness (1 − |3|W| − 2|): "
+                      "Valleys · Low · Mid · High · Peaks.   "
                       "Numbers ×10 000, as in SSA's climate conditions.")
         foot.setObjectName("Or"); foot.setWordWrap(True)
         right.addWidget(foot)
@@ -122,19 +126,24 @@ class BiomeClimateDialog(QDialog):
         lay = QHBoxLayout(w); lay.setContentsMargins(12, 8, 12, 8); lay.setSpacing(14)
         t = QLabel(f"<b>This spot</b><br><span style='color:{theme.TEXT3}'>{where}</span>")
         lay.addWidget(t)
-        for k in (0, 1, 2, 3, 5):
-            name = bc.level_of(k, pt[k])
+        for k in (0, 1, 2, 3, 5, PV):
+            v = bc.pv_of(pt[5]) if k == PV else pt[k]
+            name = bc.level_of(k, v)
             lab = QLabel(f"<span style='color:{theme.TEXT3}; font-size:8pt'>{NAMES[k]}</span><br>"
-                         f"<b>{html.escape(name)}</b> <span style='font-family:monospace'>{pt[k]:+d}</span>")
+                         f"<b>{html.escape(name)}</b> <span style='font-family:monospace'>{v:+d}</span>")
+            lab.setToolTip(bc.LEVEL_HINT.get(k, ""))
             lay.addWidget(lab)
         lay.addStretch(1)
         return w
 
-    def _chip(self, k, ivs, value=None):
+    def _chip(self, k, ivs, value=None, fit=None):
         bc = self.bc
         c = QFrame(); c.setObjectName("Chip")
-        if value is not None:
+        if fit is not None:
+            c.setProperty("fit", "yes" if fit else "no")
+        elif value is not None:
             c.setProperty("fit", "yes" if bc.fits(ivs, value) else "no")
+        c.setToolTip(bc.LEVEL_HINT.get(k, ""))
         lay = QVBoxLayout(c); lay.setContentsMargins(10, 5, 10, 6); lay.setSpacing(0)
         a = QLabel(NAMES[k]); a.setStyleSheet(f"color: {theme.TEXT3}; font-size: 7.5pt;")
         b = QLabel(bc.names_list(k, ivs)); bf = b.font(); bf.setBold(True); b.setFont(bf)
@@ -197,6 +206,8 @@ class BiomeClimateDialog(QDialog):
             r = QHBoxLayout(roww); r.setContentsMargins(4, 3, 4, 3); r.setSpacing(8)
             for k in (2, 3, 5):
                 r.addWidget(self._chip(k, tr[k], pt[k] if pt is not None else None))
+            # peaks & valleys: the same weirdness, told as the terrain's shape
+            r.addWidget(self._chip(PV, bc.pv_list(tr[5]), bc.pv_of(pt[5]) if pt is not None else None))
             r.addStretch(1)
             if pt is not None and clim_ok and all(bc.fits(tr[k], pt[k]) for k in (2, 3, 5)):
                 roww.setProperty("hit", "yes")
@@ -261,7 +272,9 @@ class BiomeClimateDialog(QDialog):
         g = QGridLayout(card); g.setContentsMargins(16, 12, 16, 14)
         g.setHorizontalSpacing(14); g.setVerticalSpacing(10)
         g.setColumnStretch(3, 1)
-        keys = [0, 1, 2, 3, 5] + ([4] if (lo[4], hi[4]) != (0, 10000) else [])
+        keys = [0, 1, 2, 3, 5, PV] + ([4] if (lo[4], hi[4]) != (0, 10000) else [])
+        pvs = [bc.pv_range(b[0][5], b[1][5]) for b in bc.boxes(self.mc, bid)]
+        lo, hi = list(lo) + [min(a for a, _b in pvs)], list(hi) + [max(b for _a, b in pvs)]
         all_in = True
         for r, k in enumerate(keys):
             a = QLabel(NAMES[k]); a.setStyleSheet(f"color: {theme.TEXT2};")
@@ -272,8 +285,9 @@ class BiomeClimateDialog(QDialog):
             n.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
             v = None
             if pt is not None:
-                v = pt[k]
-                all_in &= lo[k] <= v <= hi[k]
+                v = bc.pv_of(pt[5]) if k == PV else pt[k]
+                if k != PV:                       # (made from the weirdness: already checked)
+                    all_in &= lo[k] <= v <= hi[k]
             bar = _RangeBar(k, lo[k], hi[k], v, bc.LEVELS.get(k, []))
             g.addWidget(a, r, 0); g.addWidget(b, r, 1); g.addWidget(n, r, 2); g.addWidget(bar, r, 3)
         if pt is not None:

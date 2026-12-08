@@ -27,7 +27,8 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 _SRC_DIR = os.path.join(_HERE, "cubiomes_terrain")
 _SRC = ["terrain_bridge.c", "terrainnoise.c", "biomenoise.c", "noise.c",
         "biomes.c", "layers.c", "generator.c", "util.c",
-        "cave118.c"]       # (23/10) underground after the carvers (structure loot)
+        "cave118.c",       # (23/10) underground after the carvers (structure loot)
+        "world3d_native.c"]   # (22/11) the 3D view's decoration in C
 
 _LIB = None
 _AVAIL = None
@@ -148,6 +149,9 @@ def _load():
             lib.tb_free.argtypes = [ctypes.c_void_p]
             lib.tb_init.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_uint64]
             lib.tb_init.restype = ctypes.c_int
+            if hasattr(lib, "tb_init_large"):          # (09/12) Large Biomes
+                lib.tb_init_large.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_uint64, ctypes.c_int]
+                lib.tb_init_large.restype = ctypes.c_int
             lib.tb_surface_y.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
                                          ctypes.c_int]   # +caves
             lib.tb_surface_y.restype = ctypes.c_int
@@ -183,6 +187,9 @@ def _load():
                 lib.cv_free.argtypes = [ctypes.c_void_p]
                 lib.cv_init.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_uint64]
                 lib.cv_init.restype = ctypes.c_int
+                if hasattr(lib, "cv_init_large"):      # (09/12) Large Biomes
+                    lib.cv_init_large.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_uint64, ctypes.c_int]
+                    lib.cv_init_large.restype = ctypes.c_int
                 lib.cv_chunk.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
                                          ctypes.POINTER(ctypes.c_int), ctypes.c_int,
                                          ctypes.POINTER(ctypes.c_uint8), ctypes.c_int]
@@ -197,6 +204,25 @@ def _load():
                 lib.cv_surface.restype = ctypes.c_int
                 lib.cv_solid_top.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
                 lib.cv_solid_top.restype = ctypes.c_int
+                if hasattr(lib, "cv_chunk_both"):             # (22/11) the 3D view
+                    lib.cv_chunk_both.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                                                  ctypes.c_void_p, ctypes.c_void_p]
+                    lib.cv_chunk_both.restype = ctypes.c_int
+                if hasattr(lib, "cv_chunk_both_ex"):          # (27/11) + the structures' Beardifier
+                    lib.cv_chunk_both_ex.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                                                     ctypes.POINTER(ctypes.c_int), ctypes.c_int,
+                                                     ctypes.POINTER(ctypes.c_int), ctypes.c_int,
+                                                     ctypes.c_void_p, ctypes.c_void_p]
+                    lib.cv_chunk_both_ex.restype = ctypes.c_int
+                if hasattr(lib, "cv_chunk_both_ex2"):         # (27/11) + the carvers' cells
+                    lib.cv_chunk_both_ex2.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                                                      ctypes.POINTER(ctypes.c_int), ctypes.c_int,
+                                                      ctypes.POINTER(ctypes.c_int), ctypes.c_int,
+                                                      ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+                    lib.cv_chunk_both_ex2.restype = ctypes.c_int
+                if hasattr(lib, "cv_prelim"):                 # (21/11) the 3D view's surface rules
+                    lib.cv_prelim.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+                    lib.cv_prelim.restype = ctypes.c_int
             except AttributeError:
                 pass
             _LIB, _AVAIL = lib, True
@@ -310,7 +336,18 @@ def surface_grid_gpu(mc, seed, x0, z0, w, h, step=1, caves=True):
 _TLS_GRID = threading.local()
 
 
-def _thread_ctx(mc, seed):
+def _want_large(large):
+    """(09/12) the world type of a terrain call: given, or SSA's Large Biomes setting (None)"""
+    if large is None:
+        try:
+            import cubiomes_wrap
+            return bool(cubiomes_wrap.get_large_biomes())
+        except Exception:
+            return False
+    return bool(large)
+
+
+def _thread_ctx(mc, seed, large=None):
     _load()
     if not _AVAIL:
         raise RuntimeError("terrain lib unavailable: " + _ERR)
@@ -320,14 +357,22 @@ def _thread_ctx(mc, seed):
         if not ctx:
             raise RuntimeError("tb_alloc failed")
         _TLS_GRID.ctx = ctx
-    if not _LIB.tb_init(ctx, int(mc), ctypes.c_uint64(int(seed) & 0xFFFFFFFFFFFFFFFF)):
+    lg = _want_large(large)
+    if lg and hasattr(_LIB, "tb_init_large"):
+        ok = _LIB.tb_init_large(ctx, int(mc), ctypes.c_uint64(int(seed) & 0xFFFFFFFFFFFFFFFF), 1)
+    elif hasattr(_LIB, "tb_init_large"):
+        ok = _LIB.tb_init_large(ctx, int(mc), ctypes.c_uint64(int(seed) & 0xFFFFFFFFFFFFFFFF), 0)
+    else:
+        ok = _LIB.tb_init(ctx, int(mc), ctypes.c_uint64(int(seed) & 0xFFFFFFFFFFFFFFFF))
+    if not ok:
         raise RuntimeError("tb_init failed (unsupported version?)")
     return ctx
 
 
-def surface_grid_exact(mc, seed, x0, z0, w, h, step=1, caves=True):
-    """Grille de surface Y EXACTE (bloc solide le plus haut), int32[h, w], CPU."""
-    ctx = _thread_ctx(mc, seed)
+def surface_grid_exact(mc, seed, x0, z0, w, h, step=1, caves=True, large=None):
+    """Grille de surface Y EXACTE (bloc solide le plus haut), int32[h, w], CPU.
+    (09/12) large: Large Biomes (None: SSA's setting)."""
+    ctx = _thread_ctx(mc, seed, large)
     w, h = int(w), int(h)
     out = np.empty(w * h, dtype=np.int32)
     _LIB.tb_surface_grid(ctx, int(x0), int(z0), w, h, int(step), 1 if caves else 0,
@@ -405,15 +450,20 @@ def precise_y_filter_ctx(seeds, mc, at_x, at_z, r, y_min, y_max,
 
 
 class TerrainEngine:
-    """One engine per (seed, mc). Holds a per-seed noise-column cache (in C)."""
-    def __init__(self, seed, mc=MC_1_18):
+    """One engine per (seed, mc). Holds a per-seed noise-column cache (in C).
+    (09/12) large: Large Biomes (None: SSA's setting); the GPU path is normal worlds only."""
+    def __init__(self, seed, mc=MC_1_18, large=None):
         _load()
         if not _AVAIL:
             raise RuntimeError("terrain lib unavailable: " + _ERR)
         self._ctx = _LIB.tb_alloc()
         if not self._ctx:
             raise RuntimeError("tb_alloc failed")
-        if not _LIB.tb_init(self._ctx, int(mc), ctypes.c_uint64(int(seed) & 0xFFFFFFFFFFFFFFFF)):
+        self.large = _want_large(large)
+        sd = ctypes.c_uint64(int(seed) & 0xFFFFFFFFFFFFFFFF)
+        ok = (_LIB.tb_init_large(self._ctx, int(mc), sd, 1 if self.large else 0) if hasattr(_LIB, "tb_init_large")
+              else _LIB.tb_init(self._ctx, int(mc), sd))
+        if not ok:
             raise RuntimeError("tb_init failed (unsupported version?)")
         self.seed = int(seed)
         self.mc = int(mc)
@@ -430,7 +480,7 @@ class TerrainEngine:
         caves=True -> full exact; caves=False -> terrain shape with no caves."""
         _cv = 1 if caves else 0
         out = np.empty(int(w) * int(h), dtype=np.int32)
-        g = _gpu()
+        g = _gpu() if not self.large else None       # (09/12) the GPU terrain has no Large Biomes
         if g is not None:
             import time as _t
             _t0 = _t.perf_counter()
@@ -473,35 +523,47 @@ CV_SOLID, CV_AIR, CV_WATER, CV_LAVA = 0, 1, 2, 3
 _CV_TLS = threading.local()
 
 
-def _cv_ctx(seed, mc):
+def _cv_ctx(seed, mc, large=None):
+    """(09/12) large: Large Biomes (None: SSA's setting) — its climate shapes the terrain"""
     _load()
     if not _AVAIL or not hasattr(_LIB, "cv_chunk"):
         return None
     st = getattr(_CV_TLS, "st", None)
-    key = (int(mc), int(seed) & ((1 << 64) - 1))
+    lg = _want_large(large) and hasattr(_LIB, "cv_init_large")
+    key = (int(mc), int(seed) & ((1 << 64) - 1), lg)
     if st is None or st[0] != key:
         ctx = st[1] if st is not None else _LIB.cv_alloc()
-        if not _LIB.cv_init(ctx, key[0], key[1]):
+        ok = (_LIB.cv_init_large(ctx, key[0], key[1], 1 if lg else 0) if hasattr(_LIB, "cv_init_large")
+              else _LIB.cv_init(ctx, key[0], key[1]))
+        if not ok:
             return None
         st = (key, ctx)
         _CV_TLS.st = st
     return st[1]
 
 
-def first_occupied(seed, mc, x, z):
+def first_occupied(seed, mc, x, z, large=None):
     """(24/10) getFirstOccupiedHeight(WORLD_SURFACE_WG): the highest solid OR fluid
     block straight after the noise (1.18 → 26.2), per-block exact. None if n/a."""
-    ctx = _cv_ctx(seed, mc)
+    ctx = _cv_ctx(seed, mc, large)
     if ctx is None or not hasattr(_LIB, "cv_surface"):
         return None
     return int(_LIB.cv_surface(ctx, int(x), int(z)))
 
 
-def chunk_underground_ex(seed, mc, cx, cz, rigids=(), junctions=(), flags=0):
+def prelim_surface(seed, mc, x, z, large=None):
+    """(21/11) router.preliminary_surface_level at a block column (1.18 → 26.2). None if n/a."""
+    ctx = _cv_ctx(seed, mc, large)
+    if ctx is None or not hasattr(_LIB, "cv_prelim"):
+        return None
+    return int(_LIB.cv_prelim(ctx, int(x), int(z)))
+
+
+def chunk_underground_ex(seed, mc, cx, cz, rigids=(), junctions=(), flags=0, large=None):
     """(25/10) chunk_underground with the game's full Beardifier: rigids = (minX,
     minY, minZ, maxX, maxY, maxZ, type 0 bury / 1 beard_thin / 2 beard_box /
     3 encapsulate, groundLevelDelta), junctions = (x, groundY, z). None if n/a."""
-    ctx = _cv_ctx(seed, mc)
+    ctx = _cv_ctx(seed, mc, large)
     if ctx is None or not hasattr(_LIB, "cv_chunk_ex"):
         return None
     fr = [int(v) for b in rigids for v in b]
@@ -515,20 +577,61 @@ def chunk_underground_ex(seed, mc, cx, cz, rigids=(), junctions=(), flags=0):
     return bytes(out)
 
 
-def chunk_underground(seed, mc, cx, cz, bury_boxes=()):
-    """None when unavailable (lib missing / too old). bury_boxes: iterable of
-    (minX, minY, minZ, maxX, maxY, maxZ) of the BURY structure pieces near it."""
-    _load()
-    if not _AVAIL or not hasattr(_LIB, "cv_chunk"):
+def chunk_both(seed, mc, cx, cz, rigids=(), junctions=(), large=None):
+    """(22/11) The chunk's terrain before and after the carvers, one pass: (raw, carved) uint8 [384*256]
+    (0 stone, 1 air, 2 water, 3 lava…), or None. (27/11) rigids / junctions: the structures' Beardifier
+    (as chunk_underground_ex)."""
+    import numpy as np
+    ctx = _cv_ctx(seed, mc, large)
+    if ctx is None or not hasattr(_LIB, "cv_chunk_both"):
         return None
-    st = getattr(_CV_TLS, "st", None)
-    key = (int(mc), int(seed) & ((1 << 64) - 1))
-    if st is None or st[0] != key:
-        ctx = st[1] if st is not None else _LIB.cv_alloc()
-        if not _LIB.cv_init(ctx, key[0], key[1]):
+    raw = np.empty(384 * 256, np.uint8)
+    out = np.empty(384 * 256, np.uint8)
+    if rigids or junctions:
+        if not hasattr(_LIB, "cv_chunk_both_ex"):
             return None
-        st = (key, ctx)
-        _CV_TLS.st = st
+        fr = [int(v) for b in rigids for v in b]
+        fj = [int(v) for b in junctions for v in b]
+        ar = (ctypes.c_int * max(1, len(fr)))(*fr)
+        aj = (ctypes.c_int * max(1, len(fj)))(*fj)
+        if _LIB.cv_chunk_both_ex(ctx, int(cx), int(cz), ar, len(fr) // 8, aj, len(fj) // 3, raw.ctypes.data,
+                                 out.ctypes.data) < 0:
+            return None
+        return raw, out
+    if _LIB.cv_chunk_both(ctx, int(cx), int(cz), raw.ctypes.data, out.ctypes.data) < 0:
+        return None
+    return raw, out
+
+
+def chunk_carve(seed, mc, cx, cz, rigids=(), junctions=(), large=None):
+    """(27/11) chunk_both + the carvers' cells: (raw, carved, cset) — cset [384*256]: 0 where no carver went,
+    else the carve state + 1 (whatever the block was: the surface extensions' blocks get carved in the game),
+    or None (older lib)."""
+    import numpy as np
+    ctx = _cv_ctx(seed, mc, large)
+    if ctx is None or not hasattr(_LIB, "cv_chunk_both_ex2"):
+        return None
+    raw = np.empty(384 * 256, np.uint8)
+    out = np.empty(384 * 256, np.uint8)
+    cset = np.zeros(384 * 256, np.uint8)
+    fr = [int(v) for b in rigids for v in b]
+    fj = [int(v) for b in junctions for v in b]
+    ar = (ctypes.c_int * max(1, len(fr)))(*fr)
+    aj = (ctypes.c_int * max(1, len(fj)))(*fj)
+    if _LIB.cv_chunk_both_ex2(ctx, int(cx), int(cz), ar, len(fr) // 8, aj, len(fj) // 3, raw.ctypes.data,
+                              out.ctypes.data, cset.ctypes.data) < 0:
+        return None
+    return raw, out, cset
+
+
+def chunk_underground(seed, mc, cx, cz, bury_boxes=(), large=None):
+    """None when unavailable (lib missing / too old). bury_boxes: iterable of
+    (minX, minY, minZ, maxX, maxY, maxZ) of the BURY structure pieces near it.
+    (09/12) large: Large Biomes (None: SSA's setting)."""
+    ctx = _cv_ctx(seed, mc, large)
+    if ctx is None:
+        return None
+    st = (None, ctx)
     flat = [int(v) for b in bury_boxes for v in b]
     arr = (ctypes.c_int * max(1, len(flat)))(*flat)
     out = (ctypes.c_uint8 * (384 * 256))()
@@ -540,14 +643,14 @@ def chunk_underground(seed, mc, cx, cz, bury_boxes=()):
 _BANDS_LOCK = threading.Lock()
 
 
-def chunk_bands(seed, mc, cx, cz, buf, bands, bury_boxes=()):
+def chunk_bands(seed, mc, cx, cz, buf, bands, bury_boxes=(), large=None):
     """(31/10) chunk_underground for the 8-block layers `bands` (bit k: y -64 + 8k ..
     +7) only, written into `buf` (a bytearray of 384 * 256; the other layers are left
     as they are). False when unavailable."""
     _load()
     if not _AVAIL or not hasattr(_LIB, "cv_chunk_bands"):
         return False
-    ctx = _cv_ctx(seed, mc)
+    ctx = _cv_ctx(seed, mc, large)
     if ctx is None:
         return False
     f = _LIB.cv_chunk_bands

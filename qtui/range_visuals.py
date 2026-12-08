@@ -268,6 +268,9 @@ BANDS = {
                   (None, "Mid", "#8fb878")],
 }
 DOMAIN = {"Continentalness": (-12000, 10000)}
+# (09/12) erosion's indexes by name, as in Tools → Biome climate requirements
+ERO_NAMES = {"0": "Jagged", "1": "Mountainous", "2": "Plateau", "3": "Hilly", "4": "Flat", "5": "Windswept",
+             "6": "Swamp"}
 
 
 class ClimateBand(QWidget):
@@ -418,7 +421,8 @@ class ClimateBand(QWidget):
             if seg is not None:
                 lo = "−∞" if seg[2] is None else str(seg[2])
                 up = "+∞" if seg[3] is None else str(seg[3])
-                name = seg[4] if self.param != "Erosion" else f"Erosion {seg[4]}"
+                name = seg[4] if self.param != "Erosion" else \
+                    f"Erosion {seg[4]} · " + ERO_NAMES.get(seg[4], "")
                 QToolTip.showText(e.globalPos(), f"{name}   {lo} … {up}\nClick: this band · Shift + click: up to it",
                                   self)
             else:

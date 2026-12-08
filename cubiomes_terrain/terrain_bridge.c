@@ -38,30 +38,36 @@ typedef struct {
     int      n_used;             /* entrées valides dans le cache */
     ColCache cache[CACHE_SIZE];
     void    *cv;                 /* (24/10) cave118 context: aquifer-exact surface */
+    int      large;              /* (09/12) Large Biomes */
 } TBContext;
 
 void *cv_alloc(void);
 void cv_free(void *p);
 int cv_init(void *p, int mc, uint64_t seed);
+int cv_init_large(void *p, int mc, uint64_t seed, int large);
 int cv_solid_top(void *p, int x, int z);
 
 EXPORT void *tb_alloc(void)      { return calloc(1, sizeof(TBContext)); }
 EXPORT void  tb_free(void *p)    { if (p) cv_free(((TBContext *)p)->cv); free(p); }
 
 /* (re)initialise for a seed+version. Returns 1 on success, 0 on failure. */
-EXPORT int tb_init(void *p, int mc, uint64_t seed)
+/* (09/12) with the world type: Large Biomes */
+EXPORT int tb_init_large(void *p, int mc, uint64_t seed, int large)
 {
     TBContext *c = (TBContext *)p;
-    if (c->ready && c->mc == mc && c->seed == seed) return 1;
+    large = large != 0;
+    if (c->ready && c->mc == mc && c->seed == seed && c->large == large) return 1;
     void *cv = c->cv;
     memset(c, 0, sizeof(*c));
     c->cv = cv;
-    if (cv && !cv_init(cv, mc, seed)) { cv_free(cv); c->cv = NULL; }
-    if (!setupTerrainNoise(&c->tn, mc, 0)) return 0;
+    if (cv && !cv_init_large(cv, mc, seed, large)) { cv_free(cv); c->cv = NULL; }
+    if (!setupTerrainNoise(&c->tn, mc, large ? LARGE_BIOMES : 0)) return 0;
     if (!initTerrainNoise(&c->tn, seed, DIM_OVERWORLD)) return 0;
-    c->ready = 1; c->mc = mc; c->seed = seed;
+    c->ready = 1; c->mc = mc; c->seed = seed; c->large = large;
     return 1;
 }
+
+EXPORT int tb_init(void *p, int mc, uint64_t seed) { return tb_init_large(p, mc, seed, 0); }
 
 /* cached noise column for cell (cx,cz) at the given caves mode (open-addressing,
  * linear probe). caves is part of the key so both modes coexist in the cache. */
@@ -104,7 +110,7 @@ EXPORT int tb_surface_y(void *p, int x, int z, int caves)
     if (caves) {                 /* (24/10) the exact one: noise + aquifer barriers */
         if (!c->cv) {
             c->cv = cv_alloc();
-            if (c->cv && !cv_init(c->cv, c->mc, c->seed)) { cv_free(c->cv); c->cv = NULL; }
+            if (c->cv && !cv_init_large(c->cv, c->mc, c->seed, c->large)) { cv_free(c->cv); c->cv = NULL; }
         }
         if (c->cv) {
             int t = cv_solid_top(c->cv, x, z);

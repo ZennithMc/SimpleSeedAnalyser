@@ -903,10 +903,10 @@ class MainWindow(QMainWindow):
     def changeEvent(self, e):
         super().changeEvent(e)
         from PySide6.QtCore import QEvent, QTimer
-        if e.type() == QEvent.Type.WindowStateChange and self.isFullScreen():
+        if e.type() == QEvent.Type.WindowStateChange and self.isFullScreen() and getattr(self, "_full_on", True):
             QTimer.singleShot(0, self._fullscreen_border)
 
-    def _fullscreen_border(self):
+    def _fullscreen_border(self, on=True):
         """(13/11) Windows: the Crack tab's 3D view (QOpenGLWidget) makes the whole
         window an OpenGL one, and a fullscreen OpenGL window is not composited by the
         DWM: menus, combo lists, tooltips and dialogs then open BEHIND it (the Add
@@ -914,7 +914,7 @@ class MainWindow(QMainWindow):
         in fullscreen (QWindowsWindowFunctions::setHasBorderInFullScreen, private in
         Qt 6), set here through the Win32 API; Qt restores its own style when the
         window leaves fullscreen."""
-        if sys.platform != "win32" or not self.isFullScreen():
+        if sys.platform != "win32" or (on and not self.isFullScreen()):
             return
         try:
             import ctypes
@@ -928,22 +928,78 @@ class MainWindow(QMainWindow):
             GWL_STYLE, WS_BORDER = -16, 0x00800000
             hwnd = wintypes.HWND(int(self.winId()))
             st = get(hwnd, GWL_STYLE)
-            if not st & WS_BORDER:
+            if on and not st & WS_BORDER:
                 put(hwnd, GWL_STYLE, st | WS_BORDER)
-                # NOSIZE | NOMOVE | NOZORDER | NOACTIVATE | FRAMECHANGED
-                u.SetWindowPos(hwnd, None, 0, 0, 0, 0, 0x1 | 0x2 | 0x4 | 0x10 | 0x20)
+                self._border_added = True
+            elif not on and getattr(self, "_border_added", False):
+                # (27/11) leaving: our border off again before Qt restores its style (with it left on, Qt kept
+                # the window at the screen's size: F11 / "Leave fullscreen" seemed to do nothing)
+                self._border_added = False
+                put(hwnd, GWL_STYLE, st & ~WS_BORDER)
+            else:
+                return
+            # NOSIZE | NOMOVE | NOZORDER | NOACTIVATE | FRAMECHANGED
+            u.SetWindowPos(hwnd, None, 0, 0, 0, 0, 0x1 | 0x2 | 0x4 | 0x10 | 0x20)
         except Exception as ex:                          # noqa: BLE001 — cosmetic only
             print(f"[fullscreen] border: {ex}", flush=True)
 
+    def _restore_frame(self):
+        """(28/11) Windows: out of full screen, the window's title bar and borders back (Qt restores the style it
+        saved; with the DWM border workaround the window came back without its frame — no ✕, no title to drag).
+        The usual overlapped window style is put back if it is missing."""
+        if sys.platform != "win32" or getattr(self, "_full_on", False) or self.isFullScreen():
+            return
+        try:
+            import ctypes
+            from ctypes import wintypes
+            u = ctypes.windll.user32
+            get, put = u.GetWindowLongPtrW, u.SetWindowLongPtrW
+            get.restype, get.argtypes = ctypes.c_ssize_t, [wintypes.HWND, ctypes.c_int]
+            put.restype, put.argtypes = ctypes.c_ssize_t, [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+            u.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                                       ctypes.c_int, ctypes.c_int, ctypes.c_uint]
+            GWL_STYLE, WS_POPUP, WS_OVERLAPPEDWINDOW, WS_CAPTION = -16, 0x80000000, 0x00CF0000, 0x00C00000
+            hwnd = wintypes.HWND(int(self.winId()))
+            st = get(hwnd, GWL_STYLE) & 0xFFFFFFFF
+            if (st & WS_CAPTION) == WS_CAPTION and not st & WS_POPUP:
+                return
+            new = (st & ~WS_POPUP) | WS_OVERLAPPEDWINDOW
+            if new >= 0x80000000:
+                new -= 1 << 32
+            put(hwnd, GWL_STYLE, new)
+            # NOSIZE | NOMOVE | NOZORDER | NOACTIVATE | FRAMECHANGED
+            u.SetWindowPos(hwnd, None, 0, 0, 0, 0, 0x1 | 0x2 | 0x4 | 0x10 | 0x20)
+            g = getattr(self, "_pre_full_geo", None)
+            if g is not None and not getattr(self, "_was_max", False):
+                self.setGeometry(g)
+        except Exception as ex:                          # noqa: BLE001
+            print(f"[fullscreen] frame: {ex}", flush=True)
+
     def toggle_fullscreen(self):
-        if self.isFullScreen():
+        """(27/11) our own state (the Win32 border of _fullscreen_border can leave Qt's out of step), the border
+        taken off first, the state cleared explicitly, then the size the window had."""
+        from PySide6.QtCore import QTimer, QRect
+        from PySide6.QtGui import QGuiApplication
+        if getattr(self, "_full_on", False) or self.isFullScreen():
+            self._full_on = False
+            self._fullscreen_border(False)
+            self.setWindowState(self.windowState() & ~Qt.WindowState.WindowFullScreen)
             if getattr(self, "_was_max", False):
                 self.showMaximized()
             else:
                 self.showNormal()
+                geo = getattr(self, "_pre_full_geo", None)
+                scr = (self.screen() or QGuiApplication.primaryScreen()).availableGeometry()
+                if geo is None or geo.width() >= scr.width() - 8 or geo.height() >= scr.height() - 8:
+                    w, h = int(scr.width() * 0.85), int(scr.height() * 0.85)
+                    geo = QRect(scr.x() + (scr.width() - w) // 2, scr.y() + (scr.height() - h) // 2, w, h)
+                QTimer.singleShot(0, lambda g=geo: (not self._full_on) and self.setGeometry(g))
+            QTimer.singleShot(60, self._restore_frame)
             self._flash("Fullscreen off")
         else:
             self._was_max = self.isMaximized()
+            self._pre_full_geo = None if self._was_max else self.geometry()
+            self._full_on = True
             self.showFullScreen()
             self._flash("Fullscreen   ·   F11 to leave")
 

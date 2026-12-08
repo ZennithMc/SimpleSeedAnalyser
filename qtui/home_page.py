@@ -201,7 +201,9 @@ class Hero(QFrame):
             hz = float(self.screen().refreshRate())
         except Exception:
             hz = 60.0
-        return int(max(7, min(16, 1000.0 / max(30.0, hz))))      # 60 to 144 images / s
+        # (09/12) 60 images / s at most: each one repaints the whole map (~5–13 ms); at 144 / s (360 Hz screens)
+        # it took most of the interface's time, and Home's lists scrolled in jerks
+        return int(max(16, min(33, 1000.0 / max(30.0, hz))))
 
     def showEvent(self, e):
         super().showEvent(e)
@@ -257,6 +259,9 @@ class Hero(QFrame):
         win = self.window()
         if win is None or not win.isActiveWindow() or not motion.enabled():
             return                               # nothing moves behind another window
+        from .home_lights import held
+        if held():                               # (09/12) a list of Home scrolls: its frames first
+            return
         w, h = max(1.0, self.width()), max(1.0, self.height())
         m = self._mouse
         cx, cy = (m.x() / w, m.y() / h) if m is not None else (None, None)
@@ -808,6 +813,47 @@ def _split_top(text: str):
     return [x[:1].upper() + x[1:] for x in parts if x]
 
 
+class _Detail(QLabel):
+    """(09/12) a row's unfolded text: its rich-text sizes measured once per width. Every frame of a row
+    unfolding lays the list out again, and each word-wrapped label measured its HTML anew (~18 ms a frame
+    for the 2.1 notes: the unfolding and the scroll that follows it went in jerks)."""
+
+    def __init__(self, text):
+        super().__init__(text)
+        self._hfw, self._sh, self._msh = {}, None, None
+
+    def _forget(self):
+        self._hfw, self._sh, self._msh = {}, None, None
+
+    def setText(self, t):
+        self._forget()
+        super().setText(t)
+
+    def changeEvent(self, e):
+        from PySide6.QtCore import QEvent
+        if e.type() in (QEvent.Type.FontChange, QEvent.Type.StyleChange, QEvent.Type.PaletteChange):
+            self._forget()
+        super().changeEvent(e)
+
+    def heightForWidth(self, w):
+        h = self._hfw.get(w)
+        if h is None:
+            if len(self._hfw) > 48:
+                self._hfw.clear()
+            h = self._hfw[w] = super().heightForWidth(w)
+        return h
+
+    def sizeHint(self):
+        if self._sh is None:
+            self._sh = super().sizeHint()
+        return self._sh
+
+    def minimumSizeHint(self):
+        if self._msh is None:
+            self._msh = super().minimumSizeHint()
+        return self._msh
+
+
 class _NewsRow(QFrame):
     """One novelty: its icon, title and the start of its text; a click unfolds the
     whole text (and the list of fixes) — one row open at a time."""
@@ -847,12 +893,13 @@ class _NewsRow(QFrame):
         self.fold.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         fl = QVBoxLayout(self.fold)
         fl.setContentsMargins(43, 0, 6, 12)
-        self.detail = QLabel(self._detail_html())
+        self.detail = _Detail(self._detail_html())
         self.detail.setWordWrap(True)
         self.detail.setTextFormat(Qt.TextFormat.RichText)
         self.detail.setObjectName("NewsDetail")
         fl.addWidget(self.detail)
         self.fold.setMaximumHeight(0)
+        self.detail.hide()                        # (09/12) folded: out of the list's layout
         v.addWidget(self.fold)
         self._chev()
 
@@ -867,8 +914,14 @@ class _NewsRow(QFrame):
         else:
             body = f"<div>{html.escape(e['text'])}</div>"
         if e["more"]:
+            def item(x):
+                """(09/12) « Head: text » → the head in bold (a version, a feature's name)"""
+                head, sep, rest = x.partition(": ")
+                if sep and 0 < len(head) <= 48 and rest:
+                    return f"<b>{html.escape(head)}</b>: {html.escape(rest)}"
+                return html.escape(x)
             body += ("<table cellspacing='0' cellpadding='1' style='margin-top:4px'>" + "".join(
-                f"<tr>{dot}<td>{html.escape(x)}</td></tr>" for x in e["more"]) + "</table>")
+                f"<tr>{dot}<td>{item(x)}</td></tr>" for x in e["more"]) + "</table>")
         return f"<div style='line-height:135%'>{body}</div>"
 
     def _chev(self):
@@ -890,6 +943,8 @@ class _NewsRow(QFrame):
                 self._an.stop()
             except RuntimeError:
                 pass
+        if on:
+            self.detail.show()
         w = self.fold.width() - 49 if self.fold.width() > 100 else max(60, self.width() - 69)
         full = self.detail.heightForWidth(w) + 12
         h0, h1 = self._h, (1.0 if on else 0.0)
@@ -903,6 +958,8 @@ class _NewsRow(QFrame):
         def done():
             if self.open:                       # open: the text may still re-wrap with the width
                 self.fold.setMaximumHeight(16777215)
+            else:
+                self.detail.hide()
         if not animate or not motion.enabled():
             step(1.0)
             done()
@@ -961,8 +1018,23 @@ class _NewsRow(QFrame):
             p.drawRoundedRect(QRectF(r.left() + 1, r.top() + 12, 3, max(0.0, r.height() - 24)), 1.5, 1.5)
 
 
+class _WheelHold(QObject):
+    """(09/12) the wheel on a list of Home: its animations hold their frames meanwhile (home_lights.hold)"""
+
+    def eventFilter(self, o, e):
+        from PySide6.QtCore import QEvent
+        if e.type() == QEvent.Type.Wheel:
+            from .home_lights import hold
+            hold(0.35)
+        return False
+
+
+_WHEEL_HOLD = None
+
+
 def _inner_scroll(content):
     """(19/11) a list inside a card that scrolls by itself (Home itself never scrolls)."""
+    global _WHEEL_HOLD
     sa = QScrollArea()
     sa.setWidgetResizable(True)
     sa.setFrameShape(QFrame.Shape.NoFrame)
@@ -970,6 +1042,12 @@ def _inner_scroll(content):
     sa.setStyleSheet("QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; }")
     sa.viewport().setAutoFillBackground(False)
     sa.setWidget(content)
+    if _WHEEL_HOLD is None:
+        _WHEEL_HOLD = _WheelHold()
+    sa.viewport().installEventFilter(_WHEEL_HOLD)
+    sa.verticalScrollBar().installEventFilter(_WHEEL_HOLD)
+    from .home_lights import hold
+    sa.verticalScrollBar().valueChanged.connect(lambda _v: hold(0.25))     # dragged, keys, ensureVisible…
     return sa
 
 

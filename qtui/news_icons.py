@@ -17,6 +17,8 @@ from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QPixmap,
 # words of the title → kind of icon, colour (first match wins)
 RULES = (
     (("bug",), "bug", "#e5484d"),
+    (("3d",), "grass_block", "#5fae55"),                         # (09/12) v2.1
+    (("ravine",), "struct:ravine", "#8a7a66"),
     (("loot tab", "reverse"), "chest_search", "#e2ad2c"),
     (("seed library",), "icon:seed_library", "#e2ad2c"),        # (20/11) SSA's own icons
     (("interface",), "spark", "#9b7cf5"),
@@ -86,6 +88,23 @@ def _draw(kind, p):
         tick.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
         p.setPen(tick)
         p.drawPolyline(_poly((15.4, 18.1), (17.1, 19.7), (19.9, 16.4)))
+    elif kind == "grass_block":                        # (09/12) the 3D view: a grass block, seen from above
+        top = _poly((12, 3), (20.5, 7.6), (12, 12.2), (3.5, 7.6))
+        left = _poly((3.5, 7.6), (12, 12.2), (12, 21.5), (3.5, 16.9))
+        right = _poly((12, 12.2), (20.5, 7.6), (20.5, 16.9), (12, 21.5))
+        p.setBrush(QColor("#8a5a33")); p.drawPolygon(left)
+        p.setBrush(QColor("#6b4426")); p.drawPolygon(right)
+        p.setBrush(QColor("#5fae55"))                  # the grass hanging over the sides
+        p.drawPolygon(_poly((3.5, 7.6), (12, 12.2), (12, 14.6), (7.5, 12.4), (6.2, 13.2), (3.5, 11.6)))
+        p.setBrush(QColor("#4f9447"))
+        p.drawPolygon(_poly((12, 12.2), (20.5, 7.6), (20.5, 11.4), (17.6, 12.9), (16.2, 12.2), (12, 14.6)))
+        p.setBrush(QColor("#79c95a")); p.drawPolygon(top)
+        p.setBrush(QColor("#9ee07a"))                  # a few lighter pixels on top
+        for x, y in ((9.2, 6.6), (13.4, 5.6), (14.6, 8.6), (10.4, 9.2)):
+            p.drawRect(QRectF(x, y, 1.4, 1.0))
+        p.setBrush(QColor("#a87448"))                  # dirt specks
+        for x, y in ((6, 15), (9, 17.5), (5.2, 18.4)):
+            p.drawRect(QRectF(x, y, 1.2, 1.2))
     elif kind == "blueprint":                          # a blue sheet: rooms, the chests in yellow
         p.setBrush(QColor("#2f6fd0"))
         p.drawRoundedRect(QRectF(3.5, 4, 17, 16), 1.6, 1.6)

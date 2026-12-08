@@ -249,9 +249,13 @@ class Ice:
             return _temp(x, z, 0.0) < 0.15
         return False
 
-    def column(self, x, z, get):
-        """{y: PICE / SNOWB} the extension puts in column (x, z); get(y) → terrain code."""
-        b = int(self.lib.get_biome_at(x, z, scale=1, y=SEA))
+    def column(self, x, z, get, height=None, minsurf=None, biome=None):
+        """{y: PICE / SNOWB} the extension puts in column (x, z); get(y) → terrain code.
+        (27/11) height (startingHeight: WORLD_SURFACE_WG top + 1), minsurf (the surface context's min surface level)
+        and biome (cubiomes id of the surface biome) as SurfaceSystem.buildSurface gives them: then exact
+        (frozenOceanExtension goes down to the min surface level, through the floor: noise-cave air and aquifer water
+        below it count too). Without them: the old estimate (the sea surface, the floor stops it)."""
+        b = int(self.lib.get_biome_at(x, z, scale=1, y=SEA)) if biome is None else int(biome)
         if b not in (FROZEN_OCEAN, DEEP_FROZEN_OCEAN):
             return {}
         ice = min(abs(self.surf.value(x, 0.0, z) * 8.25), self.pillar.value(x * 1.28, 0.0, z * 1.28) * 15.0)
@@ -270,17 +274,19 @@ class Ice:
         max_snow = 2 + r.next_int(4)
         min_snow_y = SEA + 18 + r.next_int(10)
         snow = 0
-        height = SEA                                  # WORLD_SURFACE_WG + 1 over the sea
-        y = 319
-        while y >= SEA and get(y) == AIR:
-            y -= 1
-        height = y + 1
+        exact = height is not None and minsurf is not None
+        if not exact:
+            y = 319
+            while y >= SEA and get(y) == AIR:
+                y -= 1
+            height = y + 1
         out = {}
         it, ib = int(top), int(bottom)
-        for y in range(max(height, it + 1), -64, -1):
+        low = int(minsurf) if exact else -64
+        for y in range(max(int(height), it + 1), low - 1, -1):
             v = get(y)
             if v not in (AIR, WATER):
-                if v == 0:
+                if v == 0 and not exact:
                     break                             # the floor: nothing below can qualify
                 continue
             if v == AIR:

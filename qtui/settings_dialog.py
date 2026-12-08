@@ -694,8 +694,8 @@ class SettingsDialog(QDialog):
         box = QWidget(); hb = QHBoxLayout(box); hb.setContentsMargins(0, 0, 0, 0); hb.setSpacing(8)
         lw = QLabel(mc_status()); lw.setObjectName("Muted"); lab["w"] = lw
         hb.addWidget(lw); hb.addWidget(self._button("Choose…", _pick))
-        self._add(lay, "files", "Minecraft (item textures)",
-                  "The loot shows the game's own items, read from your Minecraft "
+        self._add(lay, "files", "Minecraft (textures)",
+                  "The loot's items and the 3D view's blocks come from your Minecraft Java "
                   "(official launcher, Modrinth, Prism, CurseForge — found by itself).", box)
 
         def _clear():

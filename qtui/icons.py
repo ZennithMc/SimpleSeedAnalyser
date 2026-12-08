@@ -347,6 +347,10 @@ def _draw(name: str, p: QPainter, c: QColor):
     elif name == "bolt":             # speed
         p.drawPolyline([QPointF(13.5, 3), QPointF(6, 13.5), QPointF(11.5, 13.5), QPointF(10.5, 21),
                         QPointF(18, 10.5), QPointF(12.5, 10.5), QPointF(13.5, 3)])
+    elif name == "cube3d":           # (21/11) the 3D view
+        p.drawPolygon([QPointF(12, 3), QPointF(20, 7.5), QPointF(20, 16.5), QPointF(12, 21), QPointF(4, 16.5), QPointF(4, 7.5)])
+        p.drawPolyline([QPointF(4, 7.5), QPointF(12, 12), QPointF(20, 7.5)])
+        p.drawLine(QPointF(12, 12), QPointF(12, 21))
     elif name == "globe":
         p.drawEllipse(QPointF(12, 12), 8.5, 8.5); p.drawEllipse(QRectF(8.2, 3.5, 7.6, 17))
         p.drawLine(QPointF(3.5, 12), QPointF(20.5, 12))

@@ -62,7 +62,9 @@ def layout(seed, mc, key, cx, cz):
         return _CACHE[k]
     g = gen(key)
     if key == "trial_chambers":
-        res = jg.generate(seed, mc, key, int(cx), int(cz), g, lambda x, z: 0, hmode=None)
+        # (03/12) in C (jigsaw_engine.c ssa_jig_generate2: ~90 × faster, identical piece for piece); the Python
+        # version when the library is older
+        res = jg.generate(seed, mc, key, int(cx), int(cz), g, lambda x, z: 0, hmode=0)
     else:
         res = jg.generate(seed, mc, key, int(cx), int(cz), g)
     if len(_CACHE) > 128:

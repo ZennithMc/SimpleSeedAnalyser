@@ -111,7 +111,7 @@ _SSA_TO_F: Dict[str, int] = {
 
 # Conditions SSA-only : sauvegardées en #SSA: <json>, ignorées par cubiomes
 _SSA_ONLY = {"crunchiness", "mountain_ring", "mushroom_island", "cherry_ring", "dungeon", "lava_lake",
-             "spawn_feature116", "elytra_spawn",
+             "spawn_feature116", "elytra_spawn", "ravine",
              "climate_center"}   # coarse flood fill: no cubiomes-viewer equivalent (01/10)
 
 _SCALE_TO_F_CLEAN = {1: F_BIOME, 4: F_BIOME_4, 16: F_BIOME_16,

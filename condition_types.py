@@ -109,6 +109,17 @@ CONDITION_TYPES = [
          "y_range": {"type": "dual_height_slider", "label": "Lava Y", "default": (0, 255),
                      "min": 0, "max": 255},
          "use_gpu": {"type": "bool", "label": "GPU CUDA (48-bit only)", "default": False}}},
+    # (08/12) ravines, every version (1.16.1+): where one starts and its path come from the seed (the
+    # game's canyon carver); « open to the sky » builds the exact terrain along it (cubiomes_src/ravine.inc.c)
+    {"key": "ravine", "name": "Ravine", "category": "Structures", "icon": "🏞",
+     "desc": "",
+     "params": {
+         "mode": {"type": "choice", "label": "Ravines", "options": ["open", "any"],
+                  "labels": {"open": "Open to the sky", "any": "Any ravine"}, "segmented": True,
+                  "default": "open"},
+         "min_len": {"type": "int", "label": "Min length (blocks)", "default": 0, "min": 0, "max": 112},
+         "min_depth": {"type": "int", "label": "Min depth (blocks)", "default": 0, "min": 0, "max": 64},
+         "min_width": {"type": "int", "label": "Min width (blocks)", "default": 0, "min": 0, "max": 20}}},
     {"key": "abandoned_camp",   "name": "Abandoned camp",    "category": "Structures", "icon": "⛺",
      "desc": "Java 26.3+. Abandoned camps: spacing 37 / separation 8 chunks, in forests, taigas, "
              "jungles, savanna, meadow, cherry grove, swamp, pale garden, wooded badlands "
@@ -602,6 +613,7 @@ TYPE_COLORS = {
     "shipwreck":         "#a0a0a0",
     "treasure":          "#e0b040",
     "mineshaft":         "#806040",
+    "ravine":            "#8a7a66",
     "ancient_city":      "#6080a0",
     "trial_chambers":    "#b06090",
     "trail_ruins":       "#a08060",
