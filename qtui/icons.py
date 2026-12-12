@@ -340,6 +340,24 @@ def _draw(name: str, p: QPainter, c: QColor):
     elif name == "info":
         p.drawEllipse(QPointF(12, 12), 8.5, 8.5); p.drawLine(QPointF(12, 11), QPointF(12, 16.5))
         p.setBrush(c); p.drawEllipse(QPointF(12, 7.8), 0.9, 0.9)
+    elif name == "thermo":           # (q445) climate: a thermometer
+        path = QPainterPath()
+        path.moveTo(10, 14.2); path.lineTo(10, 5.5)
+        path.arcTo(QRectF(10, 3.5, 4, 4), 180, -180)
+        path.lineTo(14, 14.2)
+        path.arcTo(QRectF(8, 13, 8, 8), 60, -300)
+        p.drawPath(path)
+        p.setBrush(c); p.drawEllipse(QPointF(12, 17), 1.9, 1.9)
+        p.drawLine(QPointF(12, 15), QPointF(12, 9))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        for y in (7, 10, 13):
+            p.drawLine(QPointF(16.5, y), QPointF(18.5, y))
+    elif name == "history":          # (q445) seed history: a clock with a back arrow
+        path = QPainterPath(); path.moveTo(4.2, 9.5)
+        path.arcTo(QRectF(3.5, 3.5, 17, 17), 160, -340)
+        p.drawPath(path)
+        p.drawPolyline([QPointF(3.2, 5.8), QPointF(4.2, 9.5), QPointF(7.8, 8.6)])
+        p.drawPolyline([QPointF(12, 7.5), QPointF(12, 12), QPointF(15, 14)])
     elif name == "bubble":           # (19/11) help bubbles
         path = QPainterPath(); path.addRoundedRect(QRectF(3.5, 4.5, 17, 12), 4, 4)
         p.drawPath(path)

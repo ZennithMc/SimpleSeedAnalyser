@@ -570,7 +570,7 @@ class MainWindow(QMainWindow):
             w.setProperty("ws", key)             # the stylesheet's rules of its workspace colour
             b = self.nav.add(key, label, ic, tip)
             b.clicked.connect(lambda _=False, k=key: self.show_page(k))
-        _tools = [("Tools", "tools", "Paste seed + coordinates · measure · seed-list converter · "
+        _tools = [("Tools", "tools", "Seed history · measure · seed-list converter · loot tables · "
                                      "legend · fullscreen", None),
                   ("Keys", "keyboard", "Keyboard shortcuts  (F1)", self.show_shortcuts),
                   ("Theme", "palette", "Themes and colours", self.open_theme),
@@ -600,6 +600,8 @@ class MainWindow(QMainWindow):
         self.drawing.status.connect(self._flash)
         self.world.changed.connect(self._world_status)
         self._world_status()
+        from .seed_history import track as _track_seeds          # (q444) Tools → Seed history
+        _track_seeds(self.world)
         from .seed_store import store as _seed_store              # (19/11) the ★ follows the library
         _seed_store().changed.connect(lambda *_: self.top.sync_star())
         theme.signals.changed.connect(lambda *_: self.top.sync_star())
@@ -612,6 +614,10 @@ class MainWindow(QMainWindow):
         if _notice:                           # no console in the .exe: show it here
             from PySide6.QtCore import QTimer as _QT
             _QT.singleShot(1200, lambda: self._flash("⚠ " + _notice))
+        _native = os.environ.pop("SSA_NATIVE_NOTICE", "")
+        if _native:                           # (11/12) libcubiomes older than the code (searches in Python)
+            from PySide6.QtCore import QTimer as _QT
+            _QT.singleShot(4500 if _notice else 1200, lambda: self._flash("⚠ " + _native))
         QShortcut(QKeySequence("Ctrl+R"), self, activated=self.top.random)
         QShortcut(QKeySequence("Ctrl+G"), self, activated=self.map.goto_dialog)
         # noise layer from the keyboard, on every page with a map (27/09)
@@ -841,7 +847,9 @@ class MainWindow(QMainWindow):
     def _tools_menu(self):
         from PySide6.QtWidgets import QMenu
         m = QMenu(self)
-        a_paste = m.addAction(icons.icon("paste", 16), "Paste seed + coordinates…\tCtrl+Shift+V")
+        # (q445) « Paste seed + coordinates » left this menu: it is in the map's right
+        # click (and Ctrl+Shift+V everywhere)
+        a_hist = m.addAction(icons.icon("history", 16), "Seed history…")      # (q444)
         mp = self._current_map()
         can_measure = mp is not None and mp.MEASURE
         a_meas = m.addAction(icons.icon("ruler", 16), ("Stop measuring" if can_measure and mp.measuring
@@ -852,9 +860,9 @@ class MainWindow(QMainWindow):
             a_clear = m.addAction(f"Clear measurements ({len(mp.measures)})")
         m.addSeparator()
         a_conv = m.addAction(icons.icon("save", 16), "Convert a seed list to .seeds…")
-        a_clim = m.addAction("Biome climate requirements…")      # (19/10)
+        a_clim = m.addAction(icons.icon("thermo", 16), "Biome climate requirements…")  # (19/10)
         a_clim.setEnabled(self.world.mc >= 22)
-        a_loot = m.addAction(icons.icon("legend", 16), "Loot tables…")      # (06/11)
+        a_loot = m.addAction(icons.icon("chest", 16), "Loot tables…")      # (06/11, q445 its icon)
         m.addSeparator()
         a_leg = m.addAction(icons.icon("legend", 16), "Structure legend on the map")
         a_leg.setCheckable(True); a_leg.setChecked(self.map.legend_on())
@@ -862,8 +870,10 @@ class MainWindow(QMainWindow):
                              ("Leave fullscreen" if self.isFullScreen() else "Fullscreen") + "\tF11")
         b = self.tools_btn if self.tools_btn.isVisible() else self.top.more
         act = m.exec(b.mapToGlobal(b.rect().bottomLeft()))
-        if act is a_paste:
-            self.paste_seed_coords()
+        if act is a_hist:
+            from .seed_history import SeedHistoryDialog
+            dlg = SeedHistoryDialog(self.world, on_load=lambda: self.show_page("map"), parent=self)
+            dlg.exec(); dlg.deleteLater()
         elif act is a_meas and can_measure:
             mp.toggle_measure()
         elif act is not None and act is a_clear:
@@ -1056,6 +1066,11 @@ class MainWindow(QMainWindow):
                 pass
         from . import ui_state
         ui_state.save(self)                  # everything comes back at the next launch (03/10)
+        try:                                 # (q444) the last seeds loaded
+            from .seed_history import history
+            history().save()
+        except Exception:
+            pass
         if self.strongholds.runner.state in ("running", "pausing", "stopping"):
             self.strongholds.runner.stop()
         s = self.sessions

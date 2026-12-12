@@ -48,7 +48,7 @@ DESC = {
     "Weirdness": "−1 (left) → 0 → +1 (right) · peaks & valleys, variants",
     "Height": "Terrain height in blocks: sea level is Y 63",
 }
-MAX_STOPS = 16
+MAX_STOPS = 64                         # (q441) was 16 (ShowMe7 needed 18)
 CV = 10000.0                           # climate values shown like cubiomes-viewer (×10 000)
 
 
@@ -237,7 +237,7 @@ class GradientBar(QWidget):
         if i < 0:
             if not (self.BAR_Y <= y <= self.BAR_Y + self.BAR_H) or len(self.stops) >= MAX_STOPS:
                 return
-            pos = round(self.pos_of(x), 4)
+            pos = npal.snap_pos(self.pos_of(x), self.noise)
             self.stops.append({"pos": pos, "rgb": self.color_at(pos)})
             i = len(self.stops) - 1
             self.changed.emit(True)
@@ -255,7 +255,7 @@ class GradientBar(QWidget):
                 q = min(cands, key=lambda c: abs(c - pos))
                 if abs(self.x_of(q) - x) < 14:
                     pos = q
-            self.stops[self._drag]["pos"] = round(pos, 4)
+            self.stops[self._drag]["pos"] = npal.snap_pos(pos, self.noise)
             self.changed.emit(False)
             self.update()
         pos = self.pos_of(x)
@@ -284,7 +284,7 @@ class GradientBar(QWidget):
             step = (0.01 if e.modifiers() & Qt.KeyboardModifier.ShiftModifier else 0.002)
             d = -step if e.key() == Qt.Key.Key_Left else step
             s = self.stops[self.sel]
-            s["pos"] = round(min(1.0, max(0.0, s["pos"] + d)), 4)
+            s["pos"] = npal.snap_pos(min(1.0, max(0.0, s["pos"] + d)), self.noise)
             self.changed.emit(True); self.update()
         else:
             super().keyPressEvent(e)
@@ -377,10 +377,15 @@ class _StopRow(QWidget):
         self.sw.clicked.connect(lambda: editor.pick_color(self.i))
         self.hex = QLineEdit(); self.hex.setFixedWidth(78); self.hex.setFont(theme.mono_font(9))
         self.hex.editingFinished.connect(self._hex)
+        # (q444) a flat band of this colour up to the next stop (no gradient)
+        self.solid = QToolButton(); self.solid.setText("Solid"); self.solid.setCheckable(True)
+        self.solid.setToolTip("Solid until the next stop: this colour, unblended, up to the next "
+                              "stop's value (exact boundary)")
+        self.solid.toggled.connect(self._solid)
         dl = QToolButton(); icons.bind(dl, "trash", 15); dl.setToolTip("Remove this stop")
         dl.clicked.connect(lambda: editor.bar._delete(self.i))
         dl.setEnabled(len(editor.stops) > 2)
-        for wd in (self.val, self.reg, self.sw, self.hex):
+        for wd in (self.val, self.reg, self.sw, self.hex, self.solid):
             h.addWidget(wd)
         h.addStretch(1); h.addWidget(dl)
         self.refresh(stop)
@@ -397,9 +402,21 @@ class _StopRow(QWidget):
             self.val.blockSignals(True); self.val.setValue(v * self.k); self.val.blockSignals(False)
         out = not (0.0 <= stop["pos"] <= 1.0)
         self.reg.setText(("extreme · " if out else "") + npal.regime_label_at(self.ed.noise, v))
+        self.solid.blockSignals(True); self.solid.setChecked(bool(stop.get("solid")))
+        self.solid.blockSignals(False)
+        last = all(s["pos"] <= stop["pos"] for s in self.ed.stops)
+        self.solid.setEnabled(not last)          # nothing after the last stop
+
+    def _solid(self, on):
+        if on:
+            self.ed.stops[self.i]["solid"] = True
+        else:
+            self.ed.stops[self.i].pop("solid", None)
+        self.ed.edited(final=True, rows=False)
 
     def _val(self, v):
-        self.ed.stops[self.i]["pos"] = round(pos_of_value(self.ed.noise, v / self.k), 4)
+        self.ed.stops[self.i]["pos"] = npal.snap_pos(pos_of_value(self.ed.noise, v / self.k),
+                                                     self.ed.noise)
         self.ed.edited(final=True, rows=False)
         self.ed.reorder_rows()                 # (22/10) moves to its place while typing
 
@@ -466,9 +483,13 @@ class PaletteEditor(QDialog):
                               ("Extreme stops", "Add a stop at each far end (record values), "
                                "in a contrasting colour", self._extremes),
                               ("Copy to all noises", "Use this gradient for every noise channel",
-                               self._to_all)):
+                               self._to_all),
+                              ("All solid", "Every stop solid until the next one (flat bands), "
+                               "or every one back to a gradient", self._all_solid)):
             b = QPushButton(text); b.setProperty("kind", "ghost"); b.setToolTip(tip)
             b.clicked.connect(fn); tools.addWidget(b)
+            if fn == self._all_solid:
+                self.solid_btn = b                     # (q444) « All solid » / « All gradient »
         tools.addStretch(1)
         tools.addWidget(body("Start from", muted=True, wrap=False))
         self.base = QComboBox(); self.base.setToolTip("Replace this channel's gradient by the one of "
@@ -615,6 +636,7 @@ class PaletteEditor(QDialog):
         self.ro_banner.setVisible(builtin)
         self.bar.set_stops(noise, self.stops)
         self._rebuild_rows()
+        self._sync_solid_btn()
         self._refresh_icons()
         if not self.modern:
             self.note.setText("Noise overlays need Java 1.18+ (change the version to preview "
@@ -676,7 +698,7 @@ class PaletteEditor(QDialog):
         st = sorted(self.stops, key=lambda s: s["pos"])
         gaps = [(st[k + 1]["pos"] - st[k]["pos"], k) for k in range(len(st) - 1)]
         g, k = max(gaps) if gaps else (1.0, 0)
-        pos = round((st[k]["pos"] + st[k + 1]["pos"]) / 2, 4) if gaps else 0.5
+        pos = npal.snap_pos((st[k]["pos"] + st[k + 1]["pos"]) / 2 if gaps else 0.5, self.noise)
         self.stops.append({"pos": pos, "rgb": self.bar.color_at(pos)})
         self.edited(final=True)
 
@@ -698,6 +720,7 @@ class PaletteEditor(QDialog):
 
     def edited(self, final=True, rows=True):
         self._ensure_editable()
+        self._sync_solid_btn()
         if final:
             if self._last_final is not None and self._last_final != self.data:
                 self._undo.append(self._last_final)
@@ -753,10 +776,59 @@ class PaletteEditor(QDialog):
             self.edited(final=False, rows=False)
 
     def _reverse(self):
-        """Mirror on the colour axis (the bar), extremes included."""
+        """Mirror on the colour axis (the bar), extremes included. (q444/q447) Solid
+        bands are mirrored exactly. Stops on one value form a group: the colour
+        coming from the left (its first stop) and the one leaving to the right
+        (its last stop, solid or not). Mirrored, a group leaves to the right with
+        what came before it (the band's colour when that band was solid) and
+        takes on its left what it gave to the right — two stops on the same value
+        when both differ. Reverse twice gives the same palette."""
+        st = sorted(self.stops, key=lambda s: s["pos"])
+        if len(st) < 2:
+            return
+        groups = []                                 # [pos, L, R, solid of the segment after]
+        for s_ in st:
+            if groups and s_["pos"] == groups[-1][0]:
+                groups[-1][2] = tuple(s_["rgb"]); groups[-1][3] = bool(s_.get("solid"))
+            else:
+                groups.append([s_["pos"], tuple(s_["rgb"]), tuple(s_["rgb"]), bool(s_.get("solid"))])
+        m = len(groups) - 1
+        groups[m][3] = False                        # nothing after the last group
+        new = []
+        for g in range(m, -1, -1):                  # ascending mirrored positions
+            pos, L, R, _ = groups[g]
+            q = npal.snap_pos(float(npal.pos_from_u(1.0 - npal.u_from_pos(pos, self.noise),
+                                                     self.noise)), self.noise)
+            if g >= 1 and groups[g - 1][3]:
+                right, rsolid = groups[g - 1][2], True
+            else:
+                right, rsolid = L, False
+            need_left = (g == m) or not groups[g][3]
+            if need_left and R != right:
+                new.append({"pos": q, "rgb": R})
+            stop = {"pos": q, "rgb": right}
+            if rsolid:
+                stop["solid"] = True
+            new.append(stop)
+        self.stops[:] = new
+        self.edited(final=True)
+
+    def _sync_solid_btn(self):
+        b = getattr(self, "solid_btn", None)
+        if b is not None:                           # (q444)
+            st = sorted(self.stops, key=lambda s: s["pos"])[:-1]
+            b.setText("All gradient" if st and all(s.get("solid") for s in st) else "All solid")
+
+    def _all_solid(self):
+        """(q444) Every stop solid (flat bands); when they all are already: back
+        to gradients."""
+        st = sorted(self.stops, key=lambda s: s["pos"])[:-1]
+        on = not (st and all(s.get("solid") for s in st))
         for s in self.stops:
-            s["pos"] = round(float(npal.pos_from_u(1.0 - npal.u_from_pos(s["pos"], self.noise),
-                                                   self.noise)), 4)
+            s.pop("solid", None)
+        if on:
+            for s in st:
+                s["solid"] = True
         self.edited(final=True)
 
     def _even(self):
@@ -767,25 +839,28 @@ class PaletteEditor(QDialog):
             return
         u0, u1 = (npal.u_from_pos(st[0]["pos"], self.noise), npal.u_from_pos(st[-1]["pos"], self.noise))
         for k, s in enumerate(st):
-            s["pos"] = round(float(npal.pos_from_u(u0 + (u1 - u0) * k / (n - 1), self.noise)), 4)
+            s["pos"] = npal.snap_pos(float(npal.pos_from_u(u0 + (u1 - u0) * k / (n - 1), self.noise)),
+                                     self.noise)
         self.edited(final=True)
 
     def _extremes(self):
         """A stop at each far end (records), in the complementary hue of the
         usual-range end colour, so extreme values stand out on the map."""
         _, _, pmin, pmax = npal.axis(self.noise)
-        have = {round(s["pos"], 4) for s in self.stops}
+        have = {npal.snap_pos(s["pos"], self.noise) for s in self.stops}
         for q, ref in ((pmin, 0.0), (pmax, 1.0)):
-            if round(q, 4) in have or len(self.stops) >= MAX_STOPS:
+            q = npal.snap_pos(q, self.noise)
+            if q in have or len(self.stops) >= MAX_STOPS:
                 continue
             c = QColor(*self.bar.color_at(ref))
             h, sat, v, _a = c.getHsvF()
             c2 = QColor.fromHsvF(((h if h >= 0 else 0.0) + 0.5) % 1.0, max(0.75, sat), max(0.85, v))
-            self.stops.append({"pos": round(q, 4), "rgb": (c2.red(), c2.green(), c2.blue())})
+            self.stops.append({"pos": q, "rgb": (c2.red(), c2.green(), c2.blue())})
         self.edited(final=True)
 
     def _at_regimes(self):
-        qs = sorted({0.0, 1.0} | {round(q, 4) for q, _ in regimes(self.noise) if 0.0 < q < 1.0})
+        qs = sorted({0.0, 1.0} | {npal.snap_pos(q, self.noise)
+                                  for q, _ in regimes(self.noise) if 0.0 < q < 1.0})
         if len(qs) > MAX_STOPS:
             qs = qs[:MAX_STOPS]
         new = [{"pos": q, "rgb": self.bar.color_at(q)} for q in qs]

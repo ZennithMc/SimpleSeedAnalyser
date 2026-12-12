@@ -39,6 +39,17 @@ CONDITION_TYPES = [
             # stored in BLOCKS like cubiomes-viewer (position = cell × step);
             # « step_unit » only chooses how the editor shows it (01/10)
             "step": {"type": "spiral_step", "label": "Step", "default": 16},
+            # (q446) where the grid of positions starts (ShowMe7): on the reference
+            # position (reference + n × step) or on the world grid (n × step, as
+            # cubiomes-viewer). Absent (older sessions, cubiomes-viewer) = world.
+            "grid": {"type": "choice", "label": "Grid",
+                     "options": [("On the reference (reference + n × step)", "reference"),
+                                 ("World grid (n × step, cubiomes-viewer)", "world")],
+                     "default": "reference",
+                     "tip": "Under another condition (a structure, a located climate…): "
+                            "« On the reference » tests its very position first, then steps "
+                            "from it; « World grid » snaps to multiples of the step, like "
+                            "cubiomes-viewer. At the top level both are the same."},
             # (19/10) ring_gpu: the positions scanned on the GPU (top-level spiral,
             # with a crunchiness ticked GPU; climate tests under it)
             "use_gpu": {"type": "bool", "label": "GPU CUDA: scan the positions on the GPU",
@@ -273,6 +284,12 @@ CONDITION_TYPES = [
         "params": {
             "biomes_incl": {"type": "biome_list", "label": "Biomes",
                              "default": []},
+            # (q443) the engine, the import and the export knew every scale;
+            # the form had no menu (stuck at 1:4)
+            "scale":       {"type": "choice", "label": "Scale",
+                             "options": [("1:1 (block)", 1), ("1:4", 4), ("1:16 (chunk)", 16),
+                                         ("1:64", 64), ("1:256", 256)],
+                             "default": 4},
             "use_gpu":     {"type": "bool",
                              "label": "GPU CUDA (1.18+, full grid, required-present)",
                              "default": False},
@@ -764,19 +781,108 @@ def _build_octave_options(climate_name: str, large: bool = False):
         return f"x{v:.6f}"
     options = [(f"Σ.. (all)   {_m(full)}   100.00 %", -1)]
     nmax_counter = 0
+    rank = -1
     for i, a in enumerate(amps):
         if a == 0:
             continue
+        rank += 1                   # (12/12) named by rank among the real octaves (map's numbering)
         period_A = 4 << (abs(first_oct) - i) if (abs(first_oct) - i) >= 0 else 4
         period_B = max(1, round(period_A * 331 / 337))
         for half, period in (("A", period_A), ("B", period_B)):
             nmax_counter += 1
             mx = octave_max_amplitude(climate_name, nmax_counter)
-            options.append((f"Σ..{i}{half}   1:{period}   {_m(mx)}   {mx / full * 100:6.2f} %",
+            options.append((f"Σ..{rank}{half}   1:{period}   {_m(mx)}   {mx / full * 100:6.2f} %",
                             nmax_counter))
     return options
 
 
+
+
+# ─────────────────────────────────────────────────────────────────────
+# (q446) Picked octaves and noise tiling
+# ─────────────────────────────────────────────────────────────────────
+# A climate condition reads « All » octaves (nmax -1), « Up to » the first N
+# halves in cubiomes' order (nmax N: 0A, 0B, 1A, 1B… of the NON-ZERO octaves),
+# or (nmax PICK_OCTAVES) the octaves listed in params["octaves"], labels like
+# "0A" / "2B" (the octave's index in the amplitude list, as the menu shows it).
+PICK_OCTAVES = -2
+_LARGE_FIRST_OCTAVE = {"Temperature": -12, "Humidity": -10, "Continentalness": -11,
+                       "Erosion": -11, "Weirdness": -7}      # Weirdness has no large variant
+WORLD_BORDER = 29_999_984
+
+
+def octave_display(climate_name: str, label: str) -> str:
+    """(12/12) How an octave is NAMED to the user: its rank among the noise's real octaves, as the
+    map's octave list and the crunchiness show them (Temperature: 0, 1 — not 0, 2: its amplitude
+    list has zeros; Erosion: 0 1 2 3, not 0 1 3 4). The stored label (amplitude index) is unchanged."""
+    s = str(label).upper()
+    try:
+        i, stream = int(s[:-1]), s[-1]
+    except (ValueError, IndexError):
+        return str(label)
+    nz = [k for k, a in enumerate(_CLIMATE_AMPS.get(climate_name, [])) if a]
+    return f"{nz.index(i)}{stream}" if i in nz else str(label)
+
+
+def octave_labels(climate_name: str) -> list:
+    """['0A', '0B', '2A', '2B', …]: the non-zero octaves of a climate noise."""
+    out = []
+    for i, a in enumerate(_CLIMATE_AMPS.get(climate_name, [])):
+        if a:
+            out += [f"{i}A", f"{i}B"]
+    return out
+
+
+def octaves_of(params: dict) -> tuple:
+    """(A, B): the amplitude indices of the octaves a climate condition reads,
+    from its « nmax » (and « octaves » when picked)."""
+    name = params.get("para", "Temperature")
+    nz = [i for i, a in enumerate(_CLIMATE_AMPS.get(name, [])) if a]
+    try:
+        nmax = int(params.get("nmax", -1) if params.get("nmax") is not None else -1)
+    except (TypeError, ValueError):
+        nmax = -1
+    if nmax == PICK_OCTAVES:
+        labs = set(str(x).upper() for x in (params.get("octaves") or []))
+        return ([i for i in nz if f"{i}A" in labs], [i for i in nz if f"{i}B" in labs])
+    if nmax is None or nmax <= 0:
+        return (nz, nz)
+    na = (nmax + 1) >> 1
+    return (nz[:na], nz[:nmax - na])
+
+
+def octave_mask(params: dict) -> int:
+    """The engine's octave mask of a PICKED condition (0 otherwise): bit k of
+    the low 16 = the k-th non-zero octave of stream A, of the high 16 = of B."""
+    try:
+        if int(params.get("nmax", -1)) != PICK_OCTAVES:
+            return 0
+    except (TypeError, ValueError):
+        return 0
+    name = params.get("para", "Temperature")
+    nz = [i for i, a in enumerate(_CLIMATE_AMPS.get(name, [])) if a]
+    a_idx, b_idx = octaves_of(params)
+    m = 0
+    for k, i in enumerate(nz):
+        if i in a_idx:
+            m |= 1 << k
+        if i in b_idx:
+            m |= 1 << (16 + k)
+    return m
+
+
+def octave_tile(climate_name: str, a_idx, b_idx, large: bool = False):
+    """Size in blocks after which these octaves repeat exactly (0 = none
+    selected). Octave i of stream A repeats every 1024 << (−firstOctave − i)
+    blocks (a power of 2: 256 lattice cells); stream B samples at ×337/331, so
+    its octave i repeats 331× further. Together: the largest period of the
+    selected octaves, ×331 when a B octave is in."""
+    fo = (_LARGE_FIRST_OCTAVE if large else _CLIMATE_FIRST_OCTAVE).get(climate_name, -10)
+    idx = list(a_idx) + list(b_idx)
+    if not idx:
+        return 0
+    base = max(1024 << max(0, -fo - i) for i in idx)
+    return base * (331 if list(b_idx) else 1)
 
 
 # types hidden for now (kept in the code, see « disabled » above)

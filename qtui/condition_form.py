@@ -330,7 +330,9 @@ class _PickTile(QAbstractButton):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-        h = max(self._hv, 1.0 if self.hasFocus() else 0.0)
+        if not self.isEnabled():                   # (q448) e.g. climate before 1.18
+            p.setOpacity(0.35)
+        h = max(self._hv, 1.0 if self.hasFocus() else 0.0) if self.isEnabled() else 0.0
         r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
         c = self.color.name()
         p.setBrush(QColor(theme._mix(theme.BG2, c, 0.04 + 0.11 * h)))
@@ -496,6 +498,7 @@ class TypePicker(QWidget):
                 if t.get("desc"):                  # (15/11) no tooltip repeating the name
                     b.setToolTip(t["desc"])
                 b.clicked.connect(lambda _=False, k=t["key"]: self.chosen.emit(k))
+                self.__dict__.setdefault("_tiles", {}).setdefault(t["key"], []).append(b)
                 grid.addWidget(b, i // 2, i % 2)
                 tiles.append((b, t["name"].lower() + " " + t["key"] + " " + (gname or "").lower()))
             lay.addLayout(grid)
@@ -504,6 +507,17 @@ class TypePicker(QWidget):
         lay.addStretch(1)
         sc.setWidget(inner)
         return sc
+
+    # (q448) conditions on the 1.18+ climate noises: greyed before 1.18 (the
+    # engine fails them there, as the Python evaluator always did)
+    NEEDS_118 = ("climate_minmax", "climate_center", "noise_sample", "climate_noise")
+
+    def set_mc(self, mc):
+        from .widgets import explain_disabled
+        for k in self.NEEDS_118:
+            for b in getattr(self, "_tiles", {}).get(k, []):
+                explain_disabled(b, int(mc) >= 22, "the climate noises exist from Java 1.18 on.")
+                b.update()
 
     def _home(self):
         self.stack.setCurrentWidget(self.home)
@@ -769,6 +783,8 @@ class ConditionForm(QWidget):
         if is_new:
             self.plan_gpu = False
         self.cond = copy.deepcopy(cond)
+        if self.cond.get("type") == "spiral" and not is_new:     # (q446) older spirals and
+            self.cond.setdefault("params", {}).setdefault("grid", "world")   # CV: world grid
         self.parent_label = parent_label
         self.parent_choices = parent_choices
         self.parent_uid = int(parent_uid or 0)
@@ -1816,6 +1832,7 @@ class ConditionForm(QWidget):
     def _build_params(self, lay, c, specs):
         p = c.get("params", {})
         self.pw = {}
+        self._oct_pick = {}                    # (q446) octave pickers of this form
         late = []                              # (14/11) the biome palettes close the block, as in Cubiomes Viewer
         for key, spec in specs.items():
             typ = spec.get("type")
@@ -1938,7 +1955,24 @@ class ConditionForm(QWidget):
                 wd.currentIndexChanged.connect(self._changed)
                 lay.addLayout(_field(label, wd))
                 self.pw[key] = (typ, wd, spec)
-                self._fill_octaves(key, p.get(spec.get("depends_on", "para")), val)
+                # (q446) « Pick octaves… »: one cell per octave, any combination
+                pick = QWidget(); pv = QVBoxLayout(pick); pv.setContentsMargins(0, 0, 0, 0)
+                pv.setSpacing(4)
+                grid = QGridLayout(); grid.setSpacing(4); pv.addLayout(grid)
+                qrow = QHBoxLayout(); qrow.setSpacing(4)
+                for txt, which in (("Only A", "A"), ("Only B", "B"), ("All", "AB"), ("None", "")):
+                    qb = QPushButton(txt); qb.setProperty("kind", "ghost")
+                    qb.clicked.connect(lambda _=False, k=key, w=which: self._pick_set(k, w))
+                    qrow.addWidget(qb)
+                qrow.addStretch(1); pv.addLayout(qrow)
+                lay.addWidget(pick)
+                tl = body("", muted=True, small=True); tl.setWordWrap(True)
+                lay.addWidget(tl)
+                if not hasattr(self, "_oct_pick"):
+                    self._oct_pick = {}
+                self._oct_pick[key] = dict(box=pick, grid=grid, cells={}, tile=tl)
+                self._fill_octaves(key, p.get(spec.get("depends_on", "para")), val,
+                                   picked=p.get("octaves"))
                 continue
             elif typ in ("biome_list", "biome_single"):
                 # (14/11) a palette in the form itself: a tile per biome in its map colour.
@@ -2086,18 +2120,139 @@ class ConditionForm(QWidget):
             self.pw[key] = (typ, wd, spec)
         for wd in late:
             lay.addSpacing(2); lay.addWidget(wd)
+        if c.get("type") == "spiral":
+            self._build_tile_row(lay)
         self._sync_enable()
 
-    def _fill_octaves(self, key, para, current):
+    def _build_tile_row(self, lay):
+        """(q446) Noise tiling: the size after which the octaves of the climate
+        conditions under this iterator repeat exactly, and « Use as step »."""
+        from condition_types import WORLD_BORDER
+        prov = getattr(self, "tile_provider", None)
+        res = None
+        try:
+            res = prov() if prov is not None else None
+        except Exception:
+            res = None
+        box = QWidget(); v = QVBoxLayout(box); v.setContentsMargins(0, 4, 0, 0); v.setSpacing(4)
+        v.addWidget(section_title("Noise tiling"))
+        if not res or not res[0]:
+            v.addWidget(body("No climate condition under this iterator yet (Locate climate "
+                             "extreme / center, Climate noise samples). Their octaves give the "
+                             "step after which the noise repeats exactly.", muted=True, small=True))
+            lay.addWidget(box)
+            return
+        tile, rows = res
+        fmt = (lambda n: f"{n:,}".replace(",", " "))
+        for name, para, octs, tl in rows:
+            v.addWidget(body(f"{name}: {para} {octs} → {fmt(tl) if tl else '—'} blocks",
+                             muted=True, small=True))
+        far = tile > WORLD_BORDER
+        head = body(f"Together they repeat every {fmt(tile)} blocks"
+                    + (" — beyond the world border (29 999 984): positions out there are "
+                       "still searched." if far else "."), small=True)
+        head.setWordWrap(True)
+        if far:
+            head.setStyleSheet(f"color: {theme.WARN};")
+        v.addWidget(head)
+        row = QHBoxLayout()
+        use = QPushButton("Use as step"); use.setProperty("kind", "ghost")
+        use.setToolTip("Set the step to this size: every position then reads the same values "
+                       "of these octaves")
+        if tile > STEP_MAX:
+            use.setEnabled(False)
+            use.setToolTip(f"Larger than the largest step ({fmt(STEP_MAX)} blocks).")
+        use.clicked.connect(lambda _=False, t=tile: self._use_tile(t))
+        row.addWidget(use); row.addStretch(1)
+        v.addLayout(row)
+        lay.addWidget(box)
+
+    def _use_tile(self, tile):
+        if "step" not in self.pw:
+            return
+        sp, seg = self.pw["step"][1]
+        if seg.value() != "blocks":
+            seg.set_value("blocks"); seg.changed.emit("blocks")
+        sp.setValue(int(min(tile, STEP_MAX)))
+
+    def _fill_octaves(self, key, para, current, picked=None):
+        from condition_types import PICK_OCTAVES, octave_display, octave_labels
         typ, wd, spec = self.pw[key]
         wd.blockSignals(True)
         wd.clear()
         opts = _build_octave_options(para or "Temperature")
         for lab, v in opts:
             wd.addItem(lab, v)
+        wd.addItem("Pick octaves…  (any combination, SSA only)", PICK_OCTAVES)     # (q446)
         i = wd.findData(current)
         wd.setCurrentIndex(i if i >= 0 else 0)
         wd.blockSignals(False)
+        op = getattr(self, "_oct_pick", {}).get(key)
+        if op is None:
+            return
+        # (q446) the cells of this noise's octaves; kept ticks survive a change of noise
+        if picked is None:
+            picked = [lb for lb, cb in op["cells"].items() if cb.isChecked()]
+        picked = {str(x).upper() for x in (picked or [])}
+        g = op["grid"]
+        while g.count():
+            it = g.takeAt(0)
+            if it.widget():
+                it.widget().hide(); it.widget().deleteLater()
+        op["cells"] = {}
+        for n, lb in enumerate(octave_labels(para or "Temperature")):
+            shown = octave_display(para or "Temperature", lb)     # (12/12) the map's numbering
+            cb = _OctaveCell(shown); cb.setChecked(lb in picked)
+            cb.setToolTip(f"Octave {shown}: tick to add it to the noise (its usual weight)")
+            cb.toggled.connect(self._changed)
+            g.addWidget(cb, n // 6, n % 6)
+            op["cells"][lb] = cb
+
+    def _pick_set(self, key, which):
+        """(q446) Only A / Only B / All / None for the picked octaves."""
+        op = getattr(self, "_oct_pick", {}).get(key)
+        if op is None:
+            return
+        for lb, cb in op["cells"].items():
+            cb.blockSignals(True); cb.setChecked(lb[-1] in which); cb.blockSignals(False)
+            cb.update()
+        self._changed()
+
+    def _octave_params(self, key):
+        """(q446) {'para', 'nmax', 'octaves'} as value() would write them now."""
+        from condition_types import PICK_OCTAVES
+        para_key = self.pw[key][2].get("depends_on", "para")
+        para = self.pw[para_key][1].currentData() if para_key in self.pw else "Temperature"
+        para = para or (self.pw[para_key][1].currentText() if para_key in self.pw else "Temperature")
+        nm = self.pw[key][1].currentData()
+        nm = -1 if nm is None else int(nm)
+        op = getattr(self, "_oct_pick", {}).get(key) or {"cells": {}}
+        labs = [lb for lb, cb in op["cells"].items() if cb.isChecked()]
+        return dict(para=para, nmax=nm, octaves=labs if nm == PICK_OCTAVES else None)
+
+    def _sync_octaves(self):
+        """(q446) the picker shows with « Pick octaves… »; under the menu: the size
+        after which the chosen octaves repeat (noise tiling)."""
+        from condition_types import PICK_OCTAVES, WORLD_BORDER, octave_tile, octaves_of
+        for key, op in getattr(self, "_oct_pick", {}).items():
+            if key not in self.pw:
+                continue
+            prm = self._octave_params(key)
+            op["box"].setVisible(prm["nmax"] == PICK_OCTAVES)
+            try:
+                from cubiomes_wrap import get_large_biomes
+                large = bool(get_large_biomes())
+            except Exception:
+                large = False
+            a, b = octaves_of(prm)
+            tile = octave_tile(prm["para"], a, b, large)
+            if not tile:
+                op["tile"].setText("Pick at least one octave.")
+            else:
+                far = tile > WORLD_BORDER
+                op["tile"].setText(f"These octaves repeat exactly every {tile:,} blocks".replace(",", " ")
+                                   + (" — beyond the world border" if far else "")
+                                   + (" (a B octave: ×331)" if b else "") + ".")
 
     def _choice_changed(self, key):
         if key == "para":                      # the range is shown on that parameter's scale
@@ -2141,6 +2296,7 @@ class ConditionForm(QWidget):
 
     def _sync_enable(self):
         pw = getattr(self, "pw", {})
+        self._sync_octaves()                               # (q446)
         hint = getattr(self, "_ca_hint", None)
         if hint is not None and "scale" in pw and "min_size" in pw:
             sc = int(pw["scale"][1].currentData() or 16)
@@ -2254,6 +2410,14 @@ class ConditionForm(QWidget):
                 params[key] = tuple(vals)
             elif typ == "octave_choice":
                 params[key] = int(wd.currentData() if wd.currentData() is not None else -1)
+                from condition_types import PICK_OCTAVES as _PICK          # (q446)
+                if params[key] == _PICK:
+                    labs = self._octave_params(key)["octaves"] or []
+                    if not labs:
+                        raise ValueError("Pick at least one octave (or choose « all »).")
+                    params["octaves"] = labs
+                else:
+                    params.pop("octaves", None)
             elif typ in ("biome_list", "biome_single"):
                 v = wd.property("value")
                 params[key] = (list(v or []) if typ == "biome_list" else int(v or 0))

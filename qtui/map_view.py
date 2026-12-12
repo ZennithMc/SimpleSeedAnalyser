@@ -128,7 +128,7 @@ class _SelBus(QObject):
 
 
 class MapView(QWidget):
-    hover = Signal(int, int, str)            # block x, block z, biome name
+    hover = Signal(object, object, str)      # block x, block z, biome name ((11/12) any size: no overflow far out)
     status = Signal(str)
     overlayChanged = Signal()
     picked = Signal(dict)                    # area drawn in pick mode (see start_pick)
@@ -2341,8 +2341,9 @@ class MapView(QWidget):
         x2, z2 = min(x2, math.ceil(vx1)), min(z2, math.ceil(vz1))
         if x1 > x2 or z1 > z2:
             return
-        ix1, ix2 = -(-x1 // st), x2 // st
-        iz1, iz2 = -(-z1 // st), z2 // st
+        ox, oz = int(g.get("ox", 0)), int(g.get("oz", 0))   # (q446) grid origin
+        ix1, ix2 = -(-(x1 - ox) // st), (x2 - ox) // st
+        iz1, iz2 = -(-(z1 - oz) // st), (z2 - oz) // st
         n = (ix2 - ix1 + 1) * (iz2 - iz1 + 1)
         if n <= 0 or n > self.SPIRAL_MAX_MARKS:
             return
@@ -2353,7 +2354,7 @@ class MapView(QWidget):
         pts = []
         for iz in range(iz1, iz2 + 1):
             for ix in range(ix1, ix2 + 1):
-                wx, wz = ix * st, iz * st
+                wx, wz = ox + ix * st, oz + iz * st
                 if rsq and (wx - ax) ** 2 + (wz - az) ** 2 >= rsq:
                     continue
                 sx, sy = self.to_screen(wx + 0.5, wz + 0.5)
@@ -3608,7 +3609,7 @@ class MapView(QWidget):
         a1 = m.addAction(f"Copy coordinates   {x}, {z}")
         a2 = m.addAction("Copy /tp command" + {-1: "  (Nether)", 1: "  (End)"}.get(self.dim, ""))
         m.addSeparator()
-        a3 = m.addAction("Centre map here")
+        # (q445) « Centre map here » removed: dragging the map does it, Ctrl+G for exact coordinates
         a4 = m.addAction("Go to coordinates…\tCtrl+G")
         a5 = m.addAction("Paste seed + coordinates…\tCtrl+Shift+V")
         a_me = a_mc = a_pin = None
@@ -3671,9 +3672,7 @@ class MapView(QWidget):
             cb.setText(f"{x} {z}")
         elif act is a2:
             cb.setText(self.tp_command(x, z))
-        elif act is a3:
-            self.center_on(x, z)
-        elif act is a4:
+        elif act is not None and act is a4:
             self.goto_dialog()
 
     def show_biome_climate(self, x=None, z=None):
@@ -3700,8 +3699,10 @@ class MapView(QWidget):
         parts = [t for t in txt.replace(",", " ").split() if t]
         try:
             x, z = int(float(parts[0])), int(float(parts[-1]))
-        except (ValueError, IndexError):
+        except (ValueError, IndexError, OverflowError):
             return
+        if abs(x) >= 2 ** 31 or abs(z) >= 2 ** 31:
+            return                              # (11/12) not a coordinate (a seed typed in, say)
         self.center_on(x, z)
 
     # ── read-out ────────────────────────────────────────────────────────────

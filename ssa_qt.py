@@ -98,7 +98,10 @@ def _crash_log():
                     _r.seek(seen)
                     _new = [ln.strip() for ln in _r.read().splitlines()]
                 _n = sum(1 for ln in _new if ln.startswith("--- ") and ln.endswith(" ---"))
-                _fatal = next((ln for ln in _new if "fatal exception" in ln.lower()), "")
+                # (11/12) 0xc0000139 (an entry point not found) is a DLL Qt probes while loading images
+                # (a shader pack's textures): handled, the session goes on — never a crash on its own
+                _fatal = next((ln for ln in _new if "fatal exception" in ln.lower()
+                               and "0xc0000139" not in ln.lower()), "")
                 # (19/11) Windows: faulthandler also writes exceptions that were HANDLED (a DLL
                 # probed at launch — 0xc0000139 at every start —, a driver's own access test):
                 # a session that ended normally did not crash
@@ -139,6 +142,34 @@ def _crash_log():
                 pass
         import atexit
         atexit.register(_closed)
+        # (12/12) Windows: closing the console window ends SSA without Python's exit (no atexit): the system kills
+        # it while its threads still run — an "access violation" then lands in this log, and the next launch said
+        # SSA had crashed. The end is noted here first (the system then ends the process as before).
+        if os.name == "nt":
+            try:
+                import ctypes
+                from ctypes import wintypes
+
+                def _console(ev):
+                    if ev in (2, 5, 6):               # CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT
+                        cb = getattr(_crash_log, "on_console_close", None)
+                        if cb is not None:            # (12/12) SSA closed as by its window first (_console_bridge)
+                            try:
+                                cb()
+                            except Exception:
+                                pass
+                        try:
+                            f.write(f"===== SSA closed normally {time.strftime('%Y-%m-%d %H:%M:%S')} "
+                                    f"(console window closed) =====\n")
+                            f.flush()
+                        except Exception:
+                            pass
+                    return False
+                _HR = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)
+                _crash_log._console = _HR(_console)          # kept alive (a ctypes callback)
+                ctypes.windll.kernel32.SetConsoleCtrlHandler(_crash_log._console, True)
+            except Exception:
+                pass
     except Exception as e:
         print(f"[SSA] crash log unavailable: {e}")
         return
@@ -212,6 +243,14 @@ def main():
         _prefs.apply_startup_env()
     except Exception:
         pass
+    try:                                       # (11/12) the native engine up to date with this code?
+        import custom_search as _cs
+        _np = _cs.native_problem()
+        if _np:
+            print("[native] libcubiomes: " + _np, flush=True)
+            os.environ["SSA_NATIVE_NOTICE"] = "Native engine out of date — " + _np
+    except Exception:
+        pass
     app = QApplication(sys.argv)
     app.setApplicationName("SimpleSeedAnalyser")
     _gc_in_gui_thread(app)
@@ -226,7 +265,42 @@ def main():
         return 1
     win = MainWindow()
     win.show()
+    _console_bridge(app, win)
     return app.exec()
+
+
+def _console_bridge(app, win):
+    """(12/12) closing the console window closes SSA as its own window does — the session, the layout, the seed
+    history saved — before the system ends the process (it gives a few seconds). _crash_log's console handler (a
+    thread of the system's) calls _crash_log.on_console_close: the main window is closed in the interface's thread,
+    waited for up to 4 s."""
+    import threading
+    from PySide6.QtCore import QObject, Signal, Slot, Qt
+
+    class _Bridge(QObject):
+        ask = Signal()
+
+        def __init__(self):
+            super().__init__()
+            self.done = threading.Event()
+            self.ask.connect(self.close_ssa, Qt.ConnectionType.QueuedConnection)
+
+        @Slot()
+        def close_ssa(self):
+            try:
+                win.close()
+            except Exception:
+                pass
+            finally:
+                self.done.set()
+
+    b = _Bridge()
+    app._ssa_console_bridge = b
+
+    def on_close():
+        b.ask.emit()
+        b.done.wait(4.0)
+    _crash_log.on_console_close = on_close
 
 
 def _cpu_has_avx2():

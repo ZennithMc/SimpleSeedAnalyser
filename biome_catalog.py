@@ -260,9 +260,21 @@ def biome_display_name(biome_id: int, mc: Optional[int] = None) -> str:
     return BIOME_NAMES.get(biome_id, f"#{biome_id}")
 
 
+# (12/12) the biome colours of the palette chosen for the map (set by qtui.map_engine): the
+# conditions' biome swatches follow it. None: cubiomes' colours.
+SWATCH_RGB = None
+
+
 def biome_swatch_hex(biome_id: int) -> str:
-    """Return a #rrggbb hex string for the biome colour swatch."""
-    rgb = BIOME_COLORS.get(biome_id, (120, 120, 120))
+    """Return a #rrggbb hex string for the biome colour swatch (the map's palette when known)."""
+    rgb = None
+    if SWATCH_RGB is not None:
+        try:
+            rgb = SWATCH_RGB(biome_id)
+        except Exception:
+            rgb = None
+    if rgb is None:
+        rgb = BIOME_COLORS.get(biome_id, (120, 120, 120))
     return f"#{rgb[0]:02x}{rgb[1]:02x}{rgb[2]:02x}"
 
 

@@ -104,6 +104,30 @@ def _native():
 _LEAF_NAMES = None
 
 
+_PLANT_TAGS = ("minecraft:replaceable", "minecraft:flowers", "minecraft:small_flowers", "minecraft:saplings",
+               "minecraft:crops", "minecraft:corals", "minecraft:cave_vines")
+_NOT_PLANTS = {"minecraft:" + n for n in ("air", "cave_air", "void_air", "water", "lava", "bubble_column", "fire",
+                                          "soul_fire", "snow", "light", "structure_void", "leaf_litter", "resin_clump",
+                                          "glow_lichen")}
+_PLANTS = {"minecraft:" + n for n in (
+    "short_grass", "tall_grass", "fern", "large_fern", "dead_bush", "bush", "short_dry_grass", "tall_dry_grass",
+    "seagrass", "tall_seagrass", "kelp", "kelp_plant", "sugar_cane", "sweet_berry_bush", "vine", "hanging_roots",
+    "small_dripleaf", "mangrove_propagule", "bamboo_sapling", "brown_mushroom", "red_mushroom", "crimson_fungus",
+    "warped_fungus", "crimson_roots", "warped_roots", "nether_sprouts", "twisting_vines", "twisting_vines_plant",
+    "weeping_vines", "weeping_vines_plant", "cave_vines", "cave_vines_plant", "firefly_bush", "cactus_flower",
+    "pitcher_plant", "pitcher_crop", "torchflower", "torchflower_crop", "pink_petals", "wildflowers", "red_shrub",
+    "wheat", "carrots", "potatoes", "beetroots", "melon_stem", "pumpkin_stem", "attached_melon_stem",
+    "attached_pumpkin_stem", "nether_wart")}
+
+
+def _plant_names(tags):
+    """(12/12) the blocks that are plants (swaying, lit like leaves): the game's plant tags, and a list."""
+    s = set(_PLANTS)
+    for t in _PLANT_TAGS:
+        s.update(tags.get(t, ()))
+    return s - _NOT_PLANTS
+
+
 class Mesher:
     def __init__(self, bm, tags=None):
         self.bm = bm
@@ -123,6 +147,7 @@ class Mesher:
         if n == self._tab_n:
             return
         leaves = set(self.tags.get("minecraft:leaves", ())) or {b for b in P.block if b.endswith("_leaves")}
+        plants = _plant_names(self.tags)
         k = np.zeros(n, np.uint8)
         op = np.zeros(n, bool)
         lf = np.zeros(n, bool)
@@ -151,7 +176,8 @@ class Mesher:
             k[i] = K_CUBE if cv else K_MODEL
             op[i] = bool(f & F_SOLID_RENDER)
             lf[i] = name in leaves
-            pl[i] = not cv and not (f & F_FULL) and name not in ("minecraft:snow",)
+            # (12/12) the plants only (they sway in the wind, lit like leaves): stairs, slabs, fences… are not
+            pl[i] = not cv and not (f & F_FULL) and name in plants
             dp[i] = 15 if op[i] else (1 if lf[i] or wt[i] else 0)
         self.kind, self.opaque, self.leaf, self.water, self.emit, self.plant, self.damp = k, op, lf, wt, em, pl, dp
         self._tab_n = n
@@ -386,9 +412,10 @@ class Mesher:
             mm = self.kind[pad[1:-1, 1:-1, 1:-1]] == K_MODEL
             parts = [solid]
             if mm.any():
-                parts.append(self._models_native(pad, mm))
+                parts.append(self._model_light(self._models_native(pad, mm), pad, sky, blk))
             parts = [p for p in parts if len(p)]
-            return {"solid": np.concatenate(parts) if parts else np.zeros(0, VERT), "water": water}
+            return {"solid": np.concatenate(parts) if parts else np.zeros(0, VERT), "water": water,
+                    "caps": self.caps(pad, sky)}
         kind = self.kind[pad]
         opaque = self.opaque[pad]
         leaf = self.leaf[pad]
@@ -415,9 +442,82 @@ class Mesher:
                 solid.append(self._lava_faces(pad, f, lm, sky, blk))
         mm = k_in == K_MODEL
         if mm.any():
-            solid.append(self._models(pad, mm, tints, opaque, sky, blk))
+            solid.append(self._model_light(self._models(pad, mm, tints, opaque, sky, blk), pad, sky, blk))
         cat = lambda L: np.concatenate([a for a in L if len(a)]) if any(len(a) for a in L) else np.zeros(0, VERT)
-        return {"solid": cat(solid), "water": cat(wat)}
+        return {"solid": cat(solid), "water": cat(wat), "caps": self.caps(pad, sky)}
+
+    def caps(self, pad, sky):
+        """(11/12) black faces where a cave's dark air (no sky light, ground above it) meets air the sky lights or
+        that is open to the sky: from outside, a cave mouth goes into the dark — the caves' own faces are drawn
+        only with the camera underground, and without these one saw through the mountain."""
+        H = pad.shape[0]
+        op = self.opaque[pad]
+        solid_top = op & ~self.leaf[pad]
+        # the highest ground cell of each column (pad y index; -1: none)
+        any_ = solid_top.any(axis=0)
+        top = np.where(any_, H - 1 - np.argmax(solid_top[::-1], axis=0), -1)
+        yy = np.arange(H)[:, None, None]
+        covered = yy < top[None, :, :]
+        dark = (sky == 0) & ~op & covered
+        open_ = ~op & ((sky > 0) | ~covered)
+        inner = (slice(1, H - 1), slice(1, 17), slice(1, 17))
+        a = dark[inner]
+        if not a.any():
+            return np.zeros(0, VERT)
+        lay = self.bm.layer("block/black_concrete")
+        out = []
+        for f in range(6):
+            dx, dy, dz = NORMALS[f]
+            nb = (slice(1 + dy, H - 1 + dy), slice(1 + dz, 17 + dz), slice(1 + dx, 17 + dx))
+            m = a & open_[nb]
+            if not m.any():
+                continue
+            ys, zs, xs = np.nonzero(m)
+            n = len(ys)
+            base = np.stack([xs, ys - 64, zs], axis=1).astype(np.float32)
+            pos = base[:, None, :] + np.asarray(_CORN[f], np.float32)[None, :, :]
+            uv = np.tile(np.asarray([(0, 0), (1, 0), (1, 1), (0, 1)], np.float32), (n, 1, 1))
+            L = np.zeros((n, 4, 3), np.uint8)
+            L[:, :, 2] = 3
+            nrm = np.tile(np.asarray(NORMALS[f], np.float32), (n, 1))
+            out.append(self._emit(n, pos, uv, np.full(n, lay, np.uint16), np.full(n, NO_LAYER, np.uint16),
+                                  np.full((n, 3), 255, np.uint8), np.zeros(n, np.uint8), nrm, L))
+        return np.concatenate(out) if out else np.zeros(0, VERT)
+
+    def _model_light(self, v, pad, sky, blk):
+        """(11/12) the faces of opaque blocks drawn from models (mushroom blocks, …) took the light of their own cell —
+        none inside an opaque block: black from afar, and taken for a cave's faces. Such a face (on the block's side)
+        takes the light of the cell it looks into, as a cube's face does; other models (plants, torches…) unchanged."""
+        if not len(v):
+            return v
+        q = v.reshape(-1, 4)
+        c = q["pos"].mean(1)
+        n = q["nrm"][:, 0, :3].astype(np.float32) / 127.0
+        axis = np.abs(n).max(1) > 0.99
+        if not axis.any():
+            return v
+        H = pad.shape[0]
+        # pad cells: y index = y + 65, z / x index = local + 1
+        def cell(p):
+            return (np.floor(p[:, 1]).astype(np.int64) + 65, np.floor(p[:, 2]).astype(np.int64) + 1,
+                    np.floor(p[:, 0]).astype(np.int64) + 1)
+        iy, iz, ix = cell(c - n * 0.5)
+        oy, oz, ox = cell(c + n * 0.5)
+        ok = axis & (iy >= 0) & (iy < H) & (oy >= 0) & (oy < H) & (iz >= 0) & (iz < 18) & (ix >= 0) & (ix < 18) \
+            & (oz >= 0) & (oz < 18) & (ox >= 0) & (ox < 18)
+        if not ok.any():
+            return v
+        sel = np.nonzero(ok)[0]
+        op = self.opaque[pad[iy[sel], iz[sel], ix[sel]]]
+        sel = sel[op]
+        if not len(sel):
+            return v
+        q = q.copy()
+        sk = (sky[oy[sel], oz[sel], ox[sel]].astype(np.int16) * 17).clip(0, 255).astype(np.uint8)
+        bl = (blk[oy[sel], oz[sel], ox[sel]].astype(np.int16) * 17).clip(0, 255).astype(np.uint8)
+        q["light"][sel, :, 0] = sk[:, None]
+        q["light"][sel, :, 1] = bl[:, None]
+        return q.reshape(-1)
 
     def _vert_light(self, f, ys, zs, xs, sky, blk, opaque):
         """Smooth light and AO per corner: [n, 4] (sky, block, ao 0..3)."""
@@ -875,3 +975,146 @@ class BiomeTints:
         out = np.full((6, 16, 16, 3), 255, np.uint8)
         out[1], out[2], out[3], out[5] = [np.clip(s[:, :, k], 0, 255).astype(np.uint8) for k in range(4)]
         return out
+
+
+# ── (11/12) the detailed chunks prepared where they are made (the worker processes): the faces always drawn
+# apart from the caves' ones, the ground's heights, by groups of 4 x 4 chunks ─────────────────────────────────
+def column_tops(solid):
+    """Per column of a chunk (z, x), the top of its highest block (the faces looking up; leaves and plants apart):
+    the ground, for the caves under it and for telling when the camera is underground. -10000: none."""
+    t = np.full((16, 16), -10000.0, np.float32)
+    if len(solid):
+        q = solid.reshape(-1, 4)
+        fl = q["tint"][:, 0, 3]
+        q = q[((fl & 12) == 0) & (q["nrm"][:, 0, 1] > 64)]
+        if len(q):
+            c = q["pos"].mean(1)
+            x = np.clip(np.floor(c[:, 0]).astype(np.int64), 0, 15)
+            z = np.clip(np.floor(c[:, 2]).astype(np.int64), 0, 15)
+            np.maximum.at(t, (z, x), c[:, 1])
+    return t
+
+
+def split_dark(v, top):
+    """A mesh (4 vertices per face) → (faces to draw always, faces of the caves): a cave's face has no sky light at
+    any corner and looks into a cell with ground above it (top: column_tops) — the floor of a deep ocean, dark
+    too, stays (water above it, not ground). The caves' faces are drawn only with the camera underground."""
+    if not len(v):
+        return v, v
+    q = v.reshape(-1, 4)
+    dark = q["light"][:, :, 0].max(1) == 0
+    if dark.any():
+        c = q["pos"].mean(1)
+        f = c + q["nrm"][:, 0, :3].astype(np.float32) * (0.5 / 127.0)     # the cell the face looks into
+        fx = np.floor(f[:, 0]).astype(np.int64)
+        fz = np.floor(f[:, 2]).astype(np.int64)
+        inside = (fx >= 0) & (fx < 16) & (fz >= 0) & (fz < 16)
+        t = np.full(len(q), 1e9, np.float32)
+        t[inside] = top[fz[inside], fx[inside]]
+        dark &= inside & (f[:, 1] < t)
+    if not dark.any():
+        return v, v[:0]
+    if dark.all():
+        return v[:0], v
+    return q[~dark].reshape(-1), q[dark].reshape(-1)
+
+
+def merge_parts(parts):
+    """[(dx, dz, array)] → one array, positions moved by (dx, 0, dz) (VERT or, 12/12, compact CVERT: ×32)."""
+    sel = [(dx, dz, a) for dx, dz, a in parts if len(a)]
+    if not sel:
+        return np.zeros(0, parts[0][2].dtype if parts else VERT)
+    o = np.empty(sum(len(a) for _, _, a in sel), sel[0][2].dtype)
+    cmp = o.dtype == CVERT
+    k = 0
+    for dx, dz, a in sel:
+        seg = o[k:k + len(a)]
+        seg[...] = a
+        pos = seg["pos"]
+        if cmp:
+            if dx:
+                pos[:, 0] += np.int16(round(dx * 32.0))
+            if dz:
+                pos[:, 2] += np.int16(round(dz * 32.0))
+        else:
+            pos[:, 0] += np.float32(dx)
+            pos[:, 2] += np.float32(dz)
+        k += len(a)
+    return o
+
+
+# ── (12/12) what the 3D view draws, made in the workers: compact vertices, faces ordered ───────────────────────────
+CVERT = np.dtype([("pos", "<i2", (4,)), ("uv", "<f2", (2,)), ("layer", "<u2"), ("layer2", "<u2"),
+                  ("tint", "u1", (4,)), ("nrm", "i1", (4,))])
+
+
+def compact(v):
+    """(12/12) VERT → CVERT: the position ×32 in shorts (1/32 block: finer than the game's models, 1/16), the light
+    (sky, block) in the position's 4th short, the texture coordinates as half floats — 24 bytes instead of 36."""
+    if v.dtype == CVERT:
+        return v
+    c = np.empty(len(v), CVERT)
+    if not len(v):
+        return c
+    p = c["pos"]
+    p[:, :3] = np.clip(np.rint(v["pos"] * 32.0), -32768, 32767)
+    li = v["light"]
+    p[:, 3] = ((li[:, 0].astype(np.uint16) << 8) | li[:, 1].astype(np.uint16)).view(np.int16)
+    c["uv"] = v["uv"].astype(np.float16)
+    c["layer"] = v["layer"]
+    c["layer2"] = v["layer2"]
+    c["tint"] = v["tint"]
+    c["nrm"] = v["nrm"]
+    return c
+
+
+def order_faces(solid, cut):
+    """(12/12) the faces ordered: the opaque ones then the cut-out ones (cut: per face), each by facing (+x −x +y −y
+    +z −z, then the others: plants, tilted models) — the view draws only the facings the camera can see. VERT or
+    CVERT. → (reordered, (offsets [15], the planes' lowest [6], highest [6] coordinate per facing, in blocks))."""
+    q = solid.reshape(-1, 4)
+    n = q["nrm"][:, 0, :3].astype(np.int16)
+    d = np.full(len(q), 6, np.int64)
+    for k, (ax, sg) in enumerate(((0, 1), (0, -1), (1, 1), (1, -1), (2, 1), (2, -1))):
+        d[(n[:, ax] * sg) > 120] = k
+    key = np.asarray(cut).astype(np.int64) * 7 + d
+    order = np.argsort(key, kind="stable")
+    cnt = np.bincount(key, minlength=14)
+    offs = np.zeros(15, np.int64)
+    offs[1:] = np.cumsum(cnt)
+    if solid.dtype == CVERT:
+        c = q["pos"][:, :, :3].astype(np.float32).mean(1) * np.float32(1.0 / 32.0)
+    else:
+        c = q["pos"].mean(1)
+    bmin = np.full(6, np.inf, np.float32)
+    bmax = np.full(6, -np.inf, np.float32)
+    for k in range(6):
+        m = d == k
+        if m.any():
+            v = c[m, k // 2]
+            bmin[k], bmax[k] = float(v.min()), float(v.max())
+    return q[order].reshape(-1), (offs, bmin, bmax)
+
+
+def prepare_groups(meshes, near=None, G=4):
+    """{(cx, cz): mesh dict (solid, water, caps)} → (groups {(gx, gz): (solid, water, caps, [chunks])} merged with
+    positions from the group's corner, deep {(cx, cz): (solid, water)} the caves' faces of the chunks within
+    near = (ccx, ccz, keep) chunks (all when near is None), tops {(cx, cz): column_tops})."""
+    groups, deep, tops = {}, {}, {}
+    for (cx, cz), m in meshes.items():
+        top = column_tops(m["solid"])
+        tops[(cx, cz)] = top
+        ls, ds = split_dark(m["solid"], top)
+        lw, dw = split_dark(m["water"], top)
+        if near is None or max(abs(cx - near[0]), abs(cz - near[1])) <= near[2]:
+            deep[(cx, cz)] = (ds, dw)
+        g = (cx // G, cz // G)
+        groups.setdefault(g, []).append(((cx - g[0] * G) * 16.0, (cz - g[1] * G) * 16.0, ls, lw,
+                                         m.get("caps", np.zeros(0, VERT)), (cx, cz)))
+    out = {}
+    for g, ps in groups.items():
+        out[g] = (merge_parts([(dx, dz, a) for dx, dz, a, _, _, _ in ps]),
+                  merge_parts([(dx, dz, a) for dx, dz, _, a, _, _ in ps]),
+                  merge_parts([(dx, dz, a) for dx, dz, _, _, a, _ in ps]),
+                  [k for *_, k in ps])
+    return out, deep, tops

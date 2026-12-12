@@ -135,8 +135,9 @@ def run() -> tuple[bool, str]:
 
 
 # seeds 1000 … 50 999, Java 1.21, village ≤ 600 + temperature ≥ 2000 next to it:
-# measured with the validated engine (the same on every PC, any thread count)
-SESSION_REF = 10911
+# measured with the validated engine (the same on every PC, any thread count).
+# q440: the radius 64 of the temperature is a true disk (was its square: 10911)
+SESSION_REF = 10794
 
 
 def main() -> int:

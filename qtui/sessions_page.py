@@ -558,6 +558,7 @@ class ResultsModel(QAbstractTableModel):
         self.loc = {}                                 # seed -> (x, z) | "…" (being located)
         self.loc_sig = {}                             # seed -> conditions it was located with
         self.mcs = {}                                 # seed -> (text, tip): Minecraft check
+        self.ss48 = False                             # (q445) results of a 48-bit search
         self._mono = theme.mono_font(9.5)
         self._mono_small = theme.mono_font(8)         # (22/10) "#" column: up to 6+ digits
 
@@ -625,6 +626,8 @@ class ResultsModel(QAbstractTableModel):
             return self.loc.get(seed)
         if role == Qt.ItemDataRole.UserRole + 1:          # Minecraft check (delegate)
             return self.mcs.get(seed)
+        if role == Qt.ItemDataRole.UserRole + 2:          # (q445) its structure seed (delegate)
+            return (int(seed) & 0xFFFFFFFFFFFF) if self.ss48 else None
         if role == Qt.ItemDataRole.ToolTipRole:
             u = seed & 0xFFFFFFFFFFFFFFFF
             mcs = self.mcs.get(seed)
@@ -740,6 +743,19 @@ class _SeedCellDelegate(QStyledItemDelegate):
         p.drawText(top, int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
                    QFontMetrics(f).elidedText(seed, Qt.TextElideMode.ElideMiddle, top.width()))
         bot = QRect(x0, r.top() + r.height() // 2 + 1, r.right() - x0, r.height() // 2)
+        ss = idx.data(Qt.ItemDataRole.UserRole + 2)
+        if ss is not None:                              # (q445) « SS … »: its structure seed,
+            f3 = theme.num_font(8, QFont.Weight.Normal)  # right of the second line
+            tag = "SS " + fmt_int(ss)
+            tw = QFontMetrics(f3).horizontalAdvance(tag) + 4
+            if tw + 40 <= bot.width():
+                p.save()
+                p.setFont(f3)
+                p.setPen(QColor(theme.TEXT3 if stale else theme.TEXT2))
+                p.drawText(QRect(bot.right() - tw, bot.top(), tw, bot.height()),
+                           int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter), tag)
+                p.restore()
+                bot = bot.adjusted(0, 0, -tw - 8, 0)    # the location pill stops before it
         f2 = theme.num_font(8, QFont.Weight.DemiBold)
         p.setFont(f2)
         if isinstance(loc, tuple):                      # where: a pill of the accent
@@ -914,10 +930,13 @@ class SessionsPage(QWidget):
         ll = QVBoxLayout(left); ll.setContentsMargins(0, 0, 0, 0); ll.addWidget(self.left_stack)
         self.left_stack.addWidget(self._build_conditions())
         self.picker = TypePicker(); self.picker.chosen.connect(self._type_chosen)
+        self.picker.set_mc(self._mc())                                      # (q448)
+        self.world.changed.connect(lambda: self.picker.set_mc(self._mc()))
         self.picker.cancelled.connect(self._close_form)
         self.left_stack.addWidget(self.picker)
         self.form = ConditionForm()
         self.form.parent_lookup = lambda uid: self.model.get(uid)   # (10/10 ter) height link
+        self.form.tile_provider = self._spiral_tile_now               # (q446) noise tiling
         self.form.saved.connect(self._form_saved); self.form.cancelled.connect(self._close_form)
         self.form.preview.connect(self._form_preview)
         self.form.pickRequested.connect(self._pick)
@@ -955,6 +974,7 @@ class SessionsPage(QWidget):
         self.runner.progress.connect(self._progress)
         self.world.changed.connect(self._world_seed_changed)
         self.runner.engine.connect(self._engine)
+        self.runner.gpu_note.connect(self._gpu_note)
         self.runner.stateChanged.connect(self._run_state)
         # (18/10) results loaded / added while no search runs get located too
         self.results.rowsInserted.connect(lambda *_a: self._autoloc_kick())
@@ -1036,8 +1056,8 @@ class SessionsPage(QWidget):
         top.addWidget(self._tb("library", "Session library — your saved sessions  (Ctrl+L)",
                                self.open_library))
         top.addWidget(self._tb("folder", "Open a .session file  (Ctrl+O)", self._load))
-        top.addWidget(self._tb("save", "Save  (Ctrl+S)\nA new session goes to the library; "
-                                       "a library session or a file is updated in place.", self._save))
+        top.addWidget(self._tb("save", "Save  (Ctrl+S)\nAsks a name: a new session in the library, or "
+                                       "overwrite the open one (its old version is kept).", self._save))
         # 08/10: the session's other actions, each once (the icons are not
         # repeated here; condition actions are in the conditions bar below)
         more = QToolButton(); icons.bind(more, "more", 17); more.setObjectName("PanelTool")
@@ -1051,6 +1071,7 @@ class SessionsPage(QWidget):
         m.addAction("Save as a .session file…", self._save_as)
         m.addSeparator()
         m.addAction("Rename the session…", self._rename_session)
+        m.addAction("Previous versions…", self._previous_versions)   # (12/12) put a saved-over one back
         more.setMenu(m)
         top.addWidget(more)
         v.addLayout(top)
@@ -1155,8 +1176,11 @@ class SessionsPage(QWidget):
         _cp.activated.connect(lambda: QGuiApplication.clipboard().setText("\n".join(
             str(self.results.rows[r][0]) for r in
             sorted({i.row() for i in self.table.selectionModel().selectedRows()}))))
-        # Delete (08/10): removes the selected results and selects the one
-        # before — keep Delete pressed (or press it again) to go on upward
+        _pv = QShortcut(QKeySequence.StandardKey.Paste, self.table)  # (q444) seeds from the clipboard
+        _pv.setContext(Qt.ShortcutContext.WidgetShortcut)
+        _pv.activated.connect(self._paste_results)
+        # Delete (08/10): removes the selected results and selects (12/12) the one
+        # below — keep Delete pressed (or press it again) to go on downward
         self._del_filter = _DeleteKeyFilter(self._delete_results, self.table)
         self.table.installEventFilter(self._del_filter)
         self.table.verticalHeader().hide()
@@ -1218,13 +1242,19 @@ class SessionsPage(QWidget):
             "Only the top-level structure conditions are tested; one seed per\n"
             "structure seed (random upper bits). GPU compatible.")
         for b in (self.opt_hide, self.opt_struct):
+            # (q445) a toggle that SHOWS its state: the segmented style (accent when
+            # on, like Session / Saved) and a ✓ — before, on and off looked the same
+            b.setProperty("seg", "only")
             b.setStyleSheet("font-size: 7.5pt; padding: 0px 7px; min-height: 14px; max-height: 16px;")
             b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.toggled.connect(lambda on, b=b, t=b.text(): b.setText(("✓ " if on else "") + t))
             mhead.addWidget(b)
         from PySide6.QtCore import QSettings as _QS
         _qs = _QS("SSA", "SimpleSeedAnalyser")
         self.opt_hide.setChecked(str(_qs.value("sessions/hide_sisters", "false")).lower() == "true")
         self.opt_struct.setChecked(str(_qs.value("sessions/struct_only", "false")).lower() == "true")
+        for b, t in ((self.opt_hide, "One per family"), (self.opt_struct, "Structure seed only")):
+            b.setText(("✓ " if b.isChecked() else "") + t)
         self.opt_hide.toggled.connect(lambda on: self._fam_opt_changed("hide_sisters", on))
         self.opt_struct.toggled.connect(lambda on: self._fam_opt_changed("struct_only", on))
         mcol.addLayout(mhead); mcol.addWidget(self.mode)
@@ -1351,6 +1381,13 @@ class SessionsPage(QWidget):
         self.engine_chip.setProperty("state", "off")
         prow.addWidget(self.engine_chip)
         v.addLayout(prow)
+        # (11/12) why the GPU asked for is not used (or the native engine is out of date): always said, here
+        self.gpu_note = QLabel("")
+        self.gpu_note.setWordWrap(True)
+        self.gpu_note.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.gpu_note.setStyleSheet(f"color: {theme.WARN}; font-size: 9pt;")
+        self.gpu_note.hide()
+        v.addWidget(self.gpu_note)
         return bar
 
     # ── conditions ──────────────────────────────────────────────────────────
@@ -1755,7 +1792,16 @@ class SessionsPage(QWidget):
         if not uids:
             return
         QGuiApplication.clipboard().setText(self.model.copy_text(uids))
-        self.status.emit(f"{len(uids)} condition(s) copied — paste them in SSA or cubiomes-viewer.")
+        note = ""
+        try:                          # (q440) radius = disk in SSA, square in cubiomes-viewer
+            from cubiomes_session_writer import cv_square_radius_note
+            keep = set(uids)
+            for u in uids:
+                keep.update(self.model.subtree(u))
+            note = cv_square_radius_note(self.model.export(only=keep))
+        except Exception:
+            pass
+        self.status.emit(f"{len(uids)} condition(s) copied — paste them in SSA or cubiomes-viewer.{note}")
 
     def _paste(self):
         txt = QGuiApplication.clipboard().text()
@@ -1791,6 +1837,9 @@ class SessionsPage(QWidget):
             except (TypeError, ValueError):
                 st = 16
             grid = dict(step=st if st >= 1 else 512, ax=ax, az=az)
+            from custom_search import spiral_on_reference          # (q446) its grid origin
+            if spiral_on_reference(c.get("params") or {}):
+                grid["ox"], grid["oz"] = ax, az
         if rmax > 0:
             z = dict(shape="circle", cx=ax, cz=az, r=rmax - 1, color=col, label=lab, active=active,
                      dim=dm)
@@ -2016,6 +2065,22 @@ class SessionsPage(QWidget):
             nmax = int(p.get("nmax", -1) if p.get("nmax") is not None else -1)
         except (TypeError, ValueError):
             nmax = -1
+        if nmax == -2:                    # (q446) picked octaves: the engine's own noise
+            try:
+                import ctypes as ct
+                from condition_types import octave_mask
+                f = self.lib_raw().ssa_climate_values
+                f.argtypes = [ct.c_int, ct.c_int, ct.c_int64, ct.c_int, ct.c_int, ct.c_uint32,
+                              ct.POINTER(ct.c_int32), ct.c_int, ct.POINTER(ct.c_double)]
+                f.restype = ct.c_int
+                xz = (ct.c_int32 * 2)(int(x) >> 2, int(z) >> 2); out = (ct.c_double * 1)()
+                s64 = ((int(self.world.seed) + (1 << 63)) % (1 << 64)) - (1 << 63)
+                if f(int(self.world.mc), int(bool(self.world.large_biomes)), s64,
+                     int(cw.NOISE_PARAMS[para]), -1, octave_mask(p), xz, 1, out):
+                    return None
+                return float(out[0])
+            except Exception:
+                return None
         key = (int(self.world.seed), para, bool(self.world.large_biomes), nmax)
         cache = self.__dict__.setdefault("_clim_libs", {})
         nm = cache.get(key)
@@ -2028,6 +2093,27 @@ class SessionsPage(QWidget):
             return float(nm.gen_noise_grid(int(x) >> 2, int(z) >> 2, 1, 1, 4)[0, 0]) * 10000.0
         except Exception:
             return None
+
+    def lib_raw(self):
+        """(q446) the C engine library (libcubiomes)."""
+        lib = getattr(self, "_raw_lib", None)
+        if lib is None:
+            from cubiomes_wrap import CubiomesLib
+            lib = self._raw_lib = CubiomesLib()._lib
+        return lib
+
+    def _spiral_tile_now(self):
+        """(q446) (tile, rows) of the spiral iterator being edited (custom_search.
+        spiral_tile), None for a new one."""
+        uid = getattr(self, "_form_uid", None)
+        if uid is None:
+            return None
+        conds = self.model.export()
+        uids = [c["_uid"] for c in self.model.conds]
+        if uid not in uids:
+            return None
+        from custom_search import spiral_tile
+        return spiral_tile(conds, uids.index(uid), bool(self.world.large_biomes))
 
     def _selected_uids(self):
         """(18/10) The conditions selected in the tree, current one first (the
@@ -2221,6 +2307,8 @@ class SessionsPage(QWidget):
             self._set_rule_ui(rule)
         # results
         self.results.clear()
+        # (q445) results of a 48-bit search (sessions saved before: their mode)
+        self.results.ss48 = bool(st.get("ss48", st.get("mode") in ("fam48", "struct", "sisters")))
         self._mcc_reset()
         self._explained = None
         seeds = list(dict.fromkeys(int(x) for x in r.get("results", [])))
@@ -2347,10 +2435,42 @@ class SessionsPage(QWidget):
             self.open_path(path)
 
     def _save(self):
+        """(12/12) A name is asked at every save: Enter makes a NEW session, never over another one
+        (ShowMe7 lost sessions saved over by mistake); overwriting the open one is its own button."""
+        if not self.model.conds:
+            QMessageBox.information(self, "Save", "Add at least one condition first.")
+            return
+        from .session_library import SaveSessionDialog, is_library_path
+        linked = None
         if self.model.path:
+            linked = self.model.name if is_library_path(self.model.path) else os.path.basename(self.model.path)
+        dlg = SaveSessionDialog(self.model.name, linked, self)
+        ok = dlg.exec()
+        choice, name = dlg.choice, dlg.name
+        dlg.deleteLater()
+        if not ok or not choice:
+            return
+        if choice == "over":
+            if is_library_path(self.model.path) and name and name != self.model.name:
+                self.model.name = name
             self._write(self.model.path)
         else:
-            self._save_library_new()
+            self.save_to_library(name)
+
+    def _previous_versions(self):
+        """(12/12) The open session's kept versions (before each save over it); one can be put back."""
+        from .session_library import PreviousVersions, is_library_path
+        if not self.model.path:
+            QMessageBox.information(self, "Previous versions", "This session has not been saved yet.")
+            return
+        title = self.model.name if is_library_path(self.model.path) else os.path.basename(self.model.path)
+        dlg = PreviousVersions(self.model.path, title, self)
+        dlg.exec()
+        restored = dlg.restored
+        dlg.deleteLater()
+        if restored:
+            self.model.dirty = False                    # what is open now is the restored one
+            self.open_path(self.model.path)
 
     # ── the library (sessions kept inside SSA) ─────────────────────────────
     def open_library(self):
@@ -2373,6 +2493,12 @@ class SessionsPage(QWidget):
         """Write the current session as a library entry (new one when path is
         None). The editor is then linked to it: Ctrl+S updates it."""
         from .session_library import new_entry_path, now_iso
+        if path:
+            from .session_library import keep_previous
+            try:
+                keep_previous(path)                     # (12/12) the version written over is kept
+            except OSError:
+                pass
         path = path or new_entry_path()
         meta = getattr(self, "_lib_meta", None) or {}
         st = self._session_state()
@@ -2438,6 +2564,8 @@ class SessionsPage(QWidget):
     def _session_state(self):
         """SSA extras saved with the session (#SSAState)."""
         st = dict(mode=MODES[self.mode.value()], threads=self.threads.value())
+        if self.results.ss48:
+            st["ss48"] = True                 # (q445) results of a 48-bit search
         try:
             st["rule"] = list(self._read_rule())
         except ValueError:
@@ -2540,6 +2668,11 @@ class SessionsPage(QWidget):
 
     def _write(self, path):
         try:
+            from .session_library import keep_previous
+            keep_previous(path)                         # (12/12) the version written over is kept
+        except OSError:
+            pass
+        try:
             self._write_file(path, self._session_state())
         except Exception as e:
             QMessageBox.critical(self, "Save session", f"Could not save:\n{e}")
@@ -2555,7 +2688,13 @@ class SessionsPage(QWidget):
         extra = (f", {fmt_int(n)} result(s)" if n else "") + \
                 (", paused search (Resume continues it after reopening)"
                  if self.runner.state == "paused" else "")
-        self.status.emit(f"Saved {os.path.basename(path)}{extra}.")
+        note = ""
+        try:                          # (q440) radius = disk in SSA, square in cubiomes-viewer
+            from cubiomes_session_writer import cv_square_radius_note
+            note = cv_square_radius_note(self.model.export())
+        except Exception:
+            pass
+        self.status.emit(f"Saved {os.path.basename(path)}{extra}.{note}")
 
     # ── autosave: the session comes back as it was at the next launch ───────
     @staticmethod
@@ -2699,6 +2838,7 @@ class SessionsPage(QWidget):
             QMessageBox.warning(self, "Start", str(e))
             return
         self.results.clear()
+        self.results.ss48 = MODES[self.mode.value()] in ("fam48", "struct", "sisters")   # (q445)
         self._mcc_reset()
         self._run_confirm = self._confirm_params(conds)
         self._explained = None
@@ -2948,6 +3088,8 @@ class SessionsPage(QWidget):
         only » is a mode now (greyed in the list when the session cannot use it)."""
         if not hasattr(self, "opt_hide"):
             return
+        for b, t in ((self.opt_hide, "One per family"), (self.opt_struct, "Structure seed only")):
+            b.setText(("✓ " if b.isChecked() else "") + t)        # (q445) also after a restore
         code = MODES[self.mode.value()]
         self.opt_hide.setVisible(code == "fam48")
         self.opt_struct.setVisible(False)
@@ -3227,6 +3369,10 @@ class SessionsPage(QWidget):
             _xd(self.b_pause, self.runner.can_pause,
                 "this engine cannot be paused and resumed exactly (seed list, or a GPU "
                 "pipeline without a resume point) — Stop only.")
+
+    def _gpu_note(self, text):
+        self.gpu_note.setText(("⚠ " + text) if text else "")
+        self.gpu_note.setVisible(bool(text))
 
     def _progress(self, d):
         import time as _t
@@ -3590,9 +3736,9 @@ class SessionsPage(QWidget):
         self._results_count()
 
     def _delete_results(self):
-        """Deletes the selected results; the result just above becomes the
-        selected one (its seed is loaded, as a click). A deleted seed is not
-        added again by a resumed search (it stays among the seen ones)."""
+        """Deletes the selected results; (12/12) the result just below becomes the
+        selected one, as in cubiomes-viewer (its seed is loaded, as a click). A
+        deleted seed is not added again by a resumed search (it stays among the seen ones)."""
         sel = self.table.selectionModel()
         rows = sorted({i.row() for i in sel.selectedRows()})
         if not rows:
@@ -3608,7 +3754,7 @@ class SessionsPage(QWidget):
         self._results_count()
         n = self.results.rowCount()
         if n:
-            r = max(0, first - 1)
+            r = min(first, n - 1)                 # (12/12) the one below (it took the deleted one's row)
             idx = self.results.index(r, 1)
             self.table.setCurrentIndex(idx)
             self.table.selectRow(r)
@@ -3616,7 +3762,7 @@ class SessionsPage(QWidget):
         else:
             self.table.clearSelection()
         self.status.emit(f"{len(gone)} result{'s' if len(gone) != 1 else ''} deleted"
-                         + (" · Delete again for the one above" if n else ""))
+                         + (" · Delete again for the next one" if n else ""))
 
     def _remove_unconfirmed(self):
         bad = {s for s, v in self.results.mcs.items() if v[0].startswith("✗")}
@@ -4036,13 +4182,66 @@ class SessionsPage(QWidget):
                 out[i + 1] = "fail" if reached_below else "culprit"
         return out
 
+    def _paste_results(self):
+        """(q444) Seeds pasted into the results (Ctrl+V / right click), like
+        cubiomes-viewer: every whole number of the clipboard that fits a seed
+        (signed 64 bits), one per line or separated by spaces, commas or
+        semicolons. Text is ignored (a stray word must not become a seed).
+        Added at the end, without the ones already there."""
+        import re
+        if self.runner.state in ("running", "pausing", "stopping"):
+            self.status.emit("Seeds cannot be pasted during a search (Pause or Stop it first).")
+            return
+        text = QGuiApplication.clipboard().text() or ""
+        toks = [t for t in re.split(r"[\s,;]+", text) if t]
+        ro = self.results._row_of()
+        new, there, bad = [], 0, 0
+        fresh = set()
+        for t in toks:
+            if not re.fullmatch(r"[+-]?\d+", t):
+                bad += 1
+                continue
+            v = int(t)
+            if not -(1 << 63) <= v < (1 << 63):
+                bad += 1
+                continue
+            if v in fresh or ro.get(v) is not None:
+                there += 1
+                continue
+            fresh.add(v)
+            new.append((v, ""))
+        if not new:
+            extra = ", ".join(x for x in (f"{there} already there" if there else "",
+                                          f"{bad} ignored" if bad else "") if x)
+            self.status.emit("No new seed in the clipboard" + (f" ({extra})" if extra else "") + ".")
+            return
+        first = len(self.results.rows)
+        self.results.add(new)
+        with self.runner._lock:
+            self.runner.found = len(self.results.rows)
+            if len(self.runner._seen) + len(new) <= 300_000:
+                self.runner._seen.update(fresh)      # a resumed search does not add them twice
+        self._results_count()
+        self.table.scrollTo(self.results.index(first, 1))
+        extra = ", ".join(x for x in (f"{there} already there" if there else "",
+                                      f"{bad} ignored" if bad else "") if x)
+        self.status.emit(f"{len(new)} seed(s) pasted" + (f" ({extra})" if extra else "") + ".")
+
     def _results_menu(self, pt):
         rows = sorted({i.row() for i in self.table.selectionModel().selectedRows()})
-        if not rows:
+        if not rows:                                       # (q444) only « Paste seeds »
+            m = QMenu(self)
+            a_pv = m.addAction("Paste seeds\tCtrl+V")
+            busy = self.runner.state in ("running", "pausing", "stopping")
+            a_pv.setEnabled(not busy)
+            if m.exec(self.table.viewport().mapToGlobal(pt)) is a_pv:
+                self._paste_results()
             return
         seeds = [self.results.rows[r][0] for r in rows]
         m = QMenu(self)
         a_copy = m.addAction(f"Copy seed{'s' if len(seeds) > 1 else ''}")
+        a_ss = (m.addAction(f"Copy structure seed{'s' if len(seeds) > 1 else ''}")   # (q445)
+                if self.results.ss48 else None)
         loc = self.results.loc.get(seeds[0]) if len(seeds) == 1 else None
         has_loc = isinstance(loc, tuple)
         fts = self._ftc_feats.get(seeds[0], []) if len(seeds) == 1 else []
@@ -4075,7 +4274,12 @@ class SessionsPage(QWidget):
         a_del = m.addAction(f"Delete {'these ' + str(len(seeds)) + ' results' if len(seeds) > 1 else 'this result'}"
                             "\tDel")
         a_exp = m.addAction("Export all results…")
+        a_pv = m.addAction("Paste seeds\tCtrl+V")          # (q444)
+        a_pv.setEnabled(not busy)
         act = m.exec(self.table.viewport().mapToGlobal(pt))
+        if act is not None and act is a_pv:
+            self._paste_results()
+            return
         if act is not None and act is a_del:
             self._delete_results()
             return
@@ -4099,6 +4303,10 @@ class SessionsPage(QWidget):
             return
         if act is not None and act is a_rmx:
             self._remove_unconfirmed()
+            return
+        if act is not None and act is a_ss:
+            QGuiApplication.clipboard().setText("\n".join(dict.fromkeys(
+                str(int(s) & 0xFFFFFFFFFFFF) for s in seeds)))
             return
         if act is a_copy:
             QGuiApplication.clipboard().setText("\n".join(str(s) for s in seeds))

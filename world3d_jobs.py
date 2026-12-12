@@ -149,6 +149,39 @@ _COLD = True
 _STEPS = None              # (06/12) the initializer's warm-up steps, until a warm() call reports them
 
 
+_CUT = {}                 # (12/12) texture → has see-through texels (the view's own test: BlockModels.layer's image)
+
+
+def _cut_table(bm):
+    """(12/12) per texture index of this worker (bm.refs): does it have see-through texels — read from the jar the
+    way the view reads its layers (16 x 16, RGBA), so that the faces are ordered as the view would."""
+    refs = list(bm.refs)
+    out = np.ones(len(refs), bool)
+    for i, ref in enumerate(refs):
+        v = _CUT.get(ref)
+        if v is None:
+            v = True
+            try:
+                img = bm.a.texture(ref)
+                if img is None:
+                    v = False                 # the view's magenta stand-in: opaque
+                else:
+                    from PySide6.QtGui import QImage
+                    from PySide6.QtCore import Qt
+                    if img.width() != 16:
+                        img = img.scaled(16, 16, Qt.AspectRatioMode.IgnoreAspectRatio,
+                                         Qt.TransformationMode.FastTransformation)
+                    img = img.convertToFormat(QImage.Format.Format_RGBA8888)
+                    b = np.frombuffer(img.constBits(), np.uint8, count=img.sizeInBytes()).reshape(
+                        16, img.bytesPerLine() // 4, 4)
+                    v = bool(b[:, :16, 3].min() < 250)
+            except Exception:
+                v = True
+            _CUT[ref] = v
+        out[i] = v
+    return out
+
+
 def _mesher(mc):
     """(BlockModels without images, Mesher, BiomeTints) of this worker, or None."""
     m = _MESHERS.get(mc)
@@ -248,9 +281,12 @@ def terrain_job(seed, mc, large, cx0, cz0, n):
 
 
 def region_job(seed, mc, large, cx0, cz0, n, decorate=True, mesh=False, terrain=None, give=False, lod=0,
-               origin=None):
+               origin=None, prep=None):
     """terrain: {(cx, cz): encode_terrain(...)} already made by other jobs (decorated regions only: the bare
-    terrain before features); give: return the terrain made here (res["terrain"]) for the next jobs."""
+    terrain before features); give: return the terrain made here (res["terrain"]) for the next jobs.
+    prep (11/12): (ccx, ccz, keep) — the meshes prepared here for the 3D view (world3d_mesh.prepare_groups):
+    {"groups", "deep", "tops"}, the caves' faces only for the chunks within keep chunks of (ccx, ccz) (keep < 0:
+    all) — the view's process then only maps the textures (it did all this, competing with its drawing)."""
     from blocks3d import PALETTE as P
     W, D = _world(seed, mc, large)
     ring = 2 if decorate else 1
@@ -331,8 +367,38 @@ def region_job(seed, mc, large, cx0, cz0, n, decorate=True, mesh=False, terrain=
         bm, me, tints = ms
         meshes = {}
         for k, pad in out.items():
-            m = me.mesh(pad, tints.chunk(bio[k], names, k[0], k[1]))
-            meshes[k] = (m["solid"], m["water"])
+            light = _wide_light(me, lv, k[0], k[1]) if prep is not None else None
+            m = me.mesh(pad, tints.chunk(bio[k], names, k[0], k[1]), light)
+            meshes[k] = m if prep is not None else (m["solid"], m["water"])
+        if prep is not None:
+            from world3d_mesh import prepare_groups
+            near = None if prep[2] < 0 else tuple(prep[:3])
+            groups, deep, tops = prepare_groups(meshes, near)
+            if len(prep) > 3 and prep[3]:
+                # (12/12) the groups as the view draws them: faces ordered (opaque / cut-out × facing), vertices
+                # compact — that work no longer in the view's process (its drawing thread shares Python with it)
+                from world3d_mesh import compact, order_faces
+                cut = _cut_table(bm)
+                for g, (gs, gw, gc, mem) in list(groups.items()):
+                    order = None
+                    if len(gs):
+                        lay = gs.reshape(-1, 4)["layer"][:, 0].astype(np.int64)
+                        c = np.ones(len(lay), bool)
+                        ok = lay < len(cut)
+                        c[ok] = cut[lay[ok]]
+                        gs, order = order_faces(gs, c)
+                    groups[g] = (compact(gs), compact(gw), compact(gc), mem, order)
+
+            def used(arrs):                       # the texture layers these meshes use (mapped by the view)
+                u = set()
+                for v in arrs:
+                    if len(v):
+                        u.update(np.unique(v["layer"]).tolist())
+                        l2 = v["layer2"]
+                        u.update(np.unique(l2[l2 != 0xFFFF]).tolist())
+                return sorted(u)
+            return {"groups": groups, "deep": deep, "tops": tops, "refs": list(bm.refs), "terrain": made,
+                    "used": used([a for g in groups.values() for a in g[:3]])}
         return {"meshes": meshes, "refs": list(bm.refs), "terrain": made}
     used = sorted(used)
     remap = np.zeros(max(used) + 1, np.uint16)
@@ -341,6 +407,26 @@ def region_job(seed, mc, large, cx0, cz0, n, decorate=True, mesh=False, terrain=
         out[k] = remap[out[k]]
     return {"palette": [P.names[i] for i in used], "chunks": out, "biomes": bio, "heights": hts,
             "biome_names": {int(i): n for i, n in W.biome_names.items()}, "terrain": made}
+
+
+def _wide_light(me, lv, cx, cz, M=8):
+    """(11/12) a chunk's light worked out with M blocks of its neighbours around (the sky light spreads 6 blocks
+    sideways), cropped to the mesher's 1-block border: the border cells had only the light straight down — wrong
+    under overhangs at chunk borders (a cave mouth across a border was taken for a cave's dark inside)."""
+    W = 16 + 2 * M
+    wide = np.zeros((HEIGHT + 2, W, W), np.uint16)
+    rng = {-1: (16 - M, 16, 0), 0: (0, 16, M), 1: (0, M, M + 16)}
+    for dx in (-1, 0, 1):
+        for dz in (-1, 0, 1):
+            c = lv.chunks.get((cx + dx, cz + dz))
+            if c is None:
+                continue
+            x0, x1, wx = rng[dx]
+            z0, z1, wz = rng[dz]
+            wide[1:-1, wz:wz + (z1 - z0), wx:wx + (x1 - x0)] = c[:, z0:z1, x0:x1]
+    sky, blk = me.light(wide)
+    return (np.ascontiguousarray(sky[:, M - 1:M + 17, M - 1:M + 17]),
+            np.ascontiguousarray(blk[:, M - 1:M + 17, M - 1:M + 17]))
 
 
 def lod_job(seed, mc, large, x0, z0, size=128, step=4, mesh=False):

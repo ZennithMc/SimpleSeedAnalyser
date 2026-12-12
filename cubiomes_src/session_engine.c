@@ -216,6 +216,14 @@ typedef struct {
     int32_t  rav_len;
     int32_t  rav_depth;
     int32_t  rav_width;
+
+    /* (q446) picked octaves of a climate condition (0 = none: climate_nmax
+     * decides): bit k of the low 16 = the k-th non-zero octave of stream A,
+     * bit 16+k = of stream B */
+    uint32_t climate_omask;
+    /* (q446) spiral iterator: 1 = its grid starts on the reference position
+     * (reference + n × step), 0 = the world grid (n × step, cubiomes-viewer) */
+    int32_t  spiral_rel;
 } SsaCond;
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -288,6 +296,10 @@ typedef struct {
      * les boucles d'évaluation longues (spiral) pour que Stop réponde même
      * pendant l'évaluation d'une seule seed coûteuse. */
     volatile int *stop_flag;
+    /* q440: ssa_eval_single (Python evaluator, detail view): the condition's
+     * children are unknown here, so the position it hands down must always be
+     * the exact one (no early exit on the first decisive point) */
+    int          single_eval;
     /* evaluation order of the children of each condition, computed once for
      * THIS search and owned by it (before: one global cache keyed by the array
      * pointer — a new search whose array landed at the same address with the
@@ -378,6 +390,56 @@ static const DoublePerlinNoise *clim_dp(SsaEnv *env, int para, int nmax)
     return &bn->climate[para];
 }
 
+/* (q446) a climate noise with PICKED octaves: a copy of the full noise
+ * (clim_dp, all octaves) keeping only the octaves of the mask, with their
+ * usual weights and the same overall amplitude — the sum of the picked
+ * octaves, as « up to octave » is the sum of the first ones. Per thread, a few
+ * (seed, large, para, mask) slots. */
+#define CMASK_SLOTS 8
+#define CMASK_OCT   16
+typedef struct {
+    uint64_t seed; int large, para, used; uint32_t mask;
+    DoublePerlinNoise dp;
+    PerlinNoise oa[CMASK_OCT], ob[CMASK_OCT];
+} ClimMaskSlot;
+static __thread ClimMaskSlot *cmask_slots;
+static __thread int cmask_next;
+
+static const DoublePerlinNoise *clim_dp_mask(SsaEnv *env, int para, uint32_t mask)
+{
+    if (!cmask_slots) {
+        cmask_slots = (ClimMaskSlot *)calloc(CMASK_SLOTS, sizeof(ClimMaskSlot));
+        if (!cmask_slots) return clim_dp(env, para, -1);
+    }
+    for (int k = 0; k < CMASK_SLOTS; k++) {
+        ClimMaskSlot *sl = &cmask_slots[k];
+        if (sl->used && sl->seed == env->seed && sl->large == env->large &&
+            sl->para == para && sl->mask == mask)
+            return &sl->dp;
+    }
+    const DoublePerlinNoise *full = clim_dp(env, para, -1);
+    ClimMaskSlot *sl = &cmask_slots[cmask_next];
+    cmask_next = (cmask_next + 1) % CMASK_SLOTS;
+    int na = 0, nb = 0;
+    for (int k = 0; k < full->octA.octcnt && k < CMASK_OCT; k++)
+        if (mask & (1u << k)) sl->oa[na++] = full->octA.octaves[k];
+    for (int k = 0; k < full->octB.octcnt && k < CMASK_OCT; k++)
+        if (mask & (1u << (16 + k))) sl->ob[nb++] = full->octB.octaves[k];
+    sl->dp.amplitude = full->amplitude;
+    sl->dp.octA.octcnt = na; sl->dp.octA.octaves = sl->oa;
+    sl->dp.octB.octcnt = nb; sl->dp.octB.octaves = sl->ob;
+    sl->seed = env->seed; sl->large = env->large; sl->para = para; sl->mask = mask;
+    sl->used = 1;
+    return &sl->dp;
+}
+
+/* the noise a climate condition reads: its picked octaves, or « up to » nmax */
+static inline const DoublePerlinNoise *clim_dp_c(SsaEnv *env, const SsaCond *c, int para)
+{
+    return c->climate_omask ? clim_dp_mask(env, para, c->climate_omask)
+                            : clim_dp(env, para, c->climate_nmax);
+}
+
 /* Forward declarations */
 static int cond_cost_heuristic(const SsaCond *c);
 static int64_t spiral_positions(const SsaCond *c);
@@ -452,6 +514,16 @@ typedef struct ChildOrderCache_s {
     int    kids[KIDS_MAXN][MAX_CONDS];
 } ChildOrderCache;
 
+/* (12/12) Ed: the cheapest-first order can be turned off (Settings › Searches): then every
+ * condition is tested in the list's order — parents first, siblings as listed, like
+ * cubiomes-viewer. The sorts are stable, so a cost of 0 for all keeps the list order. */
+static volatile int g_cost_order = 1;
+EXPORT void ssa_set_cost_order(int on) { g_cost_order = on != 0; }
+EXPORT int ssa_get_cost_order(void) { return g_cost_order; }
+static inline int64_t order_cost(const SsaCond *conds, int n_conds, int cond_1idx) {
+    return g_cost_order ? cond_subtree_cost(conds, n_conds, cond_1idx) : 0;
+}
+
 static void build_child_order(ChildOrderCache *coc, const SsaCond *conds, int n_conds) {
     /* Idempotent: if already built for these exact conds, this is a no-op (read-only).
      * Lets multiple threads call ssa_test_seeds_batch concurrently after one warm-up
@@ -473,9 +545,9 @@ static void build_child_order(ChildOrderCache *coc, const SsaCond *conds, int n_
         int *arr = coc->kids[p];
         for (int a = 1; a < nk; a++) {
             int key = arr[a];
-            int64_t kc = cond_subtree_cost(conds, n_conds, key);
+            int64_t kc = order_cost(conds, n_conds, key);
             int b = a - 1;
-            while (b >= 0 && cond_subtree_cost(conds, n_conds, arr[b]) > kc) {
+            while (b >= 0 && order_cost(conds, n_conds, arr[b]) > kc) {
                 arr[b+1] = arr[b]; b--;
             }
             arr[b+1] = key;
@@ -1760,7 +1832,22 @@ static void cache_setup_prune(CondCache *cache, int mc, uint64_t b, uint64_t m)
 /* p93: the coarse-to-fine scan visits cells far apart → scattered Perlin
  * (same values, ~2× faster here than the switch gradient) */
 #define FCB_XF SAMPLE_SSA_SCATTERED
-static int fast_check_biomes(SsaEnv *env, CondCache *cache, Range r, int dim)
+/* q440: rmax_sq != 0 → only the cells of the disk of the radial area count:
+ * corner (x*scale, z*scale) strictly within the radius of (at_x, at_z), plus
+ * the cell holding the centre (rmax_sq == 0: the whole box, as before). */
+static inline int cell_in_disk(int64_t X, int64_t Z, int scale,
+                               int32_t at_x, int32_t at_z, int64_t rmax_sq)
+{
+    int64_t cx = at_x / scale, cz = at_z / scale;      /* floor division */
+    if (cx * scale > at_x) cx--;
+    if (cz * scale > at_z) cz--;
+    if (X == cx && Z == cz) return 1;
+    int64_t dx = X * scale - at_x, dz = Z * scale - at_z;
+    return dx*dx + dz*dz < rmax_sq;
+}
+
+static int fast_check_biomes(SsaEnv *env, CondCache *cache, Range r, int dim,
+                             int64_t rmax_sq, int32_t at_x, int32_t at_z)
 {
     Generator *g = &env->g;
     const BiomeFilter *bf = &cache->bf;
@@ -1817,6 +1904,9 @@ static int fast_check_biomes(SsaEnv *env, CondCache *cache, Range r, int dim)
             for (int i = 0; i < r.sx; i += st) {
                 if (st < top && (i % (2*st)) == 0 && (j % (2*st)) == 0)
                     continue;                          /* seen at a coarser step */
+                if (rmax_sq && !cell_in_disk((int64_t)r.x + i, (int64_t)r.z + j,
+                                             r.scale, at_x, at_z, rmax_sq))
+                    continue;                          /* q440: outside the disk */
                 int id;
                 if (memo) {
                     int x4, y4, z4;
@@ -1848,6 +1938,114 @@ static int fast_check_biomes(SsaEnv *env, CondCache *cache, Range r, int dim)
 #undef FCB_ANY_OK
 #undef FCB_ALIVE
     return ret;
+}
+
+/* q440: checkForBiomes restricted to the disk of a radial area (any version /
+ * dimension): the filter (required / excluded / match-any) on the disk cells only.
+ * (q447) Early exit like checkForBiomes (before: every cell of the box was
+ * generated — Nether / End disks were 100× slower than their square):
+ *  - noise dimensions (1.18+, Nether, End): cell by cell, coarse grid first
+ *    (one cell in 16, 8 … as fast_check_biomes), stop as soon as the answer
+ *    is known (a required set found without exclusions, an excluded biome);
+ *  - layered overworld (≤ 1.17), nothing excluded: the box fails ⇒ the disk
+ *    fails, the square inscribed in the disk passes ⇒ the disk passes (both
+ *    checkForBiomes, with its layer pruning); else the box generated at once
+ *    (layers make whole areas). */
+static int disk_check_biomes(Generator *g, Range r, int dim, uint64_t seed,
+                             const BiomeFilter *bf, int64_t rmax_sq,
+                             int32_t at_x, int32_t at_z, volatile int *stop)
+{
+    if (stop && *stop) return 0;
+    if (g->dim != dim || g->seed != seed)
+        applySeed(g, dim, seed);
+    const uint64_t breq = bf->biomeToFind, mreq = bf->biomeToFindM;
+    const uint64_t bexc = bf->biomeToExcl, mexc = bf->biomeToExclM;
+    const uint64_t bany = bf->biomeToPick, many = bf->biomeToPickM;
+    const int has_exc = (bexc | mexc) != 0;
+    uint64_t b = 0, m = 0;
+#define DCB_NEG()  (((b & bexc) | (m & mexc)) != 0)
+#define DCB_OK()   ((b & breq) == breq && (m & mreq) == mreq && \
+                    ((bany | many) == 0 || (b & bany) || (m & many)))
+    if (!has_exc && DCB_OK())
+        return 1;                                   /* nothing to look for */
+    int layered = (g->mc <= MC_1_17 && dim == DIM_OVERWORLD) || g->mc <= MC_B1_7;
+    if (layered) {
+        /* nothing excluded: the disk is inside its box, so the box failing
+         * (checkForBiomes and its layer pruning, the old cost) fails it too */
+        if (!has_exc && checkForBiomes(g, NULL, r, dim, seed, bf, (volatile char*)stop) <= 0)
+            return 0;
+        if (!has_exc) {                             /* the inscribed square */
+            int64_t s = r.scale;
+            double R = sqrt((double)(rmax_sq - 1));
+            int64_t k = (int64_t)floor(R / sqrt(2.0) / s) - 1;
+            if (k >= 1) {
+                int64_t cx = (int64_t)floor((double)at_x / s), cz = (int64_t)floor((double)at_z / s);
+                Range q = r;
+                q.x = (int)(cx - k); q.z = (int)(cz - k); q.sx = q.sz = (int)(2 * k + 1);
+                int inside = 1;                     /* every corner strictly in */
+                for (int e = 0; e < 4 && inside; e++) {
+                    int64_t X = (e & 1) ? q.x + q.sx : q.x, Z = (e & 2) ? q.z + q.sz : q.z;
+                    int64_t dx = X * s - at_x, dz = Z * s - at_z;
+                    inside = dx*dx + dz*dz < rmax_sq;
+                }
+                if (inside && checkForBiomes(g, NULL, q, dim, seed, bf, (volatile char*)stop) > 0)
+                    return 1;
+            }
+        }
+        int *ids = allocCache(g, r);
+        if (!ids) return 0;
+        if (genBiomes(g, ids, r)) { free(ids); return 0; }
+        int ret = -2;
+        for (int j = 0; j < r.sz && ret == -2; j++)
+            for (int i = 0; i < r.sx; i++) {
+                if (!cell_in_disk((int64_t)r.x + i, (int64_t)r.z + j, r.scale,
+                                  at_x, at_z, rmax_sq))
+                    continue;
+                int id = ids[j * r.sx + i];
+                if (id < 0) continue;
+                if (id < 128) b |= 1ULL << id; else m |= 1ULL << (id - 128);
+                if (DCB_NEG()) { ret = 0; break; }
+                if (!has_exc && DCB_OK()) { ret = 1; break; }
+            }
+        free(ids);
+        if (stop && *stop) return 0;
+        if (ret != -2) return ret;
+        return DCB_OK() ? 1 : 0;
+    }
+    Range one = r;
+    one.sx = one.sz = 1; one.sy = 1;
+    int *cache = allocCache(g, one);
+    if (!cache) return 0;
+    int top = 1;
+    while (top < 16 && top * 2 <= (r.sx > r.sz ? r.sx : r.sz)) top *= 2;
+    int ret = -2, polls = 0;
+    for (int st = top; st >= 1 && ret == -2; st >>= 1) {
+        for (int j = 0; j < r.sz && ret == -2; j += st) {
+            if (stop && (++polls & 63) == 0 && *stop) { ret = 0; break; }
+            for (int i = 0; i < r.sx; i += st) {
+                if (st < top && (i % (2*st)) == 0 && (j % (2*st)) == 0)
+                    continue;                       /* seen at a coarser step */
+                if (!cell_in_disk((int64_t)r.x + i, (int64_t)r.z + j, r.scale,
+                                  at_x, at_z, rmax_sq))
+                    continue;
+                one.x = r.x + i; one.z = r.z + j;
+                if (genBiomes(g, cache, one)) continue;
+                int id = cache[0];
+                if (id < 0) continue;
+                uint64_t ob = b, om = m;
+                if (id < 128) b |= 1ULL << id; else m |= 1ULL << (id - 128);
+                if (b == ob && m == om) continue;
+                if (DCB_NEG()) { ret = 0; break; }
+                if (!has_exc && DCB_OK()) { ret = 1; break; }
+            }
+        }
+    }
+    free(cache);
+    if (stop && *stop) return 0;
+    if (ret != -2) return ret;
+    return (!DCB_NEG() && DCB_OK()) ? 1 : 0;
+#undef DCB_NEG
+#undef DCB_OK
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -1950,22 +2148,28 @@ typedef struct {
     int32_t ax,az,ax2,az2;
     int64_t rmax_sq;
     int32_t at_x,at_z;
+    int32_t ox,oz;          /* (q446) grid origin: 0,0 (world grid) or the reference */
     int done;
 } SpiralIter;
 
 static void spiral_init(SpiralIter *s,
     int32_t x1,int32_t z1,int32_t x2,int32_t z2,
-    int step, int64_t rmax_sq, int32_t at_x, int32_t at_z)
+    int step, int64_t rmax_sq, int32_t at_x, int32_t at_z, int32_t ox, int32_t oz)
 {
     s->ax=x1; s->az=z1; s->ax2=x2; s->az2=z2;
     s->rmax_sq=rmax_sq; s->at_x=at_x; s->at_z=at_z;
     s->step=step;
+    s->ox=ox; s->oz=oz;
     /* exactly cubiomes-viewer (_testTreeAt F_SPIRAL): floordiv and >> 1.
      * C '/' truncates toward zero → for negative coordinates the grid range,
-     * the spiral centre and therefore its order / extent differed. */
+     * the spiral centre and therefore its order / extent differed.
+     * (q446) positions = origin + cell × step: the cells are counted from the
+     * grid origin (0, 0 = cubiomes-viewer's world grid) */
     #define SSA_FLOORDIV(a, b) (((a) / (b)) - (((a) % (b) != 0) && (((a) < 0) != ((b) < 0))))
-    s->rx1=SSA_FLOORDIV(x1, step); s->rz1=SSA_FLOORDIV(z1, step);
-    s->rx2=SSA_FLOORDIV(x2, step); s->rz2=SSA_FLOORDIV(z2, step);
+    int64_t lx1 = (int64_t)x1 - ox, lz1 = (int64_t)z1 - oz;
+    int64_t lx2 = (int64_t)x2 - ox, lz2 = (int64_t)z2 - oz;
+    s->rx1=(int)SSA_FLOORDIV(lx1, (int64_t)step); s->rz1=(int)SSA_FLOORDIV(lz1, (int64_t)step);
+    s->rx2=(int)SSA_FLOORDIV(lx2, (int64_t)step); s->rz2=(int)SSA_FLOORDIV(lz2, (int64_t)step);
     s->rx=(s->rx1+s->rx2)>>1; s->rz=(s->rz1+s->rz2)>>1;
     s->dx=1; s->dz=0; s->i=0; s->dl=1; s->done=0;
 }
@@ -1978,7 +2182,7 @@ static int spiral_next(SpiralIter *s, int32_t *px, int32_t *pz) {
         int inside=0;
         /* 64-bit (08/10): steps up to 2^30 (noise tiling) — rx*step of a cell
          * just outside the range overflowed 32 bits */
-        int64_t bx=(int64_t)s->rx*s->step, bz=(int64_t)s->rz*s->step;
+        int64_t bx=(int64_t)s->rx*s->step + s->ox, bz=(int64_t)s->rz*s->step + s->oz;
         if (inx&&inz) {
             if (s->rmax_sq) {
                 int64_t ddx=bx-s->at_x, ddz=bz-s->at_z;
@@ -2358,7 +2562,7 @@ static int eval_climate_area(SsaEnv *env, const SsaCond *c, int cond_idx,
     int64_t s = c->biome_scale;
     if (s < 4) s = 4;
     if (s > 1024) s = 1024;
-    const DoublePerlinNoise *dp = clim_dp(env, para, c->climate_nmax);
+    const DoublePerlinNoise *dp = clim_dp_c(env, c, para);
     double vmin = (c->climate_mode & 4) ? c->climate_vmin : -INFINITY;
     double vmax = (c->climate_mode & 8) ? c->climate_vmax : +INFINITY;
     int inv = c->climate_invert;
@@ -2484,11 +2688,11 @@ static int eval_condition(SsaEnv *env, const SsaCond *c, int cond_idx,
      * commun de zone (x1/z1/x2/z2/rmax_sq + 2 divisions) et le dispatch du gros
      * switch : juste cache climat + 1 sample + test de borne. */
     if (c->ctype == CTYPE_CLIMATE_MINMAX && c->rmax == 0
-        && c->x1 == c->x2 && c->z1 == c->z2 && !c->climate_invert) {
+        && c->x1 == c->x2 && c->z1 == c->z2 && !c->climate_invert
+        && env->mc >= MC_1_18) {            /* q448: before 1.18 → eval_condition (fails) */
         int para = c->climate_para;
         if (para < 0 || para >= NP_MAX) return 0;
-        int nmax = c->climate_nmax;
-        const DoublePerlinNoise *dpn = clim_dp(env, para, nmax);
+        const DoublePerlinNoise *dpn = clim_dp_c(env, c, para);
         int32_t rx = (at_x + c->x1) >> 2, rz = (at_z + c->z1) >> 2;
         double p = sampleDoublePerlinScattered(dpn, rx, 0, rz) * 10000.0;
         double vmin = (c->climate_mode & 4) ? c->climate_vmin : -INFINITY;
@@ -2515,6 +2719,7 @@ static int eval_condition(SsaEnv *env, const SsaCond *c, int cond_idx,
     switch (c->ctype) {
 
     case CTYPE_CLIMATE_AREA:
+        if (env->mc < MC_1_18) return 0;    /* q448: no climate noise before 1.18 */
         return eval_climate_area(env, c, cond_idx, at_x, at_z);
 
     case CTYPE_SCALE_TO_NETHER:
@@ -2902,8 +3107,12 @@ static int eval_condition(SsaEnv *env, const SsaCond *c, int cond_idx,
         r.sz = (z2 >> s_shift) - r.z + 1; if (r.sz < 1) r.sz = 1;
         r.y = (s_shift > 0) ? (c->biome_y >> 2) : c->biome_y;
         r.sy = 1;
-        int ok = (dim == DIM_OVERWORLD) ? fast_check_biomes(env, cache, r, dim) : -1;
-        if (ok < 0)
+        int ok = (dim == DIM_OVERWORLD) ? fast_check_biomes(env, cache, r, dim,
+                                                            rmax_sq, at_x, at_z) : -1;
+        if (ok < 0 && rmax_sq)              /* q440: radius = the disk, not its square */
+            ok = disk_check_biomes(bg, r, dim, env->seed, &cache->bf,
+                                   rmax_sq, at_x, at_z, env->stop_flag);
+        else if (ok < 0)
             ok = checkForBiomes(bg, NULL, r, dim, env->seed,
                                   &cache->bf, (volatile char*)env->stop_flag) > 0;
         if (c->exclude) {
@@ -3024,6 +3233,7 @@ static int eval_condition(SsaEnv *env, const SsaCond *c, int cond_idx,
         return 1; }
 
     case CTYPE_NOISE_SAMPLE: {
+        if (env->mc < MC_1_18) return 0;    /* q448: no climate noise before 1.18 */
         /* F_NOISE_SAMPLE exact : Monte-Carlo sur un paramètre climatique avec
          * coverage/confidence (réplique search.cpp). Bien plus sélectif que
          * l'ancien mapping "∃ un point" — c'est ce qui permet de rejeter la
@@ -3041,7 +3251,8 @@ static int eval_condition(SsaEnv *env, const SsaCond *c, int cond_idx,
          * « large cherry islands »: 0 results, 3 of cubiomes-viewer's seeds
          * rejected (their cherry grove was found only at the ~50 000th spiral
          * position, after many noise samples). */
-        const DoublePerlinNoise *ndp = clim_dp(env, para, nmax);
+        (void)nmax;
+        const DoublePerlinNoise *ndp = clim_dp_c(env, c, para);
         int s_shift = 2;  /* scale 4, comme CV (s=2) */
         Range r;
         r.scale = 1 << s_shift;
@@ -3072,12 +3283,14 @@ static int eval_condition(SsaEnv *env, const SsaCond *c, int cond_idx,
         return 1; }
 
     case CTYPE_CLIMATE_MINMAX: {
+        if (env->mc < MC_1_18) return 0;    /* q448: no climate noise before 1.18 */
         int para = c->climate_para;
         if (para < 0 || para >= NP_MAX) return 0;
         int nmax = c->climate_nmax;
         /* Cache lookup multi-nmax : on garde un slot par nmax distinct, donc
          * alterner nmax=1/2/full sur le même para ne casse plus le cache. */
-        const DoublePerlinNoise *cdp = clim_dp(env, para, nmax);
+        const DoublePerlinNoise *cdp = clim_dp_c(env, c, para);
+        (void)nmax;
         int rx = x1 >> 2, rz = z1 >> 2;
         int rw = (x2 >> 2) - rx + 1; if (rw < 1) rw = 1;   /* viewer extent */
         int rh = (z2 >> 2) - rz + 1; if (rh < 1) rh = 1;
@@ -3133,6 +3346,8 @@ static int eval_condition(SsaEnv *env, const SsaCond *c, int cond_idx,
         int has_children = 0;
         if (env->co && env->co->ready && cond_idx >= 0 && cond_idx < KIDS_MAXN)
             has_children = (env->co->n_kids[cond_idx] > 0);
+        if (env->single_eval)
+            has_children = 1;
         if (big && !has_children &&
                    (single_min_upper || single_min_lower ||
                     single_max_lower || single_max_upper)) {
@@ -3154,6 +3369,8 @@ static int eval_condition(SsaEnv *env, const SsaCond *c, int cond_idx,
             int exists_mode = (single_min_upper || single_max_lower);
             for (int dz = 0; dz < rh && !decided; dz += step_z) {
                 for (int dx = 0; dx < rw; dx += step_x) {
+                    if (rmax_sq && !cell_in_disk(rx+dx, rz+dz, 4, at_x, at_z, rmax_sq))
+                        continue;                  /* q440: outside the disk */
                     double p = sampleDoublePerlinScattered(dp, rx+dx, 0, rz+dz) * 10000.0;
                     int point_ok;
                     if (single_min_upper)      point_ok = (p <= vmax);
@@ -3180,7 +3397,11 @@ static int eval_condition(SsaEnv *env, const SsaCond *c, int cond_idx,
             double pl = +INFINITY, ph = -INFINITY;
             double *pmn = loc_min ? &pl : NULL;
             double *pmx = loc_max ? &ph : NULL;
-            getParaRange(dp, pmn, pmx, rx, rz, rw, rh, &info2, f_track_mm);
+            if (rmax_sq)                           /* q440: radius = the disk */
+                getParaRangeDisk(dp, pmn, pmx, rx, rz, rw, rh, at_x, at_z, rmax_sq,
+                                 &info2, f_track_mm);
+            else
+                getParaRange(dp, pmn, pmx, rx, rz, rw, rh, &info2, f_track_mm);
             double em = loc_min ? info2.vmin : info2.vmax;
             double eM = loc_max ? info2.vmax : info2.vmin;
             if (!(em >= vmin && eM <= vmax)) return 0;
@@ -3196,8 +3417,12 @@ static int eval_condition(SsaEnv *env, const SsaCond *c, int cond_idx,
         double p_lo = +INFINITY, p_hi = -INFINITY;
         double *p_min = loc_min ? &p_lo : NULL;
         double *p_max = loc_max ? &p_hi : NULL;
-        getParaRange(cdp, p_min, p_max,
-                      rx, rz, rw, rh, &info, f_track_mm);
+        if (rmax_sq)                               /* q440: radius = the disk */
+            getParaRangeDisk(cdp, p_min, p_max, rx, rz, rw, rh, at_x, at_z, rmax_sq,
+                             &info, f_track_mm);
+        else
+            getParaRange(cdp, p_min, p_max,
+                          rx, rz, rw, rh, &info, f_track_mm);
         double evalmin = loc_min ? info.vmin : info.vmax;
         double evalmax = loc_max ? info.vmax : info.vmin;
         int pass;
@@ -3214,6 +3439,7 @@ static int eval_condition(SsaEnv *env, const SsaCond *c, int cond_idx,
         return 1; }
 
     case CTYPE_CLIMATE_NOISE: {
+        if (env->mc < MC_1_18) return 0;    /* q448: no climate noise before 1.18 */
         /* exactly cubiomes-viewer F_CLIMATE_NOISE: EXACT min / max of each
          * constrained parameter over the area (getParaRange; aborts as soon as
          * a value leaves the exclusion bounds), full octaves (CV reads the
@@ -3233,7 +3459,11 @@ static int eval_condition(SsaEnv *env, const SsaCond *c, int cond_idx,
             const DoublePerlinNoise *ndp = clim_dp(env, i, -1);
             double pmin, pmax;
             Confine cf = { (double)c->cn_ex_lo[i], (double)c->cn_ex_hi[i] };
-            if (getParaRange(ndp, &pmin, &pmax, rx, rz, rw, rh, &cf, f_confine))
+            int out = rmax_sq                   /* q440: radius = the disk */
+                ? getParaRangeDisk(ndp, &pmin, &pmax, rx, rz, rw, rh, at_x, at_z,
+                                   rmax_sq, &cf, f_confine)
+                : getParaRange(ndp, &pmin, &pmax, rx, rz, rw, rh, &cf, f_confine);
+            if (out)
                 return 0;                       /* left the exclusion bounds */
             if (pmin > (double)c->cn_ok_hi[i] || pmax < (double)c->cn_ok_lo[i]) return 0;
             if (pmin < (double)c->cn_ex_lo[i] || pmax > (double)c->cn_ex_hi[i]) return 0;
@@ -3242,6 +3472,7 @@ static int eval_condition(SsaEnv *env, const SsaCond *c, int cond_idx,
         return 1; }
 
     case CTYPE_HEIGHT: {
+        if (env->mc < MC_1_18) return 0;    /* q449: mapApproxHeight is 1.18+ only */
         if (!env->sn_ow_ready) {
             initSurfaceNoise(&env->sn_ow, DIM_OVERWORLD, env->seed);
             env->sn_ow_ready = 1;
@@ -3257,17 +3488,35 @@ static int eval_condition(SsaEnv *env, const SsaCond *c, int cond_idx,
             env->gbn_seed = ~0ULL;
             env->gbn_nmax = -999;
         }
-        int32_t rx = cx_def >> 2, rz = cz_def >> 2;
-        float y = 0.f;
-        mapApproxHeight(&y, NULL, &env->g, &env->sn_ow, rx, rz, 1, 1);
-        /* Sémantique IDENTIQUE à cubiomes (search.cpp F_HEIGHT) :
-         *   in-range : ymin <= y <= ymax ; outside : y <= ymin || y >= ymax */
-        if (c->height_invert) {
-            if (!(y <= c->height_ymin || y >= c->height_ymax)) return 0;
-        } else {
-            if (!(y >= c->height_ymin && y <= c->height_ymax)) return 0;
+        /* (q449) SSA's Approx Y (as the Python evaluator / the condition's
+         * description): a grid over the disk of radius r around « at » (the
+         * parent's position + the condition's at offset, the centre of its box);
+         * passes when ANY sampled block's approximate Y meets the test, its
+         * position is the first such block. Before: one point only, at the
+         * parent's position (cubiomes-viewer F_HEIGHT) — « at » and the radius
+         * were ignored by the search while the detail view used them. */
+        int64_t hcx = (int64_t)at_x + (((int64_t)c->x1 + c->x2) >> 1);
+        int64_t hcz = (int64_t)at_z + (((int64_t)c->z1 + c->z2) >> 1);
+        int64_t hr = c->rmax > 0 ? c->rmax - 1 : (((int64_t)c->x2 - c->x1) >> 1);
+        if (hr < 0) hr = 0;
+        int64_t hstep = hr <= 0 ? 1 : (2 * hr) / 24 + 1;
+        int hit = 0; int32_t hx = (int32_t)hcx, hz = (int32_t)hcz;
+        for (int64_t sz = hcz - hr; sz <= hcz + hr && !hit; sz += hstep) {
+            for (int64_t sx = hcx - hr; sx <= hcx + hr; sx += hstep) {
+                if (hr > 0 && (sx - hcx) * (sx - hcx) + (sz - hcz) * (sz - hcz) > hr * hr)
+                    continue;
+                float y = 0.f;
+                mapApproxHeight(&y, NULL, &env->g, &env->sn_ow,
+                                (int)(sx >> 2), (int)(sz >> 2), 1, 1);
+                int in = (y >= c->height_ymin && y <= c->height_ymax);
+                if (c->height_invert ? !in : in) {
+                    hit = 1; hx = (int32_t)sx; hz = (int32_t)sz;
+                    break;
+                }
+            }
         }
-        env_push(env, cond_idx, cx_def, cz_def);
+        if (!hit) return 0;
+        env_push(env, cond_idx, hx, hz);
         return 1; }
 
     case CTYPE_CRUNCHINESS: {
@@ -3578,9 +3827,9 @@ static int eval_node_impl(SsaEnv *env, const SsaCond *conds, int n_conds,
         }
         for (int a = 1; a < n_children; a++) {
             int key = children[a];
-            int64_t kc = cond_subtree_cost(conds, n_conds, key);
+            int64_t kc = order_cost(conds, n_conds, key);
             int b = a - 1;
-            while (b >= 0 && cond_subtree_cost(conds, n_conds, children[b]) > kc) {
+            while (b >= 0 && order_cost(conds, n_conds, children[b]) > kc) {
                 children[b+1] = children[b]; b--;
             }
             children[b+1] = key;
@@ -3619,7 +3868,9 @@ static int eval_node_impl(SsaEnv *env, const SsaCond *conds, int n_conds,
             bx2 = at_x + c->x2; bz2 = at_z + c->z2;
         }
         SpiralIter it;
-        spiral_init(&it, bx1, bz1, bx2, bz2, step, rmax_sq, at_x, at_z);
+        /* (q446) « Grid: on the reference »: reference + n × step */
+        spiral_init(&it, bx1, bz1, bx2, bz2, step, rmax_sq, at_x, at_z,
+                    c->spiral_rel ? at_x : 0, c->spiral_rel ? at_z : 0);
         int32_t gx, gz;
         int spiral_guard = 0;
         /* (19/10) the positions kept by the GPU only (already in spiral order) */
@@ -4525,7 +4776,7 @@ static int cond_cost_heuristic(const SsaCond *c) {
         case CTYPE_CLIMATE_MINMAX: {
             /* ~1 µs per octave pair; full octaves (nmax <= 0) ~18 µs; an area
              * costs about sqrt(cells) points (range bounds prune the rest) */
-            int n = c->climate_nmax;
+            int n = c->climate_omask ? __builtin_popcount(c->climate_omask) : c->climate_nmax;
             double pt = (n == 1) ? 1 : (n == 2) ? 2 : (n > 0 && n <= 4) ? 4
                       : (n > 0 && n <= 8) ? 8 : 18;
             double cells = area_cells(c, 4);
@@ -4535,7 +4786,7 @@ static int cond_cost_heuristic(const SsaCond *c) {
         case CTYPE_CLIMATE_NOISE:   v = 6; break;
         case CTYPE_CLIMATE_AREA: {  /* the start cell rejects most seeds; a pass
                                        samples ~need cells (all with children) */
-            int n = c->climate_nmax;
+            int n = c->climate_omask ? __builtin_popcount(c->climate_omask) : c->climate_nmax;
             double pt = (n == 1) ? 1 : (n == 2) ? 2 : (n > 0 && n <= 4) ? 4
                       : (n > 0 && n <= 8) ? 8 : 18;
             double need = c->biome_min_size > 0 ? c->biome_min_size : 1;
@@ -4543,7 +4794,8 @@ static int cond_cost_heuristic(const SsaCond *c) {
             break;
         }
         case CTYPE_NOISE_SAMPLE: {  /* Monte-Carlo: a few dozen points */
-            int n = c->climate_nmax > 0 ? c->climate_nmax : 12;
+            int n = c->climate_omask ? __builtin_popcount(c->climate_omask)
+                  : c->climate_nmax > 0 ? c->climate_nmax : 12;
             v = 8 + 2.0 * n;
             break;
         }
@@ -5145,7 +5397,7 @@ EXPORT SsaEngine *ssa_engine_create(
         for (int i = 0; i < n_conds && n_top < MAX_CONDS; i++) {
             if (conds[i].parent_idx == 0 && conds[i].cond_idx > 0) {
                 idxs[n_top]  = i;
-                costs[n_top] = cond_subtree_cost(conds, n_conds, conds[i].cond_idx);
+                costs[n_top] = order_cost(conds, n_conds, conds[i].cond_idx);
                 n_top++;
             }
         }
@@ -5567,7 +5819,7 @@ static int64_t test_seeds_batch_impl(
         for (int i = 0; i < n_conds && n_top < MAX_CONDS; i++) {
             if (conds[i].parent_idx == 0 && conds[i].cond_idx > 0) {
                 idxs[n_top]  = i;
-                costs[n_top] = cond_subtree_cost(conds, n_conds, conds[i].cond_idx);
+                costs[n_top] = order_cost(conds, n_conds, conds[i].cond_idx);
                 n_top++;
             }
         }
@@ -5682,7 +5934,7 @@ EXPORT int64_t ssa_test_seeds_cand(
     if (sp->rmax > 0) { int32_t rb = sp->rmax - 1; bx1 = -rb; bz1 = -rb; bx2 = rb; bz2 = rb; }
     else { bx1 = sp->x1; bz1 = sp->z1; bx2 = sp->x2; bz2 = sp->z2; }
     SpiralIter it;
-    spiral_init(&it, bx1, bz1, bx2, bz2, step, 0, 0, 0);
+    spiral_init(&it, bx1, bz1, bx2, bz2, step, 0, 0, 0, 0, 0);   /* top level: origin 0, 0 */
     for (int64_t i = 0; i < n_in; i++) {
         int64_t a = cand_off[i], b = cand_off[i + 1];
         if (b - a < 2) continue;
@@ -5719,12 +5971,39 @@ EXPORT int64_t ssa_test_seeds_cand(
     return kept;
 }
 
+/* (q446) values ×10 000 of a climate noise at n quart positions (xz pairs), with
+ * « up to » nmax octaves or the PICKED ones (omask != 0) — the noise the
+ * climate conditions read (tests, the value shown at a located spot) */
+EXPORT int ssa_climate_values(int mc, int large, int64_t seed, int para, int nmax,
+                              uint32_t omask, const int32_t *xz, int n, double *out)
+{
+    if (para < 0 || para >= NP_MAX || n < 0) return 1;
+    SsaEnv *env = (SsaEnv *)calloc(1, sizeof(SsaEnv));
+    if (!env) return 1;
+    env->mc = mc; env->large = large; env->seed = (uint64_t)seed;
+    env->current_dim = -2;
+    env->gbn_seed = ~0ULL; env->gbn_nmax = -999;
+    for (int i = 0; i < NP_MAX; i++)
+        for (int k = 0; k < CLIM_NSLOT; k++) {
+            env->climate_cache_nmax[i][k] = -2;
+            env->climate_cache_seed[i][k] = 0xdeadbeefcafebabeULL; env->clazy[i].valid = 0;
+        }
+    SsaCond c;
+    memset(&c, 0, sizeof(c));
+    c.climate_nmax = nmax; c.climate_omask = omask;
+    const DoublePerlinNoise *dp = clim_dp_c(env, &c, para);
+    for (int i = 0; i < n; i++)
+        out[i] = sampleDoublePerlin(dp, xz[2*i], 0, xz[2*i+1]) * 10000.0;
+    free(env);
+    return 0;
+}
+
 /* (19/10) the spiral's order index of each (x, z) grid position (tests) */
 EXPORT void ssa_spiral_order(int32_t x1, int32_t z1, int32_t x2, int32_t z2, int step,
                              const int32_t *xz, int n, int64_t *out)
 {
     SpiralIter it;
-    spiral_init(&it, x1, z1, x2, z2, step > 0 ? step : 512, 0, 0, 0);
+    spiral_init(&it, x1, z1, x2, z2, step > 0 ? step : 512, 0, 0, 0, 0, 0);
     for (int i = 0; i < n; i++)
         out[i] = spiral_order_index((int64_t)SSA_FLOORDIV(xz[2*i], step) - it.rx,
                                     (int64_t)SSA_FLOORDIV(xz[2*i+1], step) - it.rz);
@@ -6423,6 +6702,7 @@ static int eval_single_impl(const SsaCond *conds, int mc, int large, int64_t see
     SsaEnv env;
     memset(&env, 0, sizeof(env));
     env.co = co;
+    env.single_eval = 1;
     env.mc = mc; env.large = large; TF_LARGE_T = large ? 1 : 0;
     env.current_dim = -2;
     env.gbn_seed = ~0ULL; env.gbn_nmax = -999;
@@ -6589,7 +6869,7 @@ static int64_t expand_lows_impl(
         int idxs[MAX_CONDS]; int64_t costs[MAX_CONDS]; int n_top = 0;
         for (int i = 0; i < n_conds && n_top < MAX_CONDS; i++)
             if (conds[i].parent_idx == 0 && conds[i].cond_idx > 0) {
-                idxs[n_top] = i; costs[n_top] = cond_subtree_cost(conds, n_conds, conds[i].cond_idx); n_top++;
+                idxs[n_top] = i; costs[n_top] = order_cost(conds, n_conds, conds[i].cond_idx); n_top++;
             }
         for (int a = 1; a < n_top; a++) {
             int ia = idxs[a]; int64_t ca = costs[a]; int b = a - 1;

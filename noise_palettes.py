@@ -469,6 +469,17 @@ def axis(noise):
     return lo, hi, (elo - lo) / (hi - lo), (ehi - lo) / (hi - lo)
 
 
+def snap_pos(pos, noise):
+    """(q441) Stop position of the whole value nearest to `pos`, in the units the
+    editor shows (cubiomes-viewer ×10 000 for the climate, blocks for Height):
+    a stop typed at 10 500 stays at 10 500 (before: positions rounded to 4
+    decimals of the 0..1 range → 10 499, 10 501…)."""
+    lo, hi = DISPLAY_RANGES.get(noise, (-1.0, 1.0))
+    k = 1.0 if noise == "Height" else 10000.0
+    v = round((lo + float(pos) * (hi - lo)) * k) / k
+    return (v - lo) / (hi - lo)
+
+
 def u_from_pos(pos, noise):
     """stop / value position → colour-axis position 0..1 (numpy or float)."""
     _, _, pmin, pmax = axis(noise)
@@ -482,24 +493,36 @@ def u_from_pos(pos, noise):
 
 SINK_Y = -64        # cubiomes-viewer Grayscale: height ≤ −64 in red (sinkholes)
 
+# (q442) colour levels of the map's noise tiles: a tile stores, per pixel, the
+# index round(u · (LEVELS − 1)) of its value on the colour axis (uint16), and
+# its LUT has LEVELS entries. 256 levels put a colour boundary ±60 units off
+# in Continentalness (±1 block in Height); 65 536: less than one unit.
+LEVELS = 65536
 
-def sink_index():
-    """Last colour index (0..255) of the Height channel whose level is ≤ SINK_Y."""
+
+def tile_index(u, n=LEVELS):
+    """Colour-axis position(s) u (0..1) → LUT index (uint16 for LEVELS, uint8 for 256)."""
+    dt = np.uint8 if n <= 256 else np.uint16
+    return np.clip(np.rint(np.asarray(u) * (n - 1.0)), 0, n - 1).astype(dt)
+
+
+def sink_index(n=256):
+    """Last colour index (0..n-1) of the Height channel whose level is ≤ SINK_Y."""
     lo, hi = DISPLAY_RANGES["Height"]
     u = u_from_pos((SINK_Y - lo) / (hi - lo), "Height")
-    return int(np.floor(u * 255.0 + 1e-9))
+    return int(np.floor(u * (n - 1.0) + 1e-9))
 
 
-def grayscale_height_lut():
+def grayscale_height_lut(n=256):
     """cubiomes-viewer's Grayscale height view (applyHeightShading, HV_GRAYSCALE):
     grey = the height clamped to 0..255 (black at y ≤ 0, white from 255 up), and
-    pure red at y ≤ −64 — on SSA's extended colour axis (08/10)."""
+    pure red at y ≤ −64 — on SSA's extended colour axis (08/10). n entries."""
     lo, hi = DISPLAY_RANGES["Height"]
-    idx = np.arange(256, dtype=np.float64)
-    y = lo + pos_from_u(idx / 255.0, "Height") * (hi - lo)
+    idx = np.arange(n, dtype=np.float64)
+    y = lo + pos_from_u(idx / (n - 1.0), "Height") * (hi - lo)
     g = np.clip(np.rint(y), 0, 255).astype(np.uint8)
     lut = np.stack([g, g, g], axis=1)
-    lut[: sink_index() + 1] = (255, 0, 0)
+    lut[: sink_index(n) + 1] = (255, 0, 0)
     return lut
 
 
@@ -513,27 +536,31 @@ def pos_from_u(u, noise):
     return float(p) if np.ndim(p) == 0 else p
 
 
-def warp_lut(lut, noise):
-    """A classic 256-entry LUT (index = core pos 0..1) → the extended axis
-    (extremes take the end colours, as before)."""
-    pos = np.clip(pos_from_u(np.linspace(0.0, 1.0, 256), noise), 0.0, 1.0)
+def warp_lut(lut, noise, n=256):
+    """A classic 256-entry LUT (index = core pos 0..1) → the extended axis with
+    n entries (extremes take the end colours, as before; same colours: each
+    entry takes the nearest of the 256)."""
+    pos = np.clip(pos_from_u(np.linspace(0.0, 1.0, n), noise), 0.0, 1.0)
     return lut[np.rint(pos * 255).astype(int)]
 
 
-def lut_from_stops(stops, noise=None) -> "np.ndarray":
-    """(256, 3) uint8 LUT, linear between stops, clamped outside (same result as
+def lut_from_stops(stops, noise=None, n=256) -> "np.ndarray":
+    """(n, 3) uint8 LUT, linear between stops, clamped outside (same result as
     _lerp_lut, vectorised: fast enough to rebuild while a stop is dragged).
     With `noise`: on the extended axis (see axis / u_from_pos)."""
     if not stops:
-        g = np.arange(256, dtype=np.uint8)
+        g = np.rint(np.linspace(0.0, 255.0, n)).astype(np.uint8)
         return np.stack([g, g, g], axis=1)
     st = sorted(stops, key=lambda s: s["pos"])
-    xs = np.linspace(0.0, 1.0, 256) if noise is None else pos_from_u(np.linspace(0.0, 1.0, 256), noise)
+    xs = np.linspace(0.0, 1.0, n) if noise is None else pos_from_u(np.linspace(0.0, 1.0, n), noise)
     ps = np.array([float(s["pos"]) for s in st])
     cols = np.array([s["rgb"] for s in st], dtype=np.float64)
-    out = np.empty((256, 3), dtype=np.float64)
+    out = np.empty((n, 3), dtype=np.float64)
     for c in range(3):
         out[:, c] = np.interp(xs, ps, cols[:, c])
+    for k in range(len(st) - 1):          # (q444) « solid until the next stop »: a flat band
+        if st[k].get("solid"):
+            out[(xs >= ps[k]) & (xs < ps[k + 1])] = cols[k]
     return np.clip(np.rint(out), 0, 255).astype(np.uint8)
 
 
@@ -567,17 +594,21 @@ def stops_for(palette: str, noise: str) -> list:
 
 def clean_stops(stops, noise=None) -> list:
     """Clamp to the channel's extremes (0..1 without a channel), drop
-    duplicates, sort; at least 2 stops."""
+    duplicates, sort; at least 2 stops. (q444) "solid": True is kept (a flat
+    band up to the next stop); absent = gradient, as before."""
     out, seen = [], set()
     pmin, pmax = (0.0, 1.0) if noise is None else axis(noise)[2:]
     for s in stops or []:
         try:
-            p = round(min(pmax, max(pmin, float(s["pos"]))), 4)
+            p = min(pmax, max(pmin, float(s["pos"])))
+            p = round(p, 4) if noise is None else snap_pos(p, noise)    # (q441) whole value
             rgb = tuple(int(min(255, max(0, int(c)))) for c in s["rgb"])[:3]
         except (KeyError, TypeError, ValueError):
             continue
-        if len(rgb) == 3 and (p, rgb) not in seen:
-            seen.add((p, rgb)); out.append({"pos": p, "rgb": rgb})
+        solid = bool(s.get("solid", False))
+        if len(rgb) == 3 and (p, rgb, solid) not in seen:
+            seen.add((p, rgb, solid))
+            out.append({"pos": p, "rgb": rgb, "solid": True} if solid else {"pos": p, "rgb": rgb})
     out.sort(key=lambda s: s["pos"])
     if len(out) == 1:
         out.append({"pos": 1.0 if out[0]["pos"] < 1.0 else 0.0, "rgb": out[0]["rgb"]})
@@ -626,11 +657,19 @@ def custom_file() -> str:
     return new
 
 
+def _stop_json(s) -> dict:
+    """A stop as written to the files ("solid" only when set: old SSA reads it)."""
+    d = {"pos": s["pos"], "rgb": list(s["rgb"])}
+    if s.get("solid"):
+        d["solid"] = True
+    return d
+
+
 def save_custom():
     import json, os
     path = custom_file()
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    data = {"version": 2, "palettes": {n: {k: [{"pos": s["pos"], "rgb": list(s["rgb"])} for s in v]
+    data = {"version": 2, "palettes": {n: {k: [_stop_json(s) for s in v]
                                            for k, v in p.items()}
                                        for n, p in CUSTOM_PALETTES.items()
                                        if n not in BUILTIN_PALETTES}}
@@ -667,8 +706,7 @@ def read_noisepak(path: str) -> dict:
 def write_noisepak(path: str, stops_by_noise: dict):
     import json
     with open(path, "w", encoding="utf-8") as f:
-        json.dump({"version": 1, "palettes": {k: [{"pos": s["pos"], "rgb": list(s["rgb"])}
-                                                   for s in v]
+        json.dump({"version": 1, "palettes": {k: [_stop_json(s) for s in v]
                                                for k, v in stops_by_noise.items()}}, f, indent=2)
 
 
@@ -683,7 +721,7 @@ def _vstops(noise, pts):
     out = []
     for v, hx in pts:
         hx = hx.lstrip("#")
-        out.append({"pos": round((v / k - lo) / (hi - lo), 4),
+        out.append({"pos": (v / k - lo) / (hi - lo),            # (q441) exact value
                     "rgb": (int(hx[0:2], 16), int(hx[2:4], 16), int(hx[4:6], 16))})
     return out
 

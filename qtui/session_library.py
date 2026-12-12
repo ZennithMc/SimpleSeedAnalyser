@@ -137,6 +137,201 @@ def _plural(n, word):
     return f"{n:,} {word}{'' if n == 1 else 's'}".replace(",", " ")
 
 
+# ── (12/12) previous versions: a session is never lost to a save over it ────────────────
+PREV_KEEP = 10
+
+
+def _prev_dir_for(path) -> str:
+    """library/_previous/<entry> (or file-<name>-<hash of its path> for a .session elsewhere)."""
+    import hashlib
+    stem = os.path.splitext(os.path.basename(path))[0]
+    if is_library_path(path):
+        key = stem
+    else:
+        ap = os.path.normcase(os.path.abspath(path))
+        safe = "".join(ch for ch in stem if ch.isalnum() or ch in "-_ ")[:40].strip() or "session"
+        key = f"file-{safe}-{hashlib.sha1(ap.encode('utf-8')).hexdigest()[:8]}"
+    return os.path.join(lib_dir(), "_previous", key)
+
+
+def keep_previous(path):
+    """Before a session file is written over: its current version kept (the last PREV_KEEP)."""
+    if not path or not os.path.isfile(path):
+        return None
+    d = _prev_dir_for(path)
+    os.makedirs(d, exist_ok=True)
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    dst, k = os.path.join(d, stamp + ".session"), 1
+    while os.path.exists(dst):
+        dst, k = os.path.join(d, f"{stamp}-{k}.session"), k + 1
+    shutil.copy2(path, dst)
+    olds = sorted(f for f in os.listdir(d) if f.endswith(".session"))
+    for f in olds[:-PREV_KEEP]:
+        try:
+            os.remove(os.path.join(d, f))
+        except OSError:
+            pass
+    return dst
+
+
+def list_previous(path) -> list:
+    """The kept versions of a session, newest first: [meta (with 'saved': when it was replaced)]."""
+    if not path:
+        return []
+    d = _prev_dir_for(path)
+    if not os.path.isdir(d):
+        return []
+    out = []
+    for f in sorted((f for f in os.listdir(d) if f.endswith(".session")), reverse=True):
+        p = os.path.join(d, f)
+        m = read_meta(p)
+        try:
+            m["saved"] = datetime.datetime.strptime(f[:15], "%Y%m%d-%H%M%S").isoformat(timespec="seconds")
+        except ValueError:
+            m["saved"] = m.get("modified", "")
+        out.append(m)
+    return out
+
+
+def restore_previous(path, version_path) -> None:
+    """The session at path becomes this kept version (the one it replaces is kept in turn)."""
+    keep_previous(path)
+    tmp = path + ".tmp"
+    shutil.copyfile(version_path, tmp)
+    os.replace(tmp, path)
+    _META_CACHE.pop(path, None)
+
+
+class PreviousVersions(QDialog):
+    """(12/12) The versions of a session kept before each save over it; one can be put back."""
+
+    def __init__(self, path, title, parent=None):
+        super().__init__(parent)
+        from PySide6.QtWidgets import QListWidget, QListWidgetItem, QVBoxLayout
+        self.path, self.restored = path, False
+        self.setWindowTitle("Previous versions")
+        self.resize(560, 420)
+        v = QVBoxLayout(self)
+        v.setContentsMargins(18, 16, 18, 16)
+        v.setSpacing(10)
+        t = QLabel(f"“{title}” — the {PREV_KEEP} last versions it had before being saved over")
+        t.setWordWrap(True)
+        v.addWidget(t)
+        self.list = QListWidget()
+        for m in list_previous(path):
+            it = QListWidgetItem(f"{_when(m['saved'])}   ·   {m['name']}   ·   {_plural(m['n_cond'], 'condition')}"
+                                 f"   ·   {_plural(m['n_res'], 'result')}")
+            it.setData(Qt.ItemDataRole.UserRole, m["path"])
+            self.list.addItem(it)
+        if not self.list.count():
+            it = QListWidgetItem("No previous version yet (one is kept at each save over this session).")
+            it.setFlags(Qt.ItemFlag.NoItemFlags)
+            self.list.addItem(it)
+        v.addWidget(self.list, 1)
+        bar = QHBoxLayout()
+        bar.addStretch(1)
+        c = QPushButton("Close")
+        c.clicked.connect(self.reject)
+        bar.addWidget(c)
+        self.ok = QPushButton("Restore this version")
+        self.ok.setProperty("kind", "primary")
+        self.ok.clicked.connect(self._restore)
+        self.ok.setEnabled(False)
+        bar.addWidget(self.ok)
+        v.addLayout(bar)
+        self.list.currentItemChanged.connect(
+            lambda it, _p: self.ok.setEnabled(it is not None and bool(it.data(Qt.ItemDataRole.UserRole))))
+        self.list.itemDoubleClicked.connect(lambda _it: self._restore())
+
+    def _restore(self):
+        it = self.list.currentItem()
+        vp = it.data(Qt.ItemDataRole.UserRole) if it is not None else None
+        if not vp:
+            return
+        if QMessageBox.question(self, "Restore", "Put this version back?\n(the current one is kept among "
+                                "the previous versions)") != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            restore_previous(self.path, vp)
+        except OSError as e:
+            QMessageBox.warning(self, "Restore", f"Could not restore:\n{e}")
+            return
+        self.restored = True
+        self.accept()
+
+
+class SaveSessionDialog(QDialog):
+    """(12/12) Save: a name is asked every time. Enter saves a NEW session (never over another one);
+    writing over the open session takes its own click (its old version is kept anyway)."""
+
+    def __init__(self, name, linked=None, parent=None):
+        super().__init__(parent)
+        from PySide6.QtWidgets import QVBoxLayout
+        self.choice, self.name = None, ""
+        self.linked = linked                            # the open session's title (None: never saved)
+        self.taken = {m["name"].strip().lower() for m in list_entries()}
+        self.setWindowTitle("Save the session")
+        self.setMinimumWidth(460)
+        v = QVBoxLayout(self)
+        v.setContentsMargins(20, 18, 20, 16)
+        v.setSpacing(10)
+        v.addWidget(QLabel("Session name"))
+        self.ed = QLineEdit(name)
+        self.ed.selectAll()
+        v.addWidget(self.ed)
+        self.hint = QLabel("")
+        self.hint.setObjectName("Muted")
+        self.hint.setWordWrap(True)
+        v.addWidget(self.hint)
+        bar = QHBoxLayout()
+        bar.setSpacing(8)
+        c = QPushButton("Cancel")
+        c.setAutoDefault(False)
+        c.clicked.connect(self.reject)
+        bar.addWidget(c)
+        bar.addStretch(1)
+        self.over = None
+        if linked:
+            self.over = QPushButton(f"Overwrite “{linked}”")
+            self.over.setProperty("kind", "ghost")
+            self.over.setAutoDefault(False)
+            self.over.setToolTip("Writes over the open session (its current version is kept in "
+                                 "« Previous versions »)")
+            self.over.clicked.connect(self._overwrite)
+            bar.addWidget(self.over)
+        self.new = QPushButton("Save as new session")
+        self.new.setProperty("kind", "primary")
+        self.new.setDefault(True)
+        self.new.clicked.connect(self._new)
+        bar.addWidget(self.new)
+        v.addLayout(bar)
+        self.ed.textChanged.connect(self._sync)
+        self._sync()
+
+    def _sync(self):
+        t = self.ed.text().strip()
+        clash = t.lower() in self.taken
+        self.new.setEnabled(bool(t) and not clash)
+        if not t:
+            self.hint.setText("Type a name.")
+        elif clash:
+            self.hint.setText("A session of the library already has this name: type a new one"
+                              + (", or overwrite the open session." if self.linked else "."))
+        else:
+            self.hint.setText("A new session in the library; the open one stays as it was."
+                              if self.linked else "A new session in the library.")
+
+    def _new(self):
+        if not self.new.isEnabled():
+            return
+        self.choice, self.name = "new", self.ed.text().strip()
+        self.accept()
+
+    def _overwrite(self):
+        self.choice, self.name = "over", self.ed.text().strip() or (self.linked or "")
+        self.accept()
+
+
 def list_entries():
     d = lib_dir()
     out = [read_meta(os.path.join(d, f)) for f in os.listdir(d) if f.endswith(".session")]
@@ -754,7 +949,9 @@ class LibraryDialog(QDialog):
         self.b_update.clicked.connect(self._replace)
         self.b_dup = QPushButton("Duplicate"); self.b_dup.clicked.connect(self._duplicate)
         self.b_exp = QPushButton("Export…"); self.b_exp.clicked.connect(self._export)
-        for b in (self.b_dup, self.b_exp):
+        self.b_prev = QPushButton("Versions…"); self.b_prev.clicked.connect(self._previous)   # (12/12)
+        self.b_prev.setToolTip("The versions this session had before being saved over: put one back")
+        for b in (self.b_dup, self.b_exp, self.b_prev):
             b.setProperty("kind", "ghost")
         self.b_exp.setToolTip("Save a copy as a .session file (cubiomes-viewer compatible)")
         self.b_del = QPushButton("Delete"); self.b_del.setProperty("kind", "ghost")
@@ -762,7 +959,7 @@ class LibraryDialog(QDialog):
         self.b_del.clicked.connect(self._delete)
         acts.addWidget(self.b_open)
         acts.addSpacing(8)
-        for b in (self.b_update, self.b_dup, self.b_exp):
+        for b in (self.b_update, self.b_dup, self.b_exp, self.b_prev):
             acts.addWidget(b)
         acts.addStretch(1); acts.addWidget(self.b_del)
         rv.addLayout(acts)
@@ -809,7 +1006,8 @@ class LibraryDialog(QDialog):
     def _show(self):
         m = self._cur()
         on = m is not None
-        for w in (self.name, self.desc, self.b_open, self.b_update, self.b_dup, self.b_exp, self.b_del):
+        for w in (self.name, self.desc, self.b_open, self.b_update, self.b_dup, self.b_exp, self.b_prev,
+                  self.b_del):
             w.setEnabled(on)
         self._loading = True
         self.tree.clear()
@@ -978,10 +1176,26 @@ class LibraryDialog(QDialog):
             return
         if QMessageBox.question(self, "Replace",
                                 f"Replace “{m['name']}” with the session being edited?\n"
-                                "(its name and description are kept)") != QMessageBox.StandardButton.Yes:
+                                "(its name and description are kept; the version it replaces is kept "
+                                "in « Previous versions »)") != QMessageBox.StandardButton.Yes:
             return
         if self.page.save_to_library(m["name"], path=m["path"], description=m["description"],
                                      created=m["created"]):
+            self.reload(select=m["path"])
+
+    def _previous(self):
+        """(12/12) The selected session's kept versions; one can be put back."""
+        m = self._cur()
+        if not m:
+            return
+        dlg = PreviousVersions(m["path"], m["name"], self)
+        dlg.exec()
+        restored = dlg.restored
+        dlg.deleteLater()
+        if restored:
+            if self.is_open_entry(m["path"]):
+                self.page.model.dirty = False           # the editor shows the restored version
+                self.page.open_path(m["path"])
             self.reload(select=m["path"])
 
     def _duplicate(self):

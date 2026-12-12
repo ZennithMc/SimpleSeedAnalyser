@@ -27,7 +27,7 @@ OLD_MB = 800                       # what the fixed sizes amounted to (the plan 
 
 # the share of each cache, and what one entry weighs
 TILE_KB = 256 + 16                 # a biome tile (256 x 256 RGB32) + its quick preview
-NOISE_KB = 256 + 64                # a noise tile coloured + its raw values (uint8)
+NOISE_KB = 256 + 128               # a noise tile coloured + its raw values (uint16, q442)
 IDS_KB = 64                        # the biome ids of a tile (uint8)
 SHARES = {"tiles": 0.42, "noise": 0.22, "ids": 0.06, "icons": 0.22, "plans": 0.08}
 
@@ -86,6 +86,38 @@ def choices():
     return out
 
 
+# ── (12/12) the 3D view: the generated places it keeps in RAM (coming back there: no generation again) ──
+def view3d_auto_mb() -> int:
+    """Auto: 1/6 of the RAM, at most 4 GB (what it always was)."""
+    return int(max(512, min(4096, total_ram() / MB / 6)))
+
+
+def view3d_budget_mb() -> int:
+    from . import prefs
+    try:
+        v = int(prefs.get("view3d_memory"))
+    except Exception:
+        v = 0
+    return view3d_auto_mb() if v <= 0 else max(256, v)
+
+
+def view3d_choices():
+    """(value, text) for the Settings combo: Auto, then sizes up to 3/4 of the RAM (the rest for Windows, the
+    generators and the map)."""
+    top = total_ram() / MB * 0.75
+    out = [(0, f"Auto (≈ {fmt(view3d_auto_mb())} on this PC)")]
+    for mb in (1024, 2048, 4096, 8192, 12288, 16384, 24576, 32768, 49152, 65536, 98304, 131072):
+        if mb <= top:
+            out.append((mb, fmt(mb)))
+    return out
+
+
+def view3d_windows():
+    """The open 3D views."""
+    from PySide6.QtWidgets import QApplication
+    return [w for w in QApplication.topLevelWidgets() if type(w).__name__ == "View3DWindow"]
+
+
 def fmt(mb) -> str:
     return f"{mb / 1024:.1f} GB".replace(".0 GB", " GB") if mb >= 1024 else f"{int(mb)} MB"
 
@@ -119,7 +151,7 @@ def usage(engine, views=()) -> int:  # noqa: ARG001 (views: kept for callers)
     n = 0
     try:
         n += len(engine.tiles) * 256 * 1024 + len(engine.previews) * 16 * 1024
-        n += len(engine.noise_pix) * 256 * 1024 + len(engine.noise_raw) * 64 * 1024
+        n += len(engine.noise_pix) * 256 * 1024 + len(engine.noise_raw) * 128 * 1024
         n += len(engine._ids) * IDS_KB * 1024
     except Exception:
         pass

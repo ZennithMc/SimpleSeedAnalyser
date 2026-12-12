@@ -2,6 +2,43 @@ SimpleSeedAnalyser — Updates
 =============================
 
 ------------------------------------------------------------------------------
+v2.1.1 — 2026-12-12
+------------------------------------------------------------------------------
+
+# SimpleSeedAnalyser v2.1.1 — Massive 3D view optimisation & bug fixes
+
+- **3D view performance**: several times faster, and smoother
+  - Up to ~x10-20 speed without a shader. The terrain is drawn in one call, only the faces the camera sees, culling worked out for all chunks at once
+  - With Photon: about ×2 to ×4 (its full-screen passes and its terrain cost far less)
+  - Far fewer hitches while the world is generated (shadows redrawn only when their own area changes, generation results prepared in the workers)
+  - Fixed: on NVIDIA cards the single-call drawing never switched on
+  - Fixed: with a shader pack at Maximum, chunks could be missing (graphics buffer over 2 GB)
+- **3D view settings redesigned**: one window with Graphics, Advanced, Shaders and Controls pages, a search, and one Apply button
+  - Six real presets, from Minimum (lightest possible) to Maximum (everything at its highest), with a recommendation for your graphics card
+  - Shader pack options (e.g. Photon's clouds) and profiles, changed without leaving the 3D view
+  - Upscaling: AMD FSR 1 when the Render scale is below 100 % (sharper, any graphics card)
+  - New Fast rendering lit like Minecraft (no more black block sides)
+  - Memory for the 3D view (Settings › Performance): how many generated places it keeps
+- **F3 in the 3D view**: a few figures; F3 + F4 shows every detail (CPU and GPU time per pass…) in one Screenshot
+
+- **Sessions**
+  - Saving never overwrites a session by mistake: a name is asked at every save, Enter makes a new session, overwriting is its own button
+  - The previous versions of a session are kept (the last 10) and can be restored
+  - Deleting a result now selects the one below, as in cubiomes-viewer
+  - New setting: Test the cheapest conditions first (on by default; off: the list's order)
+  - Biome colours in the conditions follow the chosen map palette
+
+- **Seed Library**: Exact Y for mini-maps; the mini-map editor shows what the seed's library card will show
+
+- **Fixes**
+  - Stairs, slabs and fences no longer wave like plants with a shader pack
+  - Photon: no more pink error screen with the Ultra profile (Colored Lights needs Iris)
+  - The octave list of the noise layer can be clicked and scrolled again
+  - Temperature and Erosion octaves named incorrectly in some conditions
+  - Closing the console window saves your work and is no longer reported as a crash
+  - Slider values no longer cut ("935 blocks/s", "2e+03")
+
+------------------------------------------------------------------------------
 v2.1.0 — 2026-12-08
 ------------------------------------------------------------------------------
 

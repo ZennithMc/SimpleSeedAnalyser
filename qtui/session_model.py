@@ -281,7 +281,11 @@ def detail_text(c: dict) -> str:
         sc = int(p.get("scale", 16) or 16)
         mx = int(p.get("max_size", 0) or 0)
         bits.append(f"≥ {int(p.get('min_size', 1) or 1)}" + (f"…{mx}" if mx else "") + f" cells 1:{sc}")
-    if t in ("climate_minmax", "climate_center", "noise_sample") and int(p.get("nmax", -1) or -1) >= 0:
+    if t in ("climate_minmax", "climate_center", "noise_sample") and int(p.get("nmax", -1) or -1) == -2:
+        from condition_types import octave_display      # (12/12) the map's numbering
+        bits.append("octaves " + "+".join(octave_display(p.get("para", "Temperature"), x)
+                                          for x in (p.get("octaves") or [])))   # (q446) picked
+    elif t in ("climate_minmax", "climate_center", "noise_sample") and int(p.get("nmax", -1) or -1) >= 0:
         bits.append(f"octaves ≤ {int(p['nmax'])}")
     if t == "precise_y" and not p.get("caves", True):
         bits.append("no caves")

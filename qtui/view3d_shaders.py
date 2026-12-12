@@ -76,6 +76,16 @@ vec3 skyColorFull(vec3 d) {
     return c;
 }
 vec3 skyColor(vec3 d) { return skyLut(d); }
+// (11/12) the fog's colour per direction, worked out once per frame into a panorama like the sky's (FOGLUT_FS):
+// one read per pixel instead of three
+uniform sampler2D u_foglut;
+vec3 fogColorL(vec3 d) {
+    d = normalize(d);
+    float el = asin(clamp(d.y, -1.0, 1.0));
+    float v = 0.5 + 0.5 * sign(el) * sqrt(abs(el) / (PI * 0.5));
+    float u = atan(d.z, d.x) / (2.0 * PI) + 0.5;
+    return texture(u_foglut, vec2(u, v)).rgb;
+}
 // (26/11) exponential height fog (denser in the valleys), its colour the sky toward the horizon + the sun's glow
 uniform float u_fog_density;    // at u_fog_base
 uniform float u_fog_base;
@@ -98,14 +108,15 @@ vec3 fogColor(vec3 vd, vec3 sunCol) {
 """
 
 TERRAIN_VS = COMMON + r"""
-layout(location = 0) in vec3 a_pos;
+// (12/12) compact vertices (24 bytes): position ×32 in shorts, its 4th short the light (sky × 256 + block)
+layout(location = 0) in vec4 a_pos;
 layout(location = 1) in vec2 a_uv;
 layout(location = 2) in vec2 a_layers;
 layout(location = 3) in vec4 a_tint;
 layout(location = 4) in vec4 a_nrm;
-layout(location = 5) in vec4 a_light;
 uniform mat4 u_vp;
 uniform mat4 u_shadow_vp[3];
+uniform int u_ncasc;       // (11/12) 0: no shadows — their coordinates are not worked out
 uniform vec3 u_offset;     // chunk origin − camera
 uniform vec3 u_cam;        // camera world position (for wind phase)
 uniform float u_wind;
@@ -121,20 +132,26 @@ out vec4 v_sh0;
 out vec4 v_sh1;
 out vec4 v_sh2;
 void main() {
-    vec3 p = a_pos + u_offset;
+    vec3 ap = a_pos.xyz / 32.0;
+    float lw = a_pos.w < 0.0 ? a_pos.w + 65536.0 : a_pos.w;
+    float lsky = floor(lw / 256.0);
+    vec3 p = ap + u_offset;
     int fl = int(a_tint.a * 255.0 + 0.5);
     vec3 w = p + u_cam;
     if ((fl & 4) != 0) {           // leaves
         p += u_wind * 0.035 * vec3(sin(u_time * 1.7 + w.x * 0.7 + w.y * 0.3), sin(u_time * 2.1 + w.z * 0.6) * 0.5, sin(u_time * 1.3 + w.z * 0.8 + w.y * 0.2));
-    } else if ((fl & 8) != 0 && fract(a_pos.y) > 0.001 && a_uv.y < 0.3) {   // plant tops
+    } else if ((fl & 8) != 0 && fract(ap.y) > 0.001 && a_uv.y < 0.3) {   // plant tops
         p.xz += u_wind * 0.09 * vec2(sin(u_time * 1.9 + w.x * 0.45 + w.z * 0.2), sin(u_time * 1.6 + w.z * 0.5 + w.x * 0.15));
     }
     v_uv = a_uv; v_layers = a_layers; v_tint = a_tint.rgb; v_flags = fl;
-    v_nrm = a_nrm.xyz; v_ao = a_nrm.w * 127.0 / 3.0; v_light = a_light.xy;
+    v_nrm = a_nrm.xyz; v_ao = a_nrm.w * 127.0 / 3.0; v_light = vec2(lsky, lw - lsky * 256.0) / 255.0;
     v_rel = p;
-    v_sh0 = u_shadow_vp[0] * vec4(p, 1.0);
-    v_sh1 = u_shadow_vp[1] * vec4(p, 1.0);
-    v_sh2 = u_shadow_vp[2] * vec4(p, 1.0);
+    v_sh0 = v_sh1 = v_sh2 = vec4(0.0, 0.0, 0.0, 1.0);
+    if (u_ncasc > 0) {
+        v_sh0 = u_shadow_vp[0] * vec4(p, 1.0);
+        if (u_ncasc > 1) v_sh1 = u_shadow_vp[1] * vec4(p, 1.0);
+        if (u_ncasc > 2) v_sh2 = u_shadow_vp[2] * vec4(p, 1.0);
+    }
     gl_Position = u_vp * vec4(p, 1.0);
 }
 """
@@ -205,7 +222,9 @@ float shadowAt(float slope) {
 }
 
 void main() {
+#ifndef OPAQUE
     if (hiddenLod(v_rel)) discard;
+#endif
     vec4 b = texture(u_tex, vec3(v_uv, v_layers.x));
     // (27/11) far away, cut-out textures (leaves) close up with their average colour: holes the size of a pixel
     // were the grain of distant forests
@@ -223,37 +242,57 @@ void main() {
         col = b.rgb * v_tint;
         if (v_layers.y < 65000.0) { vec4 ov = texture(u_tex, vec3(v_uv, v_layers.y)); col = mix(col, ov.rgb, ov.a); }
     }
+#ifndef OPAQUE
     if (b.a < 0.5) discard;
+#endif
     vec3 alb = pow(col, vec3(2.2));
     vec3 n = normalize(v_nrm);
     bool foliage = (v_flags & 12) != 0;
     float ndl = dot(n, u_sun);
     float sky = v_light.x;
     float cl = clamp(ndl, 0.0, 1.0);
+#ifdef FAST
+    float sh = smoothstep(0.55, 0.95, sky);
+#else
     float sh = shadowAt(sqrt(1.0 - cl * cl));
     if (sh < 0.0) sh = smoothstep(0.55, 0.95, sky);
+#endif
     float dif = foliage ? (0.45 + 0.55 * abs(ndl)) : max(ndl, 0.0);
     if (foliage && ndl < 0.0) sh = max(sh, 0.35 * sky);           // light through leaves
     float ao = mix(0.42, 1.0, clamp(v_ao, 0.0, 1.0));
     float face = (abs(n.y) > 0.5) ? (n.y > 0.0 ? 1.0 : 0.55) : (abs(n.x) > 0.5 ? 0.78 : 0.88);   // the game's face shading
     vec3 amb = mix(u_amb_ground, u_amb_sky, n.y * 0.5 + 0.5) * pow(sky, 1.6);
     vec3 blk = vec3(1.0, 0.62, 0.32) * pow(v_light.y, 2.4) * 1.8;
+#ifdef FAST
+    // (12/12) the game's light (Fast): the day's light on every face, whatever the sun's direction, with a fixed
+    // shade per face (top 1, north / south 0.8, east / west 0.6, bottom 0.5); the sun adds a little warmth where it
+    // shines. Faces turned from the sun were nearly black (only the sky's ambient light reached them)
+    float faceS = (abs(n.y) > 0.5) ? (n.y > 0.0 ? 1.0 : 0.5) : (abs(n.z) > 0.5 ? 0.8 : 0.6);
+    vec3 dayc = u_sun_col * 0.42 + u_amb_sky * 1.6 + vec3(0.02);
+    vec3 lit = dayc * pow(sky, 1.4) * faceS * mix(0.7, 1.0, ao) + u_sun_col * dif * sh * 0.22 + blk * ao
+               + vec3(0.012) * ao;
+#else
     vec3 lit = u_sun_col * dif * sh + amb * ao * face + blk * ao + vec3(0.012) * ao;
+#endif
     vec3 c = alb * lit;
     if ((v_flags & 16) != 0) c = alb * (1.6 + 1.2 * float((v_flags & 32) != 0));
     // aerial perspective: height fog, then the far edge melts into the sky
     float d = length(v_rel);
     vec3 vd = v_rel / max(d, 1e-3);
-    c = mix(c, fogColor(vd, u_sun_col), fogAmount(v_rel, u_cam.y));
+    c = mix(c, fogColorL(vd), fogAmount(v_rel, u_cam.y));
     float edge = smoothstep(u_far * 0.82, u_far, length(v_rel.xz));
-    c = mix(c, skyColor(vec3(vd.x, max(vd.y, 0.0), vd.z)), edge);
+    if (edge > 0.0) c = mix(c, skyColor(vec3(vd.x, max(vd.y, 0.0), vd.z)), edge);
+#ifdef FAST
+    o_col = vec4(finish(c), 1.0);
+#else
     o_col = vec4(c, 1.0);
+#endif
 }
 """
 
 SHADOW_VS = r"""
 #version 330 core
-layout(location = 0) in vec3 a_pos;
+layout(location = 0) in vec4 a_pos;
 layout(location = 1) in vec2 a_uv;
 layout(location = 2) in vec2 a_layers;
 layout(location = 3) in vec4 a_tint;
@@ -264,8 +303,8 @@ out vec3 v_rel;
 flat out float v_layer;
 void main() {
     v_uv = a_uv; v_layer = a_layers.x;
-    v_rel = a_pos + u_offset;
-    gl_Position = u_vp * vec4(a_pos + u_offset, 1.0);
+    v_rel = a_pos.xyz / 32.0 + u_offset;
+    gl_Position = u_vp * vec4(v_rel, 1.0);
 }
 """
 
@@ -452,9 +491,9 @@ void main() {
     float sp = mix(600.0, 90.0, clamp(g_fw * 0.25, 0.0, 1.0));
     float spec = pow(max(dot(n, h), 0.0), sp) * sp * 0.1 + pow(max(dot(n, h), 0.0), 60.0) * 0.6;
     vec3 c = mix(under, refl, top ? fr : fr * 0.5) + u_sun_col * spec * sh * (top ? 1.0 : 0.0);
-    c = mix(c, fogColor(v, u_sun_col), fogAmount(v_rel, u_cam.y));
+    c = mix(c, fogColorL(v), fogAmount(v_rel, u_cam.y));
     float edge = smoothstep(u_far * 0.82, u_far, length(v_rel.xz));
-    c = mix(c, skyColor(vec3(v.x, max(v.y, 0.0), v.z)), edge);
+    if (edge > 0.0) c = mix(c, skyColor(vec3(v.x, max(v.y, 0.0), v.z)), edge);
     o_col = vec4(c, 1.0);
 }
 """
@@ -492,7 +531,11 @@ void main() {
         c += vec3(0.9, 0.95, 1.0) * st * 0.6 * (1.0 - u_day) * smoothstep(0.0, 0.2, d.y);
     }
     // (27/11) the clouds: their own pass after the terrain (CLOUD_FS), in front of the mountains too
+#ifdef FAST
+    o_col = vec4(finish(c), 1.0);
+#else
     o_col = vec4(c, 1.0);
+#endif
 }
 """
 
@@ -551,14 +594,16 @@ void main() {
     vec2 uv = v_p * 0.5 + 0.5;
     vec3 c = texture(u_hdr, uv).rgb * u_exposure;
     if (u_ssao > 0) c *= ssao(uv);
-    // a touch of bloom: the bright neighbours
-    vec2 px = 1.0 / vec2(textureSize(u_hdr, 0));
-    vec3 bl = vec3(0.0);
-    for (int i = -2; i <= 2; i++) for (int j = -2; j <= 2; j++) {
-        vec3 s = texture(u_hdr, uv + vec2(i, j) * px * 2.5).rgb * u_exposure;
-        bl += max(s - 1.2, 0.0);
+    // a touch of bloom: the bright neighbours ((11/12) only when on: 25 reads per pixel)
+    if (u_bloom > 0.0) {
+        vec2 px = 1.0 / vec2(textureSize(u_hdr, 0));
+        vec3 bl = vec3(0.0);
+        for (int i = -2; i <= 2; i++) for (int j = -2; j <= 2; j++) {
+            vec3 s = texture(u_hdr, uv + vec2(i, j) * px * 2.5).rgb * u_exposure;
+            bl += max(s - 1.2, 0.0);
+        }
+        c += bl / 25.0 * 0.35 * u_bloom;
     }
-    c += bl / 25.0 * 0.35 * u_bloom;
     c = aces(c);
     c = pow(c, vec3(1.0 / 2.2));
     // grading: a soft S-curve around the mid grey, saturation
@@ -667,5 +712,304 @@ void main() {
     float fade = exp(-t0 * 0.00016);
     if (u_cam.y < Y0 || u_cam.y > Y1) fade *= smoothstep(0.0, 0.06, abs(d.y));
     o_col = vec4(sc * fade, mix(1.0, tr, fade));
+}
+"""
+
+
+# (11/12) the clouds are worked out at half the resolution (4 × fewer pixels), then laid over the scene with this
+COMPOSITE_FS = r"""
+#version 330 core
+uniform sampler2D u_src;
+in vec2 v_p;
+out vec4 o_col;
+void main() {
+    o_col = texture(u_src, v_p * 0.5 + 0.5);
+}
+"""
+
+
+# (11/12) the terrain's opaque faces (stone, dirt, grass tops…): the same shader without any discard, so that the card
+# skips the pixels hidden behind before working them out; cut-out faces (leaves, plants, glass) keep TERRAIN_FS
+TERRAIN_FS_OPAQUE = TERRAIN_FS.replace("#version 330 core", "#version 330 core\n#define OPAQUE", 1)
+
+# (11/12) the fog's colour per direction (fogColor), once per frame into a panorama read by fogColorL
+FOGLUT_FS = COMMON + r"""
+uniform vec3 u_sun_col;
+in vec2 v_p;
+out vec4 o_col;
+void main() {
+    vec2 uv = v_p * 0.5 + 0.5;
+    float az = (uv.x - 0.5) * 2.0 * PI;
+    float t = uv.y * 2.0 - 1.0;
+    float el = sign(t) * t * t * PI * 0.5;
+    vec3 d = vec3(cos(el) * cos(az), sin(el), cos(el) * sin(az));
+    o_col = vec4(fogColor(d, u_sun_col), 1.0);
+}
+"""
+
+
+# ── (12/12) the Fast rendering (like the game's Fast graphics): drawn straight into the screen, 8 bits a channel, the
+# tone mapping and the grading done by each shader — no HDR image, no post pass, no FXAA, no copy of the screen for
+# the water, no shadows, no volumetric clouds ─────────────────────────────────────────────────────────────────────
+FINISH = r"""
+uniform float u_exposure;
+uniform float u_contrast;
+uniform float u_saturation;
+uniform vec2 u_screen;
+uniform vec2 u_fog_uv;          // (12/12) the fog's colour: the one at the centre of the view (one per frame)
+vec3 finish(vec3 c) {
+    c *= u_exposure;
+    c = clamp((c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14), 0.0, 1.0);
+    c = pow(c, vec3(1.0 / 2.2));
+    c = mix(c, c * c * (3.0 - 2.0 * c), 0.25 * u_contrast);
+    float l = dot(c, vec3(0.299, 0.587, 0.114));
+    c = mix(vec3(l), c, 1.12 * u_saturation);
+    vec2 vp = gl_FragCoord.xy / u_screen * 2.0 - 1.0;
+    return c * (1.0 - 0.22 * pow(length(vp * vec2(0.9, 1.0)) * 0.72, 2.2));
+}
+"""
+
+
+def _fast(src, opaque=False):
+    head = "#version 330 core\n#define FAST\n" + ("#define OPAQUE\n" if opaque else "")
+    i = src.index("#version 330 core\n")
+    rest = src[i + len("#version 330 core\n"):]
+    # FINISH after COMMON's first declarations (it needs nothing from them): right after the version line
+    # (12/12) the fog of one colour (the game's Fast fog): the same texel for every pixel
+    rest = rest.replace("fogColorL(vd)", "texture(u_foglut, u_fog_uv).rgb").replace(
+        "fogColorL(v)", "texture(u_foglut, u_fog_uv).rgb")
+    return src[:i] + head + FINISH + rest
+
+
+TERRAIN_FS_FAST = _fast(TERRAIN_FS)
+TERRAIN_FS_FAST_OPAQUE = _fast(TERRAIN_FS, opaque=True)
+SKY_FS_FAST = _fast(SKY_FS)
+
+WATER_FS_FAST = _fast(COMMON + r"""
+uniform sampler2D u_mask;
+uniform vec2 u_mask_org;
+uniform float u_lod;
+uniform vec3 u_cam;
+bool hiddenLod(vec3 rel) {
+    if (u_lod < 0.5) return false;
+    vec2 c = floor((rel.xz + u_cam.xz) / 16.0) - u_mask_org;
+    if (c.x < 0.0 || c.y < 0.0 || c.x > 255.0 || c.y > 255.0) return false;
+    float m = texelFetch(u_mask, ivec2(c), 0).r;
+    return u_lod < 1.5 ? m > 0.9 : m > 0.4;
+}
+uniform vec3 u_sun_col;
+uniform float u_far;
+in vec3 v_tint;
+in vec3 v_nrm;
+in vec2 v_light;
+in vec3 v_rel;
+out vec4 o_col;
+// the water of the Fast rendering: see-through (blended over what is behind), the sky in it, small moving ripples
+void main() {
+    if (hiddenLod(v_rel)) discard;
+    vec3 n = normalize(v_nrm);
+    bool top = n.y > 0.5;
+    float d = length(v_rel);
+    vec3 v = v_rel / max(d, 1e-3);
+    if (top) {
+        vec3 w = v_rel + u_cam;
+        float t = u_time;
+        n = normalize(vec3(0.035 * sin(w.x * 0.9 + t * 1.3) + 0.025 * sin((w.x + w.z) * 0.55 + t * 0.8), 1.0,
+                           0.035 * sin(w.z * 0.8 + t * 1.1) + 0.025 * sin((w.z - w.x) * 0.5 + t * 0.9)));
+    }
+    vec3 wc = pow(v_tint, vec3(2.2));
+    vec3 r = reflect(v, n);
+    r.y = abs(r.y);
+    vec3 refl = skyColor(r) * v_light.x + vec3(0.002);
+    float cosT = clamp(dot(-v, n), 0.0, 1.0);
+    float fr = 0.02 + 0.98 * pow(1.0 - cosT, 5.0);
+    vec3 body = wc * (0.05 + 0.22 * u_day) * (0.3 + 0.7 * v_light.x);
+    float sh = smoothstep(0.55, 0.95, v_light.x);
+    vec3 h = normalize(u_sun - v);
+    float spec = pow(max(dot(n, h), 0.0), 140.0) * 1.6;
+    vec3 c = mix(body, refl, top ? fr : fr * 0.5) + u_sun_col * spec * sh * (top ? 1.0 : 0.0);
+    c = mix(c, fogColorL(v), fogAmount(v_rel, u_cam.y));
+    float edge = smoothstep(u_far * 0.82, u_far, length(v_rel.xz));
+    if (edge > 0.0) c = mix(c, skyColor(vec3(v.x, max(v.y, 0.0), v.z)), edge);
+    float a = top ? mix(0.66, 0.95, fr) : 0.78;
+    o_col = vec4(finish(c), mix(a, 1.0, edge));
+}
+""")
+
+
+def mdi(src):
+    """(12/12) a terrain / water / shadow shader for the draws of many chunks at once (View3DGL._draw_mdi): each
+    chunk's offset (origin − camera) and level from a per-draw attribute (location 5, x y z, level) instead of the
+    uniforms u_offset / u_lod."""
+    if "uniform vec3 u_offset;" in src:
+        src = src.replace("uniform vec3 u_offset;", "layout(location = 5) in vec4 a_chunk;\nflat out float v_lod;\n"
+                          "#define u_offset (a_chunk.xyz)", 1)
+        i = src.index("void main() {") + len("void main() {")
+        src = src[:i] + "\n    v_lod = a_chunk.w;" + src[i:]
+    if "uniform float u_lod;" in src:
+        src = src.replace("uniform float u_lod;", "flat in float v_lod;\n#define u_lod v_lod", 1)
+    return src
+
+
+# ── (12/12) the overlays (view3d_hud's cards) drawn over the image: one textured rectangle each ───────────────────────
+HUD_VS = r"""
+#version 330 core
+uniform vec4 u_rect;          // x, y (bottom left), width, height in clip space
+out vec2 v_uv;
+void main() {
+    const vec2 P[6] = vec2[](vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(1.0, 1.0), vec2(0.0, 0.0), vec2(1.0, 1.0),
+                             vec2(0.0, 1.0));
+    vec2 c = P[gl_VertexID];
+    v_uv = vec2(c.x, 1.0 - c.y);
+    gl_Position = vec4(u_rect.xy + c * u_rect.zw, 0.0, 1.0);
+}
+"""
+
+HUD_FS = r"""
+#version 330 core
+uniform sampler2D u_tex;
+uniform float u_alpha;
+in vec2 v_uv;
+out vec4 o_col;
+void main() {
+    vec4 c = texture(u_tex, v_uv);
+    o_col = vec4(c.rgb, c.a * u_alpha);
+}
+"""
+
+
+# ── (12/12) AMD FidelityFX Super Resolution 1 (MIT licence, © Advanced Micro Devices): a smaller 3D image enlarged with
+# its edges kept sharp (EASU), then sharpened (RCAS) — instead of a plain filtered enlargement (Render scale < 100 %).
+# A GLSL port of ffx_fsr1.h's EASU and RCAS (FP32 path) ─────────────────────────────────────────────────────────────
+FSR_EASU_FS = r"""
+#version 330 core
+uniform sampler2D u_src;      // the small image (tone mapped)
+uniform vec4 u_con0;          // in / out, 0.5 * in / out - 0.5
+uniform vec4 u_con1;          // 1 / in size (x, y, x, -y)
+uniform vec4 u_con2;
+uniform vec4 u_con3;
+out vec4 o_col;
+vec3 tap(vec2 p) { return textureLod(u_src, p, 0.0).rgb; }
+float lum(vec3 c) { return c.b * 0.5 + (c.r * 0.5 + c.g); }
+void setF(inout vec2 dir, inout float len, float w, float lA, float lB, float lC, float lD, float lE) {
+    float lenX = max(abs(lD - lC), abs(lC - lB));
+    float dirX = lD - lB;
+    dir.x += dirX * w;
+    lenX = lenX > 0.0 ? clamp(abs(dirX) / lenX, 0.0, 1.0) : 0.0;
+    lenX *= lenX;
+    len += lenX * w;
+    float lenY = max(abs(lE - lC), abs(lC - lA));
+    float dirY = lE - lA;
+    dir.y += dirY * w;
+    lenY = lenY > 0.0 ? clamp(abs(dirY) / lenY, 0.0, 1.0) : 0.0;
+    lenY *= lenY;
+    len += lenY * w;
+}
+void tapF(inout vec3 aC, inout float aW, vec2 off, vec2 dir, vec2 len, float lob, float clp, vec3 c) {
+    vec2 v = vec2(dot(off, dir), dot(off, vec2(-dir.y, dir.x)));
+    v *= len;
+    float d2 = min(dot(v, v), clp);
+    float wB = 0.4 * d2 - 1.0;
+    float wA = lob * d2 - 1.0;
+    wB *= wB;
+    wA *= wA;
+    wB = 1.5625 * wB - 0.5625;
+    float w = wB * wA;
+    aW += w;
+    aC += w * c;
+}
+void main() {
+    vec2 ip = floor(gl_FragCoord.xy);
+    vec2 pp = ip * u_con0.xy + u_con0.zw;
+    vec2 fp = floor(pp);
+    pp -= fp;
+    vec2 p0 = fp * u_con1.xy + u_con1.zw;
+    vec2 p1 = p0 + u_con2.xy;
+    vec2 p2 = p0 + u_con2.zw;
+    vec2 p3 = p0 + u_con3.xy;
+    vec4 off = vec4(-0.5, 0.5, -0.5, 0.5) * u_con1.xxyy;
+    //    b c
+    //  e f g h
+    //  i j k l
+    //    n o
+    vec3 bC = tap(p0 + off.xw); float bL = lum(bC);
+    vec3 cC = tap(p0 + off.yw); float cL = lum(cC);
+    vec3 iC = tap(p1 + off.xw); float iL = lum(iC);
+    vec3 jC = tap(p1 + off.yw); float jL = lum(jC);
+    vec3 fC = tap(p1 + off.yz); float fL = lum(fC);
+    vec3 eC = tap(p1 + off.xz); float eL = lum(eC);
+    vec3 kC = tap(p2 + off.xw); float kL = lum(kC);
+    vec3 lC = tap(p2 + off.yw); float lL = lum(lC);
+    vec3 hC = tap(p2 + off.yz); float hL = lum(hC);
+    vec3 gC = tap(p2 + off.xz); float gL = lum(gC);
+    vec3 oC = tap(p3 + off.yz); float oL = lum(oC);
+    vec3 nC = tap(p3 + off.xz); float nL = lum(nC);
+    vec2 dir = vec2(0.0);
+    float len = 0.0;
+    setF(dir, len, (1.0 - pp.x) * (1.0 - pp.y), bL, eL, fL, gL, jL);
+    setF(dir, len, pp.x * (1.0 - pp.y), cL, fL, gL, hL, kL);
+    setF(dir, len, (1.0 - pp.x) * pp.y, fL, iL, jL, kL, nL);
+    setF(dir, len, pp.x * pp.y, gL, jL, kL, lL, oL);
+    vec2 dir2 = dir * dir;
+    float dirR = dir2.x + dir2.y;
+    bool zro = dirR < (1.0 / 32768.0);
+    dirR = zro ? 1.0 : inversesqrt(dirR);
+    dir.x = zro ? 1.0 : dir.x;
+    dir *= vec2(dirR);
+    len = len * 0.5;
+    len *= len;
+    float stretch = dot(dir, dir) / max(abs(dir.x), abs(dir.y));
+    vec2 len2 = vec2(1.0 + (stretch - 1.0) * len, 1.0 - 0.5 * len);
+    float lob = 0.5 - 0.29 * len;
+    float clp = 1.0 / lob;
+    vec3 min4 = min(min(fC, gC), min(jC, kC));
+    vec3 max4 = max(max(fC, gC), max(jC, kC));
+    vec3 aC = vec3(0.0);
+    float aW = 0.0;
+    tapF(aC, aW, vec2(0.0, -1.0) - pp, dir, len2, lob, clp, bC);
+    tapF(aC, aW, vec2(1.0, -1.0) - pp, dir, len2, lob, clp, cC);
+    tapF(aC, aW, vec2(-1.0, 1.0) - pp, dir, len2, lob, clp, iC);
+    tapF(aC, aW, vec2(0.0, 1.0) - pp, dir, len2, lob, clp, jC);
+    tapF(aC, aW, vec2(0.0, 0.0) - pp, dir, len2, lob, clp, fC);
+    tapF(aC, aW, vec2(-1.0, 0.0) - pp, dir, len2, lob, clp, eC);
+    tapF(aC, aW, vec2(1.0, 1.0) - pp, dir, len2, lob, clp, kC);
+    tapF(aC, aW, vec2(2.0, 1.0) - pp, dir, len2, lob, clp, lC);
+    tapF(aC, aW, vec2(2.0, 0.0) - pp, dir, len2, lob, clp, hC);
+    tapF(aC, aW, vec2(1.0, 0.0) - pp, dir, len2, lob, clp, gC);
+    tapF(aC, aW, vec2(1.0, 2.0) - pp, dir, len2, lob, clp, oC);
+    tapF(aC, aW, vec2(0.0, 2.0) - pp, dir, len2, lob, clp, nC);
+    o_col = vec4(min(max4, max(min4, aC / aW)), 1.0);
+}
+"""
+
+FSR_RCAS_FS = r"""
+#version 330 core
+uniform sampler2D u_src;      // the enlarged image
+uniform float u_sharp;        // exp2(-stops): 1 the sharpest
+out vec4 o_col;
+float lum(vec3 c) { return c.b * 0.5 + (c.r * 0.5 + c.g); }
+void main() {
+    ivec2 sz = textureSize(u_src, 0) - 1;
+    ivec2 ip = ivec2(gl_FragCoord.xy);
+    vec3 b = texelFetch(u_src, clamp(ip + ivec2(0, -1), ivec2(0), sz), 0).rgb;
+    vec3 d = texelFetch(u_src, clamp(ip + ivec2(-1, 0), ivec2(0), sz), 0).rgb;
+    vec3 e = texelFetch(u_src, clamp(ip, ivec2(0), sz), 0).rgb;
+    vec3 f = texelFetch(u_src, clamp(ip + ivec2(1, 0), ivec2(0), sz), 0).rgb;
+    vec3 h = texelFetch(u_src, clamp(ip + ivec2(0, 1), ivec2(0), sz), 0).rgb;
+    float bL = lum(b), dL = lum(d), eL = lum(e), fL = lum(f), hL = lum(h);
+    // noise detection: less sharpening on noise
+    float nz = 0.25 * bL + 0.25 * dL + 0.25 * fL + 0.25 * hL - eL;
+    float rng = max(max(max(bL, dL), max(eL, max(fL, hL))) - min(min(bL, dL), min(eL, min(fL, hL))), 1e-5);
+    nz = clamp(abs(nz) / rng, 0.0, 1.0);
+    nz = -0.5 * nz + 1.0;
+    vec3 mn4 = min(min(b, d), min(f, h));
+    vec3 mx4 = max(max(b, d), max(f, h));
+    vec3 hitMin = mn4 / max(4.0 * mx4, vec3(1e-5));
+    vec3 hitMax = (1.0 - mx4) / min(4.0 * mn4 - 4.0, vec3(-1e-5));
+    vec3 lobeRGB = max(-hitMin, hitMax);
+    float lobe = max(-(0.25 - 1.0 / 16.0), min(max(lobeRGB.r, max(lobeRGB.g, lobeRGB.b)), 0.0)) * u_sharp;
+    lobe *= nz;
+    float rcpL = 1.0 / (4.0 * lobe + 1.0);
+    o_col = vec4(clamp((lobe * (b + d + h + f) + e) * rcpL, 0.0, 1.0), 1.0);
 }
 """

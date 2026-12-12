@@ -56,6 +56,7 @@ GL_INTERNAL = {"RGBA16F": 0x881A, "RGBA32F": 0x8814, "R32F": 0x822E, "RG16F": 0x
 PVERT = np.dtype([("pos", np.float32, 3), ("uv", np.float32, 2), ("lm", np.int16, 2), ("col", np.uint8, 4),
                   ("nrm", np.int8, 4), ("mid", np.float32, 2), ("tan", np.int8, 4), ("ent", np.int16, 2)])
 ATTR_TANGENT, ATTR_ENTITY, ATTR_MID, ATTR_BLOCK = 10, 11, 12, 13
+ATTR_CHUNK = 14                    # (12/12) one draw call: each chunk's offset (xyz) and level of detail + 1 (w)
 
 ATLAS_TILES = 64                       # 64 x 64 tiles of 16 px: 1024 x 1024
 _INSET = 0.25 / 16.0                   # a quarter texel inside each tile (no bleeding from the neighbours)
@@ -360,6 +361,7 @@ class PackRenderer:
         """Compiles the programs and makes the custom textures (GL context current)."""
         self.f = gl.f
         self.world = "world0"
+        self.mdi = getattr(gl, "_parena", None) is not None      # (12/12) the terrain in one draw call
         try:
             self._compile_all(gl)
         except Exception as e:
@@ -450,6 +452,10 @@ class PackRenderer:
                 continue
             for n, log in failed:
                 print(f"[shaderpack] {n} failed:\n{log[:2000]}")
+            if getattr(self, "mdi", False) and any(n.startswith(("gbuffers", "shadow")) for n, _ in failed):
+                # (12/12) a terrain program moved for the single draw call failed: View3DGL tries without it
+                raise RuntimeError("the pack's terrain programs in one draw call don't compile: "
+                                   + ", ".join(n for n, _ in failed if n.startswith(("gbuffers", "shadow"))))
             if "gbuffers_terrain" not in self.progs or "final" not in self.progs and "composite" not in self.progs:
                 raise RuntimeError("the pack's main programs don't compile: " + ", ".join(n for n, _ in failed))
             break
@@ -712,8 +718,10 @@ class PackRenderer:
         self._stopped = False
         f.glDisable(GL_BLEND)
         # shadow
+        self.faces = [0, 0, 0]                    # (12/12) F3: shadows, terrain, water faces drawn
         if "shadow" in self.progs:
             self._shadow_pass(gl, env)
+        gl._tstamp("shadows")
         # prepare
         self._fullscreen_passes(["prepare"] if "prepare" in self.progs else [], env)
         # gbuffers: clear, solid terrain
@@ -734,6 +742,7 @@ class PackRenderer:
         f.glEnable(GL_CULL_FACE)
         if tp is not None:
             self._draw_chunks(gl, tp, env, water=False, stage=8)
+        gl._tstamp("terrain")
         for i in (tp.drawbuffers if tp else []):
             self.bufs[i].dirty = True
         fb.release()
@@ -756,6 +765,7 @@ class PackRenderer:
                 self.bufs[i].dirty = True
             fb.release()
             f.glDisable(GL_DEPTH_TEST)
+        gl._tstamp("deferred & water")
         # composite + final
         self._fullscreen_passes(self.order["composite"], env)
         fp = self.progs.get("final")
@@ -766,6 +776,7 @@ class PackRenderer:
         dbg = os.environ.get("SSA_PACK_SHOW")
         if dbg:
             self._debug_show(dbg, default_fbo, w, h)
+        gl._tstamp("composite")
         self.prev_view, self.prev_proj, self.prev_cam = env["_view"], env["_proj"], np.array(gl.cam)
         self.frame += 1
 
@@ -851,10 +862,21 @@ class PackRenderer:
             fb.release()
             for i in written:
                 self.bufs[i].flip()
-            for k, v in self.props.items():
-                m = re.fullmatch(rf"flip\.{pr.name}\.colortex(\d+)", k)
-                if m and v.strip() == "true" and int(m.group(1)) not in written:
-                    self.bufs[int(m.group(1))].flip()
+            # (12/12) the « flip.<pass>.colortexN = true » lines of this pass, found once (it was a regex over
+            # every property of the pack at every pass of every frame)
+            fl = self._flips.get(pr.name) if hasattr(self, "_flips") else None
+            if fl is None:
+                if not hasattr(self, "_flips"):
+                    self._flips = {}
+                fl = []
+                for k, v in self.props.items():
+                    m = re.fullmatch(rf"flip\.{pr.name}\.colortex(\d+)", k)
+                    if m and v.strip() == "true":
+                        fl.append(int(m.group(1)))
+                self._flips[pr.name] = fl
+            for i in fl:
+                if i not in written:
+                    self.bufs[i].flip()
 
     def _run_compute(self, pr, env):
         f = self.f
@@ -898,26 +920,170 @@ class PackRenderer:
         f.glLoadIdentity()
         f.glMatrixMode(GL_MODELVIEW)
         reach = self.shadow_dist * 1.5 + 64 if shadow else None
-        for ch in gl.chunks.values():
+        # (12/12) only the chunks the pass can see (as Iris): the view's frustum for the image, the sides of the
+        # shadow box for the shadows (not its near / far planes: packs stretch the shadows' depth)
+        planes = gl._frustum(proj @ view)
+        if shadow:
+            planes = planes[:4]
+        # (12/12) which chunks, their matrices and their ranges of faces worked out for all of them at once (numpy):
+        # the loop below only draws — with 1 400 chunks seen from high up, 40 ms of every frame went in that loop
+        T = gl._table()
+        chs = T["ch"]
+        if not len(chs):
+            pr.release()
+            return
+        o = T["org"] - cam
+        size = T["size"]
+        hs = size / 2
+        cnt = T["pwn"] if water else T["pn"]
+        m = cnt > 0
+        under = bool(gl.underground)
+        # (11/12) the caves' dark faces only with the camera underground (never in the shadows); nothing that lies
+        # entirely under more detailed terrain
+        if shadow or not under:
+            m &= ~T["deep"]
+        if shadow:
+            m &= ~T["cap"]
+        elif under and gl.cave_shown:
+            for i in np.nonzero(T["cap"] & m)[0]:
+                k = chs[i].key
+                if (k[1], k[2]) in gl.cave_shown:
+                    m[i] = False
+        m &= ~gl._hid_arr(T)
+        if shadow:
+            m &= (T["lod"] != 2) & (np.abs(o[:, 0] + hs) <= reach + hs) & (np.abs(o[:, 2] + hs) <= reach + hs)
+            d = None
+        else:
+            d = np.hypot(o[:, 0] + hs, o[:, 2] + hs)
+            m &= d <= gl.far + size
+        m &= gl._frustum_mask(planes, o, size)
+        rows = np.nonzero(m)[0]
+        if not shadow and not water:
+            gl.frame_stats["visible"] = len(rows)    # (12/12) F3 + F4: the chunks in view (was 0 with a pack)
+        if not len(rows):
+            pr.release()
+            return
+        if d is not None:                      # the image: near → far (water: far → near, it blends)
+            rows = rows[np.argsort(-d[rows] if water else d[rows], kind="stable")]
+        # the model-view matrices: the view's, its translation column moved by each chunk's offset
+        last = o[rows] @ view[:3, :3].T + view[:3, 3]
+        head = [float(x) for x in view.T[:3].reshape(-1)]
+        # (12/12) the image: only the facings the camera can see (the faces ordered by facing, the grass sides'
+        # overlays after them, all drawn) — not in the shadows (the sun sees other faces)
+        n_all = cnt[rows]
+        runs_rows = np.zeros(len(rows), bool)
+        mde = gl._mde if gl.face_cull else None
+        if not shadow and not water and gl.face_cull:
+            pb = T["pbase"][rows]
+            runs_rows = T["ord"][rows] & (pb > 0) & (pb <= n_all)
+        rc = ro = None
+        start = np.zeros(len(rows) + 1, np.int64)
+        nf_rows = n_all.copy()
+        if runs_rows.any():
+            hr = np.nonzero(runs_rows)[0]
+            rr = rows[hr]
+            oo = o[rr]
+            cx, cy, cz = -oo[:, 0], -oo[:, 1], -oo[:, 2]
+            lo, hi = T["lo"][rr], T["hi"][rr]
+            e = 0.05
+            vis = np.stack([cx > lo[:, 0] - e, cx < hi[:, 1] + e, cy > lo[:, 2] - e, cy < hi[:, 3] + e,
+                            cz > lo[:, 4] - e, cz < hi[:, 5] + e, np.ones(len(hr), bool)], 1)
+            vis = np.concatenate([vis, vis], 1)                      # opaque then cut-out: the same facings
+            offs = T["offs"][rr]
+            fa, fb = offs[:, 0:14], offs[:, 1:15]
+            ok = vis & (fb > fa)
+            # + the overlays (pbase … n), always
+            ov_a = T["pbase"][rr]
+            ov_b = n_all[hr]
+            A = np.concatenate([fa, ov_a[:, None]], 1)
+            B = np.concatenate([fb, ov_b[:, None]], 1)
+            OK = np.concatenate([ok, (ov_b > ov_a)[:, None]], 1)
+            per = OK.sum(1)
+            ri, ki = np.nonzero(OK)
+            rc = np.ascontiguousarray(((B - A)[ri, ki] * 6).astype(np.int32))
+            ro = np.ascontiguousarray((A[ri, ki] * 24).astype(np.int64))
+            cnt_run = np.zeros(len(rows), np.int64)
+            cnt_run[hr] = per
+            start[1:] = np.cumsum(cnt_run)
+            nf_rows[hr] = ((B - A) * OK).sum(1)
+        fc = getattr(self, "faces", None)
+        if fc is not None:
+            fc[0 if shadow else 2 if water else 1] += int(nf_rows.sum())
+        if getattr(gl, "_parena", None) is not None and self.mdi:
+            self._draw_mdi(gl, pr, T, rows, o, view, water, n_all, runs_rows, rc, ro, start, nf_rows)
+            pr.release()
+            return
+        import ctypes as ct
+        PI, PV = ct.POINTER(ct.c_int), ct.POINTER(ct.c_void_p)
+        cb = rc.ctypes.data if rc is not None else 0
+        ob = ro.ctypes.data if ro is not None else 0
+        lods = T["lod"][rows]
+        cur_lod = None
+        for j, i in enumerate(rows):
+            ch = chs[i]
+            k0, k1 = int(start[j]), int(start[j + 1])
+            if runs_rows[j] and k1 == k0:
+                continue                                        # no facing of it seen
+            lv = last[j]
+            f.glLoadMatrixf(head + [float(lv[0]), float(lv[1]), float(lv[2]), 1.0])
+            if lods[j] != cur_lod:
+                cur_lod = lods[j]
+                pr.set1f("ssa_lod", float(cur_lod))
+            oj = o[i]
+            pr.set3f("ssa_offset", float(oj[0]), float(oj[1]), float(oj[2]))
             vao = ch.pwvao if water else ch.pvao
-            n = ch.pwn if water else ch.pn
-            if vao is None or not n:
-                continue
-            o = ch.origin - cam
-            hs = ch.size / 2
-            if shadow:
-                if ch.lod == 2 or abs(o[0] + hs) > reach + hs or abs(o[2] + hs) > reach + hs:
-                    continue
-            else:
-                if math.hypot(o[0] + hs, o[2] + hs) > gl.far + ch.size:
-                    continue
-            f.glLoadMatrixf(_glmat(view @ _trans(o)))
-            pr.set1f("ssa_lod", float(ch.lod))
-            pr.set3f("ssa_offset", float(o[0]), float(o[1]), float(o[2]))
             vao.bind()
-            f.glDrawElements(GL_TRIANGLES, n * 6, GL_UNSIGNED_INT, _vp0())
+            if not runs_rows[j]:
+                f.glDrawElements(GL_TRIANGLES, int(n_all[j]) * 6, GL_UNSIGNED_INT, _vp0())
+            elif mde is not None:
+                mde(GL_TRIANGLES, ct.cast(cb + 4 * k0, PI), GL_UNSIGNED_INT, ct.cast(ob + 8 * k0, PV), k1 - k0)
+            else:
+                from shiboken6 import VoidPtr
+                for q in range(k0, k1):
+                    f.glDrawElements(GL_TRIANGLES, int(rc[q]), GL_UNSIGNED_INT, VoidPtr(int(ro[q])))
             vao.release()
         pr.release()
+
+    def _draw_mdi(self, gl, pr, T, rows, o, view, water, n_all, runs_rows, rc, ro, start, nf_rows):
+        """(12/12) the chunks of the pass in ONE draw call (glMultiDrawElementsIndirect): the model-view is the
+        view's, each chunk's offset and level of detail come per draw (attribute ssa_chunk, _mdi_vertex). The
+        order of the draws is the rows' (near → far; water far → near); the facings seen as the per-chunk path."""
+        f = self.f
+        f.glLoadMatrixf(_glmat(view))
+        m = len(rows)
+        base = (T["pwb"] if water else T["pvb"])[rows]
+        inst = np.empty((m, 4), np.float32)
+        inst[:, :3] = o[rows]
+        inst[:, 3] = T["lod"][rows] + 1.0
+        j_all = np.arange(m)
+        whole = ~runs_rows
+        jw = j_all[whole]
+        parts_j, parts_c, parts_f, parts_k = [jw], [n_all[whole] * 6], [np.zeros(len(jw), np.int64)], \
+            [np.zeros(len(jw), np.int64)]
+        if rc is not None and len(rc):
+            cnt_run = np.diff(start)
+            jr = np.repeat(j_all, cnt_run)
+            parts_j.append(jr)
+            parts_c.append(rc.astype(np.int64))
+            parts_f.append(ro // 4)                       # bytes → indices
+            parts_k.append(np.arange(len(rc), dtype=np.int64) + 1)
+        J = np.concatenate(parts_j)
+        C = np.concatenate(parts_c)
+        F = np.concatenate(parts_f)
+        K = np.concatenate(parts_k)
+        order = np.lexsort((K, J))                        # chunk by chunk in the rows' order, runs in order
+        J, C, F = J[order], C[order], F[order]
+        ok = (C > 0) & (base[J] >= 0)
+        J, C, F = J[ok], C[ok], F[ok]
+        if not len(J):
+            return
+        cmds = np.empty((len(J), 5), np.uint32)
+        cmds[:, 0] = C
+        cmds[:, 1] = 1
+        cmds[:, 2] = F
+        cmds[:, 3] = base[J]
+        cmds[:, 4] = J
+        gl._mdi_draw(cmds, inst, int(C.sum() // 6), arena=gl._parena, fn=gl._pmdi)
 
     # ── uniforms ─────────────────────────────────────────────────────────
     def _uniforms(self, gl, w, h, dt):
@@ -985,6 +1151,20 @@ class PackRenderer:
 def _vp0():
     from shiboken6 import VoidPtr
     return VoidPtr(0)
+
+
+def _pack_runs(gl, ch, o, n):
+    """(12/12) a pack chunk's ranges of faces the camera can see: its first ch.pbase faces are SSA's, ordered by
+    (opaque / cut-out) × facing (View3DGL._order_faces), the rest the grass sides' overlays (always drawn)."""
+    a = gl._facing_runs(ch, o, 0)
+    b = gl._facing_runs(ch, o, 7)
+    runs = []
+    for r in a + b + ([[ch.pbase, n]] if n > ch.pbase else []):
+        if runs and runs[-1][1] == r[0]:
+            runs[-1][1] = r[1]
+        else:
+            runs.append(list(r))
+    return runs
 
 
 def _glmat(m):
@@ -1060,6 +1240,33 @@ void main() {
     ssa_rel = gl_Vertex.xyz + ssa_offset;
 }
 """
+_WRAP_VS_MDI = """
+out vec3 ssa_rel;
+flat out float ssa_lodv;
+void main() {
+    ssa_Vertex = vec4(gl_Vertex.xyz + ssa_chunk.xyz, gl_Vertex.w);
+    ssa_main();
+    ssa_rel = ssa_Vertex.xyz;
+    ssa_lodv = ssa_chunk.w - 1.0;
+}
+"""
+_WRAP_FS_MDI = """
+uniform sampler2D ssa_mask;
+uniform vec2 ssa_mask_org;
+uniform vec3 ssa_cam;
+in vec3 ssa_rel;
+flat in float ssa_lodv;
+void main() {
+    if (ssa_lodv > 0.5) {
+        vec2 c = floor((ssa_rel.xz + ssa_cam.xz) / 16.0) - ssa_mask_org;
+        if (c.x >= 0.0 && c.y >= 0.0 && c.x <= 255.0 && c.y <= 255.0) {
+            float m = texelFetch(ssa_mask, ivec2(c), 0).r;
+            if (ssa_lodv < 1.5 ? m > 0.9 : m > 0.4) discard;
+        }
+    }
+    ssa_main();
+}
+"""
 _WRAP_FS = """
 uniform sampler2D ssa_mask;
 uniform vec2 ssa_mask_org;
@@ -1102,7 +1309,7 @@ class _Prog:
                 self.log = f"{ext}: " + prog.log()
                 return
         for nm, loc in (("at_tangent", ATTR_TANGENT), ("mc_Entity", ATTR_ENTITY), ("mc_midTexCoord", ATTR_MID),
-                        ("at_midBlock", ATTR_BLOCK)):
+                        ("at_midBlock", ATTR_BLOCK), ("ssa_chunk", ATTR_CHUNK)):
             prog.bindAttributeLocation(nm, loc)
         if not prog.link():
             self.log = "link: " + prog.log()
@@ -1138,21 +1345,31 @@ class _Prog:
             if loc >= 0:
                 self.ulocs[n] = (t, loc)
         self.unit_of = {}
+        # (12/12) what bind() sends, worked out once: the uniforms (name, type, location); the last value sent to
+        # each (a GL program keeps its uniforms: an unchanged one is not sent again); the texture of each sampler
+        # (resolved per stage, read at bind time: buffers flip) and the unit last given to it
+        self._uplan = [(n, t, loc) for n, (t, loc) in self.ulocs.items()]
+        self._last = {}
+        self._tplan = {}
+        self._units = {}
 
     # uniforms
     def set1i(self, n, v):
         u = self.ulocs.get(n)
         if u:
+            self._last.pop(n, None)               # (12/12) bind() sends it again next time
             self.r.f.glUniform1i(u[1], int(v))
 
     def set1f(self, n, v):
         u = self.ulocs.get(n)
         if u:
+            self._last.pop(n, None)
             self.r.f.glUniform1f(u[1], float(v))
 
     def set3f(self, n, a, b, c):
         u = self.ulocs.get(n)
         if u:
+            self._last.pop(n, None)
             self.r.f.glUniform3f(u[1], a, b, c)
 
     def bind(self, env, stage):
@@ -1160,20 +1377,34 @@ class _Prog:
         f = r.f
         self.prog.bind()
         custom = env["_custom"]
-        for n, (t, loc) in self.ulocs.items():
-            if n in custom:
-                v = custom[n][1]
-            elif n in env:
-                v = env[n]
-            else:
+        # (12/12) each value converted once per frame (shared by all the programs), sent only when it changed
+        conv = env.get("_uconv")
+        if conv is None:
+            conv = env["_uconv"] = {}
+        last = self._last
+        for n, t, loc in self._uplan:
+            a = conv.get((n, t))
+            if a is None:
+                if n in custom:
+                    v = custom[n][1]
+                elif n in env:
+                    v = env[n]
+                else:
+                    continue
+                a = conv[(n, t)] = _uniform_args(t, v)
+            if a is _NO_ARGS or last.get(n) == a:
                 continue
-            _set_uniform(f, t, loc, v)
+            _send_uniform(f, t, loc, a)
+            last[n] = a
         # textures by name
         unit = 0
-        for n, loc in self.locs.items():
-            if n.startswith("colorimg"):
-                continue
-            tex, target = self._texture_for(n, stage)
+        plan = self._tplan.get(stage)
+        if plan is None:
+            plan = self._tplan[stage] = [(n, loc, self._texture_getter(n, stage)) for n, loc in self.locs.items()
+                                         if not n.startswith("colorimg")]
+        units = self._units
+        for n, loc, get in plan:
+            tex, target = get()
             if tex is None:
                 continue
             f.glActiveTexture(GL_TEXTURE0 + unit)
@@ -1183,7 +1414,9 @@ class _Prog:
                 f.glTexParameteri(target, GL_TEXTURE_COMPARE_MODE,
                                   GL_COMPARE_REF_TO_TEXTURE if n in self.declshadow else 0)
                 f.glTexParameteri(target, GL_TEXTURE_COMPARE_FUNC, GL_LEQUAL)
-            f.glUniform1i(loc, unit)
+            if units.get(loc) != unit:
+                f.glUniform1i(loc, unit)
+                units[loc] = unit
             unit += 1
         f.glActiveTexture(GL_TEXTURE0)
         # images (compute)
@@ -1197,6 +1430,32 @@ class _Prog:
 
     def release(self):
         self.prog.release()
+
+    def _texture_getter(self, n, stage):
+        """(12/12) _texture_for(n, stage) with the name's meaning worked out once: what it reads is still read
+        at each call (the buffers flip, the targets are made again at a resize)."""
+        r = self.r
+        c = r.tex_custom.get((stage, n))
+        if c is not None and (c[1] == GL_TEXTURE_2D or n in self.decl3d):
+            return lambda c=c: c
+        if n == "noisetex":
+            return lambda: r.tex_custom.get(("*", "noisetex")) or (None, GL_TEXTURE_2D)
+        m = re.fullmatch(r"colortex(\d+)", n)
+        idx = int(m.group(1)) if m else BUFFER_ALIASES.get(n)
+        if idx is not None and idx in r.bufs:
+            return lambda idx=idx: (r.bufs[idx].cur_tex(), GL_TEXTURE_2D)
+        simple = {"depthtex0": "depth0", "depthtex1": "depth1", "depthtex2": "depth1", "shadowtex0": "shadow0",
+                  "shadow": "shadow0", "shadowtex1": "shadow1", "watershadow": "shadow1", "gtexture": "atlas",
+                  "texture": "atlas", "tex": "atlas", "lightmap": "tex_lightmap", "normals": "tex_normals",
+                  "specular": "tex_specular"}
+        if n in simple:
+            a = simple[n]
+            return lambda a=a: (getattr(r, a), GL_TEXTURE_2D)
+        if n in ("shadowcolor", "shadowcolor0"):
+            return lambda: (r.shadowcol[0].cur_tex(), GL_TEXTURE_2D)
+        if n == "shadowcolor1":
+            return lambda: (r.shadowcol[1].cur_tex(), GL_TEXTURE_2D)
+        return lambda: self._texture_for(n, stage)          # the rest (ssa_mask…): as before
 
     def _texture_for(self, n, stage):
         r = self.r
@@ -1236,6 +1495,54 @@ class _Prog:
             t = getattr(r, "mask_tex", None)
             return (t, GL_TEXTURE_2D) if t is not None else (None, GL_TEXTURE_2D)
         return None, GL_TEXTURE_2D
+
+
+_NO_ARGS = ()
+
+
+def _uniform_args(t, v):
+    """(12/12) a uniform's value as the numbers sent (a tuple: compared with the last one sent); _NO_ARGS when it
+    cannot be read (it was skipped, as _set_uniform did)."""
+    try:
+        if t == "float":
+            return (float(v if not isinstance(v, (tuple, list)) else v[0]),)
+        if t in ("int", "bool", "uint"):
+            return (int(v if not isinstance(v, (tuple, list)) else v[0]),)
+        if t in ("vec2", "vec3", "vec4"):
+            return tuple(float(v[i]) for i in range(int(t[3])))
+        if t in ("ivec2", "ivec3"):
+            return tuple(int(v[i]) for i in range(int(t[4])))
+        if t == "mat4":
+            return tuple(float(x) for col in v for x in col)
+        if t == "mat3":
+            return tuple(float(v[c][r_]) for c in range(3) for r_ in range(3))
+    except Exception:
+        pass
+    return _NO_ARGS
+
+
+def _send_uniform(f, t, loc, a):
+    try:
+        if t == "float":
+            f.glUniform1f(loc, a[0])
+        elif t in ("int", "bool", "uint"):
+            f.glUniform1i(loc, a[0])
+        elif t == "vec2":
+            f.glUniform2f(loc, a[0], a[1])
+        elif t == "vec3":
+            f.glUniform3f(loc, a[0], a[1], a[2])
+        elif t == "vec4":
+            f.glUniform4f(loc, a[0], a[1], a[2], a[3])
+        elif t == "ivec2":
+            f.glUniform2i(loc, a[0], a[1])
+        elif t == "ivec3":
+            f.glUniform3i(loc, a[0], a[1], a[2])
+        elif t == "mat4":
+            f.glUniformMatrix4fv(loc, 1, False, list(a))
+        elif t == "mat3":
+            f.glUniformMatrix3fv(loc, 1, False, list(a))
+    except Exception:
+        pass
 
 
 def _set_uniform(f, t, loc, v):
@@ -1300,9 +1607,68 @@ def _prog_sources(r, name):
         if p.exists(rel):
             srcs[ext] = p.program_source(rel)
     if name.startswith(("gbuffers", "shadow")) and "vsh" in srcs and "fsh" in srcs:
-        srcs["vsh"] = _wrap_main(srcs["vsh"], _WRAP_VS)
-        srcs["fsh"] = _wrap_main(srcs["fsh"], _WRAP_FS)
+        if getattr(r, "mdi", False):
+            srcs["vsh"] = _wrap_main(_mdi_vertex(srcs["vsh"]), _WRAP_VS_MDI)
+            srcs["fsh"] = _wrap_main(srcs["fsh"], _WRAP_FS_MDI)
+        else:
+            srcs["vsh"] = _wrap_main(srcs["vsh"], _WRAP_VS)
+            srcs["fsh"] = _wrap_main(srcs["fsh"], _WRAP_FS)
     return srcs
+
+
+def _preamble_end(lines):
+    """(12/12) where declarations can go in a shader: after #version and every #extension that comes before the
+    code (those inside #if … #endif: after their #endif), outside comments — before the first line of code."""
+    at, depth, pending, in_block = 0, 0, False, False
+    for i, ln in enumerate(lines):
+        s, out, j = ln, "", 0
+        while j < len(s):                       # the line without its comments
+            if in_block:
+                k = s.find("*/", j)
+                if k < 0:
+                    j = len(s)
+                    break
+                in_block, j = False, k + 2
+                continue
+            if s.startswith("/*", j):
+                in_block, j = True, j + 2
+                continue
+            if s.startswith("//", j):
+                break
+            out += s[j]
+            j += 1
+        t = out.strip()
+        if not t:
+            continue
+        if t.startswith("#"):
+            d = t[1:].lstrip().split(None, 1)[0] if len(t) > 1 else ""
+            if d in ("if", "ifdef", "ifndef"):
+                depth += 1
+            elif d == "endif":
+                depth = max(0, depth - 1)
+                if depth == 0 and pending:
+                    at, pending = i + 1, False
+            elif d in ("version", "extension"):
+                if depth == 0:
+                    at = i + 1
+                else:
+                    pending = True
+            continue
+        if depth == 0:
+            break
+    return at
+
+
+def _mdi_vertex(src):
+    """(12/12) a pack's vertex shader for the single draw call: the chunks' offset comes per draw (attribute
+    ssa_chunk) — gl_Vertex becomes ssa_Vertex (the vertex moved by it, set before the pack's main), ftransform()
+    its transform; the model-view matrix is the view's alone. Same positions as a matrix per chunk."""
+    src = re.sub(r"\bftransform\s*\(\s*\)", "(gl_ModelViewProjectionMatrix * ssa_Vertex)", src)
+    src = re.sub(r"\bgl_Vertex\b", "ssa_Vertex", src)
+    lines = src.split("\n")
+    k = _preamble_end(lines)
+    lines.insert(k, "in vec4 ssa_chunk;\nvec4 ssa_Vertex;")
+    return "\n".join(lines)
 
 
 def prepare(path):
@@ -1311,6 +1677,7 @@ def prepare(path):
     try:
         r = PackRenderer(sp.load(path))
         r.world = "world0"
+        r.mdi = True                         # (12/12) as the 3D view will most likely compile them
         names = r._program_names()
         for n in r._wanted(names):
             if n not in names or not r.pack.program_enabled(r.world, n):

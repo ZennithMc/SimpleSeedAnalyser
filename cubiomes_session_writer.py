@@ -138,6 +138,52 @@ _MC_LABEL = {
 }
 
 
+# (q440) SSA tests the radius of these conditions as a true disk; cubiomes-viewer
+# tests the square around it (it can find more seeds with the same session).
+_CV_SQUARE_RADIUS = ("biome_filter", "nether_biomes", "end_biomes",
+                     "climate_minmax", "climate_noise")
+
+
+def cv_square_radius_count(conditions: List[dict]) -> int:
+    """Number of enabled conditions with a radius that cubiomes-viewer will read
+    as the square around it (see _CV_SQUARE_RADIUS)."""
+    n = 0
+    for c in conditions or []:
+        if not c.get("enabled", True) or c.get("type") not in _CV_SQUARE_RADIUS:
+            continue
+        try:
+            rmax = int(c.get("rmax", 0) or 0)
+            if not rmax and c.get("area_mode") == 0 and int(c.get("radial", 0) or 0) > 0:
+                rmax = int(c.get("radial", 0)) + 1
+        except (TypeError, ValueError):
+            rmax = 0
+        if rmax > 1:                      # radius 0 = one point: same in both
+            n += 1
+    return n
+
+
+def cv_square_radius_note(conditions: List[dict]) -> str:
+    """'' or a short status-bar warning for cubiomes-viewer exports: radius read
+    as a square (q440), picked octaves and iterator grids on the reference that
+    cubiomes-viewer does not have (q446)."""
+    notes = []
+    n = cv_square_radius_count(conditions)
+    if n:
+        notes.append(f"it reads the radius of {n} climate / biome condition(s) as a square")
+    act = [c for c in conditions or [] if c.get("enabled", True)]
+    k = sum(1 for c in act if str((c.get("params") or {}).get("nmax", -1)) == "-2")
+    if k:
+        notes.append(f"it reads {k} condition(s) with picked octaves with all octaves")
+    g = sum(1 for c in act if c.get("type") == "spiral" and int(c.get("relative", 0) or 0)
+            and str((c.get("params") or {}).get("grid", "world")) == "reference")
+    if g:
+        notes.append(f"{g} iterator(s) under another condition use its world grid, "
+                     "not the reference")
+    if not notes:
+        return ""
+    return " Note: in cubiomes-viewer, " + "; ".join(notes) + " (results may differ)."
+
+
 # ── Public API ────────────────────────────────────────────────────────────────
 
 def write_session_file(

@@ -252,11 +252,14 @@ class EvalContext:
 # Spiral position generator (matches search.cpp F_SPIRAL algorithm)
 # ─────────────────────────────────────────────────────────────────────────
 
-def _spiral_positions(x1, z1, x2, z2, step, rmax_sq=0, at_x=0, at_z=0):
-    rx1 = x1 // step
-    rx2 = x2 // step
-    rz1 = z1 // step
-    rz2 = z2 // step
+def _spiral_positions(x1, z1, x2, z2, step, rmax_sq=0, at_x=0, at_z=0, ox=0, oz=0):
+    """Spiral iterator positions, = the C engine (spiral_init / spiral_next).
+    (q446) ox, oz: the grid origin — 0, 0 (world grid, cubiomes-viewer) or the
+    reference position (« Grid: on the reference »): positions = origin + n × step."""
+    rx1 = (x1 - ox) // step
+    rx2 = (x2 - ox) // step
+    rz1 = (z1 - oz) // step
+    rz2 = (z2 - oz) // step
 
     rx = (rx1 + rx2) // 2
     rz = (rz1 + rz2) // 2
@@ -268,8 +271,8 @@ def _spiral_positions(x1, z1, x2, z2, step, rmax_sq=0, at_x=0, at_z=0):
         if not inx and not inz:
             break
         if inx and inz:
-            px = rx * step
-            pz = rz * step
+            px = rx * step + ox
+            pz = rz * step + oz
             inside = True
             if rmax_sq:
                 ddx = px - at_x; ddz = pz - at_z
@@ -288,6 +291,12 @@ def _spiral_positions(x1, z1, x2, z2, step, rmax_sq=0, at_x=0, at_z=0):
 # ─────────────────────────────────────────────────────────────────────────
 # Slime chunk check (pure Python, matches finders.h isSlimeChunk)
 # ─────────────────────────────────────────────────────────────────────────
+
+def spiral_on_reference(params) -> bool:
+    """(q446) « Grid: on the reference » (reference + n × step); absent = the
+    world grid (n × step), cubiomes-viewer's and older SSA sessions'."""
+    return str(params.get("grid", "world")) == "reference"
+
 
 def feature116_yrange(params) -> tuple:
     """(y_min, y_max) of a dungeon / lava lake condition (full range 0…255)."""
@@ -1061,7 +1070,8 @@ def _c_eval_single(ctx, cond, cond_idx, all_conds, px, pz, want_samples=False):
     one["enabled"] = True
     try:                              # cubiomes-viewer reads full octaves here (E41)
         # all_conds = the evaluated (active) list; cond_idx is 1-based in it
-        if (cond_idx - 1) in cv_full_octave_conditions(all_conds):
+        if (cond_idx - 1) in cv_full_octave_conditions(all_conds) \
+                and str(one.get("params", {}).get("nmax", -1)) != "-2":   # (q446) picks stay
             one.setdefault("params", {})["nmax"] = -1
     except Exception:
         pass
@@ -1592,6 +1602,17 @@ def _evaluate_condition(ctx: EvalContext, cond: dict, cond_idx: int,
     if t in ("climate_minmax",):
         if ctx.mc_version < 22:
             return False
+        _picked = str(params.get("nmax", -1)) == "-2"      # (q446) picked octaves: C only
+        if rmax_sq or _picked:  # (q440) a radius is a disk: the C engine's own test
+            r = _c_eval_single(ctx, cond, cond_idx, all_conds, px, pz)
+            if r is None:
+                raise RuntimeError("Locate climate extreme with a radius or picked octaves needs the C engine "
+                                   "(rebuild libcubiomes: py tools/build_native.py --cubiomes)")
+            ok, wx, wz = r
+            if not ok:
+                return False
+            ctx.push_position(cond_idx, (wx, wz))
+            return True
         para_map = {"Temperature": 0, "Humidity": 1,
                     "Continentalness": 2, "Erosion": 3, "Weirdness": 5}
         para   = para_map.get(params.get("para", "Temperature"), 0)
@@ -1634,6 +1655,16 @@ def _evaluate_condition(ctx: EvalContext, cond: dict, cond_idx: int,
     if t == "climate_noise":
         if ctx.mc_version < 22:
             return False
+        if rmax_sq:            # (q440) a radius is a disk: the C engine's own test
+            r = _c_eval_single(ctx, cond, cond_idx, all_conds, px, pz)
+            if r is None:
+                raise RuntimeError("Climate parameters with a radius needs the C engine "
+                                   "(rebuild libcubiomes: py tools/build_native.py --cubiomes)")
+            ok, wx, wz = r
+            if not ok:
+                return False
+            ctx.push_position(cond_idx, (wx, wz))
+            return True
         INT_MIN = -2147483648; INT_MAX = 2147483647
         NP_MAX  = 6
         ok_lo   = params.get("ok_lo", [INT_MIN] * NP_MAX)
@@ -1684,9 +1715,11 @@ def _evaluate_condition(ctx: EvalContext, cond: dict, cond_idx: int,
         invert  = bool(params.get("invert", False))
         # Read the ABSOLUTE "at: x z" + radius straight from the condition. (_get_box
         # collapses a radial box onto the parent position, losing "at".)
-        at_x = int(cond.get("at_x", (x1 + x2) // 2))
-        at_z = int(cond.get("at_z", (z1 + z2) // 2))
-        r = max(0, int(cond.get("radial", (x2 - x1) // 2)))
+        # (q449) « at » is an offset from the parent (as Exact Y and the engine):
+        # before, a linked Approx Y was searched around the world's (at x, z)
+        at_x = px + int(cond["at_x"]) if "at_x" in cond else (x1 + x2) // 2
+        at_z = pz + int(cond["at_z"]) if "at_z" in cond else (z1 + z2) // 2
+        r = max(0, int(cond.get("radial", (x2 - x1) // 2) or 0))
         step = 1 if r <= 0 else max(1, (2 * r) // 24 + 1)   # capped grid (≤ ~25/axis)
         r2 = r * r
         found = False; hit = (at_x, at_z)
@@ -1990,8 +2023,10 @@ def _eval_node(ctx: EvalContext, conditions: List[dict],
                 x2 = at[0] + cond.get("x2", 0); z2 = at[1] + cond.get("z2", 0)
                 rmax_sq = 0
 
+            rel = spiral_on_reference(params)               # (q446)
             for (gx, gz) in _spiral_positions(x1, z1, x2, z2, step,
-                                               rmax_sq, at[0], at[1]):
+                                               rmax_sq, at[0], at[1],
+                                               at[0] if rel else 0, at[1] if rel else 0):
                 ctx.push_position(cond_1idx, (gx, gz))
                 all_ok = all(
                     _eval_node(ctx, conditions, ch, (gx, gz))
@@ -2581,6 +2616,59 @@ _OW_STRUCTS_CV = {"village", "monument", "mansion", "outpost", "hut", "igloo", "
                   "trial_chambers", "trail_ruins", "ocean_ruin", "desert_well"}
 
 
+def spiral_tile(enabled: List[dict], si: int, large: bool = False):
+    """(q446) Noise tiling of the spiral iterator enabled[si]: the climate
+    conditions tested at its positions (its children, through OR / NOT gates)
+    and, for each, the size after which the octaves it reads repeat exactly.
+    Returns (tile, rows): tile = their least common multiple in blocks (0 = no
+    climate condition), rows = [(name, para, octaves text, tile)].
+    A condition that cubiomes-viewer reads with every octave (see
+    cv_full_octave_conditions) counts as « all octaves »."""
+    import math
+    from condition_types import octaves_of, octave_tile, PICK_OCTAVES
+    full = cv_full_octave_conditions(enabled)
+    rows, tile = [], 0
+    todo = [j for j, c in enumerate(enabled) if int(c.get("relative", 0) or 0) == si + 1]
+    seen = set()
+    while todo:
+        j = todo.pop(0)
+        if j in seen:
+            continue
+        seen.add(j)
+        c = enabled[j]
+        t = c.get("type", "")
+        if not c.get("enabled", True):
+            continue
+        if t in ("logic_or", "logic_not"):
+            todo += [k for k, d in enumerate(enabled) if int(d.get("relative", 0) or 0) == j + 1]
+            continue
+        if t not in ("climate_minmax", "climate_center", "noise_sample"):
+            continue
+        p = dict(c.get("params") or {})
+        try:
+            picked = int(p.get("nmax", -1)) == PICK_OCTAVES
+        except (TypeError, ValueError):
+            picked = False
+        forced = j in full and not picked and str(p.get("nmax", -1)) not in ("-1", "None")
+        if j in full and not picked:
+            p["nmax"] = -1
+        a, b = octaves_of(p)
+        para = p.get("para", "Temperature")
+        tl = octave_tile(para, a, b, large)
+        if tl:
+            tile = tl if not tile else math.lcm(tile, tl)
+        every = octaves_of({"para": para, "nmax": -1})
+        if (list(a), list(b)) == (list(every[0]), list(every[1])):
+            txt = ("all octaves (as cubiomes-viewer reads it after the conditions above)"
+                   if forced else "all octaves")
+        else:
+            txt = " + ".join([f"{i}A" for i in a] + [f"{i}B" for i in b]) or "none"
+        from condition_types import CONDITION_TYPES as _CT
+        tname = next((d.get("name") for d in _CT if d.get("key") == t), t)
+        rows.append(((c.get("label") or "").strip() or tname, para, txt, tl))
+    return tile, rows
+
+
 def cv_full_octave_conditions(enabled: List[dict]) -> set:
     """Indices (in `enabled`) of the climate / noise-sample conditions that
     cubiomes-viewer evaluates with ALL octaves despite their « up to octave »
@@ -2727,6 +2815,7 @@ def _build_ssacond_array(conditions: List[dict], lib) -> Optional[object]:
     try:
         sz = int(lib.ssa_sizeof_ssacond())
     except AttributeError:
+        _NATIVE["problem"] = _NATIVE_OLD_MSG
         return None
     if any(c.get("type") in ("desert_well", "ravine") for c in conditions):
         try:                     # (30/10) 1.18+ wells (08/12: and ravines): the terrain library
@@ -2821,12 +2910,17 @@ def _build_ssacond_array(conditions: List[dict], lib) -> Optional[object]:
             ("rav_len",             ct.c_int32),
             ("rav_depth",           ct.c_int32),
             ("rav_width",           ct.c_int32),
+            ("climate_omask",       ct.c_uint32),    # (q446) picked octaves (0 = nmax decides)
+            ("spiral_rel",          ct.c_int32),     # (q446) spiral grid on the reference
         ]
 
     # Verify size matches C
     if ct.sizeof(SsaCond) != sz:
-        # Size mismatch — layout changed, fall back to Python
+        # Size mismatch — layout changed, fall back to Python. (11/12) said, not silent: the library was not
+        # rebuilt after an update of the engine (every search then ran in Python, without the GPU)
+        _NATIVE["problem"] = _NATIVE_OLD_MSG
         return None
+    _NATIVE["problem"] = ""
 
     arr = (SsaCond * n)()
 
@@ -2928,6 +3022,8 @@ def _build_ssacond_array(conditions: List[dict], lib) -> Optional[object]:
         # spiral step. Default 0 → C uses 512 (cubiomes-viewer convention).
         try:    s.step = int(params.get("step", 0) or 0)
         except: s.step = 0
+        if t == "spiral":                     # (q446) grid on the reference position
+            s.spiral_rel = 1 if spiral_on_reference(params) else 0
         if t == "elytra_spawn":               # (24/10) the radius rides in step
             try:
                 s.step = max(1000, min(30000, int(params.get("radius", 10000) or 10000)))
@@ -3095,6 +3191,12 @@ def _build_ssacond_array(conditions: List[dict], lib) -> Optional[object]:
                 s.climate_nmax = -1
             if i in _cv_full_oct:               # cubiomes-viewer reads the full noise here
                 s.climate_nmax = -1
+            # (q446) picked octaves: SSA only (cubiomes-viewer cannot), always applied
+            from condition_types import octave_mask as _omask, PICK_OCTAVES as _PICK
+            s.climate_omask = _omask(params) if t in ("climate_minmax", "climate_center",
+                                                       "noise_sample") else 0
+            if s.climate_nmax == _PICK:
+                s.climate_nmax = -1
             s.climate_invert = 1 if params.get("invert", False) else 0
         else:
             # Safe defaults for non-climate conditions (avoids crashes when
@@ -3213,6 +3315,13 @@ def _build_ssacond_array(conditions: List[dict], lib) -> Optional[object]:
             s.height_ymin   = ymin if ymin > -64 else -1e9
             s.height_ymax   = ymax if ymax < 320 else  1e9
             s.height_invert = 1 if params.get("invert", False) else 0
+            if "at_x" in cond:                # (q449) the box centred on « at » (the engine
+                try:                          # samples the disk of radius r around it)
+                    _r = max(0, int(cond.get("radial", 0) or 0))
+                    _ax, _az = int(cond["at_x"]), int(cond.get("at_z", 0))
+                    s.x1, s.x2, s.z1, s.z2 = _ax - _r, _ax + _r, _az - _r, _az + _r
+                except (TypeError, ValueError):
+                    pass
         elif t not in ("dungeon", "lava_lake"):      # (10/10) set above for those
             s.height_ymin   = 0.0
             s.height_ymax   = 0.0
@@ -3691,6 +3800,33 @@ def _hybrid_loop(gpu_scan, cpu_test, warmup, seed_start, total, num_workers,
 GPU_GRID_CELLS = 1 << 20
 _GPU_DECLINE = {}                      # thread id -> why the last GPU pipeline declined
 
+# (11/12) the native engine (libcubiomes) older than this Python code: its conditions' layout differs, so every
+# search falls back to the Python evaluator (much slower, no GPU) — said at launch and in the Sessions page
+_NATIVE_OLD_MSG = ("the native engine (libcubiomes) is older than SSA's code: searches run in Python, much slower "
+                   "and without the GPU — rebuild it: py tools/build_native.py --cubiomes, then restart SSA")
+_NATIVE = {"problem": None}            # None: not checked yet, "": fine, else the message
+_SAID = set()                           # messages already printed once
+
+
+def native_problem():
+    """'' when libcubiomes matches this code, else the message (checked once, with a probe condition)."""
+    if _NATIVE["problem"] is None:
+        try:
+            from cubiomes_wrap import CubiomesLib
+            _build_ssacond_array([{"type": "biome_sample", "enabled": True, "params": {}}], CubiomesLib()._lib)
+        except Exception:
+            pass
+        if _NATIVE["problem"] is None:
+            _NATIVE["problem"] = ""
+    return _NATIVE["problem"]
+
+
+def _say_once(msg):
+    """(11/12) a GPU path's refusal in the console once (it was a traceback at every start, every benchmark)."""
+    if msg not in _SAID:
+        _SAID.add(msg)
+        print("[SSA] " + msg, flush=True)
+
 
 class _GpuDecline(RuntimeError):
     """A GPU pre-filter that declines on purpose (it would not help): said in
@@ -3939,7 +4075,8 @@ def _climate_gpu_eligible(enabled):
         if (c.get("type") == "climate_minmax"      # not climate_center: a flood fill
                 and (c.get("relative", 0) == 0 or p.get("gpu_box"))   # child: only with its
                                                       # zone englobante (gpu_planner)
-                and p.get("use_gpu")):   # limited octaves too (noise_gpu climatescan2)
+                and p.get("use_gpu")    # limited octaves too (noise_gpu climatescan2)
+                and str(p.get("nmax", -1)) != "-2"):   # (q446) picked octaves: CPU only
             return c
     return None
 
@@ -4139,7 +4276,8 @@ def _noise_gpu_eligible(enabled):
     for c in enabled:
         p = c.get("params", {})
         if (c.get("type") == "noise_sample" and c.get("relative", 0) == 0
-                and p.get("use_gpu")):                # top-level AND only (child = unsafe)
+                and p.get("use_gpu")                  # top-level AND only (child = unsafe)
+                and str(p.get("nmax", -1)) != "-2"):  # (q446) picked octaves: CPU only
             return c
     return None
 
@@ -4309,16 +4447,29 @@ def _run_noise_gpu_search(enabled, ncond, seed_start, seed_count, mc_version,
 #  by FP32 (~1e-5); exclusions / inverted / scale-1 / huge boxes -> exact C engine.
 # ═════════════════════════════════════════════════════════════════════════════
 
+def biome_filter_scale(params) -> int:
+    """(q443) The cell size an 'Overworld at scale' condition is tested at (as
+    _build_ssacond_array: « 1/1 (precise) » forces 1, else `scale`, 4 by default)."""
+    if str(params.get("blocks_scale", "")).startswith("1/1"):
+        return 1
+    try:
+        return int(params.get("scale", 4) or 4)
+    except (TypeError, ValueError):
+        return 4
+
+
 def _biome_filter_gpu_eligible(enabled):
     """Return a biome_filter ('Overworld at scale') cond to GPU-prefilter, or None.
-    Only the non-inverted, scale-4, top-level case with a required include list."""
+    Only the non-inverted, scale-4, top-level case with a required include list.
+    (q443) Other scales -> C engine: the GPU grid is 1:4 (at 1:1 the Voronoi cells,
+    at 1:64 / 1:256 the cells sampled outside the area are not on it)."""
     for c in enabled:
         p = c.get("params", {})
         if not (c.get("type") == "biome_filter"
                 and (c.get("relative", 0) == 0 or p.get("gpu_box"))
                 and p.get("use_gpu")
                 and p.get("biomes_incl")
-                and not str(p.get("blocks_scale", "")).startswith("1/1")):
+                and biome_filter_scale(p) == 4):
             continue
         try:                                       # mirror _build_ssacond_array: count<=0
             mn = int(c.get("instances", p.get("count", 1)))   # => exclude (inverted) -> CPU
@@ -5378,6 +5529,8 @@ def evaluate_session(conditions, seed_start, seed_count, mc_version, num_workers
             # (10/10) the structure seed cannot decide this session: exact
             # search instead
             _OPT_TLS.opts["struct_only"] = False
+    if depth == 0:
+        apply_cost_order()
     _OPT_TLS.depth = depth + 1
     try:
         return _evaluate_session_outer(conditions, seed_start, seed_count, mc_version,
@@ -5448,6 +5601,42 @@ _PPF_TLS = threading.local()
 # 08/10): set by _evaluate_session_impl0 for a seed-by-seed range search
 _HYB_TLS = threading.local()
 _OPT_TLS = threading.local()          # evaluate_session(options=…) of this thread
+
+# (12/12) the engine tests the cheapest conditions first (E30 / E32): same seeds, faster. It can be
+# turned off (Settings › Searches): the conditions are then tested in the list's order. None: as set
+# in the Settings (True outside the app).
+COST_ORDER = None
+
+
+def cost_order_wanted() -> bool:
+    if COST_ORDER is not None:
+        return bool(COST_ORDER)
+    try:
+        from qtui import prefs
+        return bool(prefs.get("cost_order"))
+    except Exception:
+        return True
+
+
+def apply_cost_order() -> bool:
+    """Gives the engine the order setting; False when its library is too old to know it."""
+    try:
+        from cubiomes_wrap import get_lib
+        fn = getattr(get_lib()._lib, "ssa_set_cost_order", None)
+    except Exception:
+        fn = None
+    if fn is None:
+        return False
+    fn(ctypes.c_int(1 if cost_order_wanted() else 0))
+    return True
+
+
+def cost_order_supported() -> bool:
+    try:
+        from cubiomes_wrap import get_lib
+        return getattr(get_lib()._lib, "ssa_set_cost_order", None) is not None
+    except Exception:
+        return False
 
 
 def _fam_opts(search_mode):
@@ -6171,15 +6360,17 @@ def _evaluate_session_impl0(
                 import gaider_cuda as _gc
                 import numpy as _np
                 if not _gc.is_available():
-                    raise RuntimeError("the CUDA library is not available")
+                    raise _GpuDecline("the CUDA library is not available")
                 if not _gc.has_exact_crunchiness():
-                    raise RuntimeError("the GPU library is older than the exact "
+                    raise _GpuDecline("the GPU library is older than the exact "
                                        "crunchiness filter — rebuild it "
                                        "(py tools/build_native.py)")
                 _raw_v = CubiomesLib()._lib
                 _v_res = _build_ssacond_array(enabled, _raw_v)
                 if _v_res is None:
-                    raise RuntimeError("this session's tree is not supported by the C engine")
+                    if _NATIVE.get("problem"):
+                        raise _GpuDecline(_NATIVE["problem"])
+                    raise _GpuDecline("this session's tree is not supported by the C engine")
                 _v_arr, _v_nc = _v_res
                 _raw_v.ssa_test_seeds_batch.argtypes = [
                     ct.c_void_p, ct.c_int, ct.c_int, ct.c_int,
@@ -6194,7 +6385,7 @@ def _evaluate_session_impl0(
                 # the crunchiness entries of the C array (same order as `enabled`),
                 # so the GPU uses the very parameters the CPU re-test uses (p96)
                 if not hasattr(_raw_v, "ssa_crunch_gpu_params"):
-                    raise RuntimeError("libcubiomes is older than the exact crunchiness "
+                    raise _GpuDecline("libcubiomes is older than the exact crunchiness "
                                        "filter — rebuild it (py tools/build_native.py --cubiomes)")
                 _raw_v.ssa_crunch_gpu_params.restype = ct.c_int
                 _raw_v.ssa_crunch_gpu_params.argtypes = [
@@ -6206,7 +6397,7 @@ def _evaluate_session_impl0(
                     _pos = next(i for i, c in enumerate(enabled) if c is cond)
                     _cc = _v_arr[_pos]
                     if int(_cc.ctype) != 19:
-                        raise RuntimeError("the crunchiness condition was not found in the C array")
+                        raise _GpuDecline("the crunchiness condition was not found in the C array")
                     _ch = (ct.c_uint64 * 2)(); _ol = (ct.c_uint64 * 6)(); _oh = (ct.c_uint64 * 6)()
                     _wa = (ct.c_float * 6)(); _wb = (ct.c_float * 6)()
                     _kp = _raw_v.ssa_crunch_gpu_params(
@@ -6333,7 +6524,9 @@ def _evaluate_session_impl0(
                              num_workers, stop_event, on_progress)
                 return   # chemin CUDA terminé, on ne passe pas au moteur C
             except Exception as _gpu_ex:
-                if not isinstance(_gpu_ex, _GpuDecline):     # a choice, not an error
+                if isinstance(_gpu_ex, _GpuDecline):         # a choice, not an error: one line, once
+                    _say_once(f"Crunchiness GPU not used: {_gpu_ex}")
+                else:
                     import traceback; traceback.print_exc()
                 if on_mode is not None:
                     try:

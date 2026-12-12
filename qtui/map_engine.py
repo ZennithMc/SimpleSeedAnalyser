@@ -266,6 +266,19 @@ def forget_palette(name=None):
         _LUTS.pop(name, None)
 
 
+def _swatch_palette(name):
+    """(12/12) The conditions' biome swatches (biome_catalog.biome_swatch_hex) in this palette's colours."""
+    import biome_catalog as bc
+
+    def rgb(bid, name=name):
+        lut = biome_lut(name)
+        if 0 <= int(bid) < len(lut):
+            c = lut[int(bid)]
+            return int(c[0]), int(c[1]), int(c[2])
+        return None
+    bc.SWATCH_RGB = rgb
+
+
 def biome_lut(palette: str) -> np.ndarray:
     lut = _LUTS.get(palette)
     if lut is None:
@@ -301,8 +314,9 @@ def _end_height_lut(palette: str) -> np.ndarray:
     base = noise_lut("Height", palette)
     lo, hi = npal.DISPLAY_RANGES["Height"]
     vy = np.linspace(-30.0, 110.0, 256 + 60)
-    idx = np.rint(np.asarray(npal.u_from_pos((vy - lo) / (hi - lo), "Height")) * 255.0)
-    cols = np.asarray(base, np.float64)[np.clip(idx, 0, 255).astype(int)]
+    nb = len(base)                                    # (q442) npal.LEVELS entries
+    idx = np.rint(np.asarray(npal.u_from_pos((vy - lo) / (hi - lo), "Height")) * (nb - 1.0))
+    cols = np.asarray(base, np.float64)[np.clip(idx, 0, nb - 1).astype(int)]
     k = np.ones(31) / 31.0                                     # moving average
     sm = np.stack([np.convolve(cols[:, c], k, mode="same") for c in range(3)], axis=1)
     return np.clip(np.rint(sm[30:30 + 256]), 0, 255).astype(np.uint8)
@@ -311,7 +325,8 @@ def _end_height_lut(palette: str) -> np.ndarray:
 def noise_lut(noise: str, palette: str) -> np.ndarray:
     """LUT on the EXTENDED colour axis (noise_palettes.axis): the noise tiles
     store u = u_from_pos(value) so extremes beyond the usual range get their
-    own colours (custom palettes with stops out there)."""
+    own colours (custom palettes with stops out there). (q442) npal.LEVELS
+    entries (End height: 256, its own 0..255 scale)."""
     key = ("noise", noise, palette)
     lut = _LUTS.get(key)
     if lut is None and noise == "End height":
@@ -319,11 +334,11 @@ def noise_lut(noise: str, palette: str) -> np.ndarray:
     if lut is None:
         en = npal.editor_noise(noise)
         if palette == "Grayscale" and en == "Height":
-            lut = npal.grayscale_height_lut()                  # = cubiomes-viewer (08/10)
+            lut = npal.grayscale_height_lut(npal.LEVELS)      # = cubiomes-viewer (08/10)
         elif palette in npal.CUSTOM_PALETTES:                  # per-noise custom gradient
-            lut = npal.lut_from_stops(npal.CUSTOM_PALETTES[palette].get(en, []), en)
+            lut = npal.lut_from_stops(npal.CUSTOM_PALETTES[palette].get(en, []), en, npal.LEVELS)
         else:
-            lut = npal.warp_lut(npal.builtin_lut(palette, en), en)
+            lut = npal.warp_lut(npal.builtin_lut(palette, en), en, npal.LEVELS)
         _LUTS[key] = lut
     return lut
 
@@ -337,7 +352,7 @@ def _pixmap_from_rgb(rgb: np.ndarray) -> QImage:
 class _Bus(QObject):
     tile = Signal(object, object)        # (key, QImage)
     preview = Signal(object, object)     # (key, QImage) quick 1/16 version
-    noise = Signal(object, object)       # (key, uint8 array)
+    noise = Signal(object, object)       # (key, uint16 array; End height: uint8)
     structures = Signal(object, object)
     landmarks = Signal(object, object)
     pieces = Signal(object, object)      # (key, stronghold pieces)
@@ -426,6 +441,7 @@ class MapEngine(QObject):
         self.tileReady.connect(self._tile_bump)
         self.failed: set = set()                 # keys whose job raised (not retried this epoch)
         self.palette = "True Colors (ShowMe7)"
+        _swatch_palette(self.palette)
         self.tiles: "OrderedDict[tuple, QPixmap]" = OrderedDict()
         self.previews: "OrderedDict[tuple, QPixmap]" = OrderedDict()   # quick versions
         self.pending: set = set()
@@ -473,6 +489,7 @@ class MapEngine(QObject):
             if force:
                 forget_palette(name)
             self.palette = name
+            _swatch_palette(name)
             self.tiles.clear()
             self.previews.clear()
             self.tile_ver += 1
@@ -686,14 +703,14 @@ class MapEngine(QObject):
                 vmin, vmax = HEIGHT_RANGE
             pos = (np.asarray(arr, np.float32) - vmin) / max(vmax - vmin, 1e-6)
             u = npal.u_from_pos(pos, npal.editor_noise(noise))       # extended axis
-            raw = np.clip(np.rint(np.asarray(u) * 255.0), 0, 255).astype(np.uint8)
+            raw = npal.tile_index(u)                    # (q442) npal.LEVELS levels
             if noise in ("Approx height", "Exact Y"):
                 # the sinkhole level (y ≤ −64, red in Grayscale like cubiomes-viewer)
                 # gets its own colour indices: exact threshold on every palette
-                sk = npal.sink_index()
+                sk = npal.sink_index(npal.LEVELS)
                 a_ = np.asarray(arr)
                 raw = np.where(a_ <= npal.SINK_Y, np.minimum(raw, sk),
-                               np.maximum(raw, sk + 1)).astype(np.uint8)
+                               np.maximum(raw, sk + 1)).astype(raw.dtype)
             self.bus.noise.emit(rkey, raw)
         return job
 

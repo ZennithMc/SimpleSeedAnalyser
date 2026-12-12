@@ -78,7 +78,9 @@ VALUES = {
     "struct_boxes": True,           # (22/10) the footprint box of each structure when zoomed in
     "hide_structs_on_noise": False, # (22/10) no structures over a noise / height layer
     "auto_names": True,             # (15/11) a condition without a label is named from its settings
+    "cost_order": True,             # (12/12) the engine tests the cheapest conditions first (off: list order)
     "map_memory": 0,                # (15/11) MB the map may keep (0 = Auto: a share of the RAM, qtui/memory.py)
+    "view3d_memory": 0,             # (12/12) MB the 3D view keeps of what it generated (0 = Auto: RAM/6, ≤ 4 GB)
     "use_gpu": True,                # RESTART: NVIDIA GPU libraries
     "ui_scale": 100,                # RESTART: interface scale in %
     "java_home": "",                # JDK 17 for the Minecraft check ("" = automatic)

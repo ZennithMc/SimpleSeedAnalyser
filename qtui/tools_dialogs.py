@@ -25,6 +25,15 @@ _NUM = r"[-+]?\d+(?:\.\d+)?"
 _I64 = (-(1 << 63), 1 << 64)
 
 
+def _coord_ok(tok) -> bool:
+    """(11/12) a number that can be a block coordinate (a 32-bit integer): a bigger one is a seed — two seeds
+    pasted together, or a seed and a number, were taken for X Z (the map went to X 7.6e18)."""
+    try:
+        return abs(float(tok)) < 2 ** 31
+    except (TypeError, ValueError):
+        return False
+
+
 def _to_seed(tok: str):
     """A seed from an integer token (unsigned 64-bit written seeds wrap)."""
     try:
@@ -66,7 +75,9 @@ def parse_seed_coords(text: str) -> dict:
             if vals[0] and vals[2]:
                 out["x"], out["z"] = float(vals[0]), float(vals[2])
                 out["y"] = float(vals[1]) if vals[1] else None
-                used.append(m.span())
+                # (11/12) the yaw and pitch after them (F3+C) are the command's too, not a seed
+                tail = re.match(rf"(?:\s+{_NUM}){{0,2}}", t[m.end():])
+                used.append((m.start(), m.end() + (tail.end() if tail else 0)))
         except ValueError:
             pass
         d = re.search(r"\bin\s+(?:minecraft:)?(overworld|the_nether|the_end)\b", t, re.I)
@@ -95,10 +106,12 @@ def parse_seed_coords(text: str) -> dict:
         # an unlabelled seed = the first integer, unless the text only holds
         # two numbers (then they are X Z)
         ints = [r for r in rest if "." not in r]
-        if ints and not (out["x"] is None and len(rest) == 2):
-            out["seed"] = _to_seed(ints[0])
-            rest.remove(ints[0])
-    if out["x"] is None and len(rest) >= 2:
+        if ints and not (out["x"] is None and len(rest) == 2 and all(_coord_ok(r) for r in rest)):
+            # (11/12) a number too big for a coordinate is the seed, wherever it is
+            pick = next((r for r in ints if not _coord_ok(r)), ints[0])
+            out["seed"] = _to_seed(pick)
+            rest.remove(pick)
+    if out["x"] is None and len(rest) >= 2 and all(_coord_ok(r) for r in rest[:3]):
         vals = [float(r) for r in rest]
         if len(vals) >= 3 and -64 <= vals[1] <= 320 and float(vals[1]).is_integer() \
                 and (abs(vals[0]) > 320 or abs(vals[2]) > 320 or len(vals) == 3):

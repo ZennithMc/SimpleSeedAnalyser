@@ -200,6 +200,8 @@ def _why_not(c, mc, mode, avail):
         return "GPU biome / climate filters need Java 1.18+"
     if mode != "inc":
         return "GPU biome / climate filters scan seed by seed (not in 48-bit family mode)"
+    if t in ("climate_minmax", "climate_center", "noise_sample") and str(p.get("nmax", -1)) == "-2":
+        return "picked octaves are checked on the CPU"                  # (q446)
     if t in ("climate_minmax", "climate_center", "noise_sample") and int(p.get("nmax", -1) or -1) > 0:
         try:
             import noise_gpu as _ng
@@ -210,8 +212,8 @@ def _why_not(c, mc, mode, avail):
             return "limited octaves (“up to octave”) are not computed by the GPU"
     if t in ("biome_sample", "biome_filter") and not p.get("biomes_incl"):
         return "no required biome to look for"
-    if t == "biome_filter" and str(p.get("blocks_scale", "")).startswith("1/1"):
-        return "1:1 block scale is checked on the CPU"
+    if t == "biome_filter" and cs.biome_filter_scale(p) != 4:          # (q443)
+        return "only 1:4 is checked on the GPU (other scales on the CPU)"
     if int(c.get("instances", 1) or 0) <= 0:
         return "exclusion (0 instances) is checked on the CPU"
     if int(c.get("relative", 0) or 0) != 0:

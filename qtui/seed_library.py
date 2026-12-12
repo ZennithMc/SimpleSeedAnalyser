@@ -37,8 +37,10 @@ GRID = 8                              # the board's snapping step
 MIME = "application/x-ssa-seed"
 MAP_STRUCTS = ("village", "pillager_outpost", "mansion", "monument", "desert_pyramid", "jungle_temple",
                "swamp_hut", "igloo", "ancient_city", "ruined_portal", "stronghold")
-# (19/11 ter) what a mini-map can be coloured by: the biomes, or a noise map (Exact Y: too slow here)
-MAP_NOISES = ("Temperature", "Humidity", "Continentalness", "Erosion", "Weirdness", "Approx height")
+# (19/11 ter) what a mini-map can be coloured by: the biomes, or a noise map; (12/12) Exact Y too
+# (the real terrain, sampled on a grid of 64 × 64 points, then smoothed — as the map zoomed out)
+MAP_NOISES = ("Temperature", "Humidity", "Continentalness", "Erosion", "Weirdness", "Approx height", "Exact Y")
+EXACT_SAMPLES = 64
 CLIMATE_SINCE = 22                   # MC_1_18: the climate noises exist from 1.18
 # (19/11 bis) what a mini-map can show (the editor's chips), in this order
 MAP_CHOICES = ("village", "pillager_outpost", "mansion", "monument", "stronghold", "desert_pyramid",
@@ -209,7 +211,34 @@ class _Renderer(QObject):
 
 
 def noise_ok(noise, mc):
+    if noise == "Exact Y":                               # (12/12) 1.18+, and 1.16 (its exact terrain)
+        return mc >= CLIMATE_SINCE or int(mc) in (19, 20)
     return noise == "Approx height" or (noise in MAP_NOISES and mc >= CLIMATE_SINCE)
+
+
+def _exact_cells(wkey, x0, z0, w, h, scale):
+    """(12/12) Exact Y of the region (cells x0, z0, w × h at 1:scale): the surface at
+    EXACT_SAMPLES + 1 points a side, then bilinear on the cells (as the map's zoomed-out tiles)."""
+    import numpy as np
+    n = EXACT_SAMPLES
+    side = max(w, h) * scale                             # blocks
+    step = max(1, -(-side // n))
+    bx, bz = x0 * scale, z0 * scale
+    if int(wkey[1]) in (19, 20):                         # the exact 1.16.1 terrain
+        import feature116 as f116
+        samp = f116.surface_grid(wkey[1], wkey[0], bx, bz, n + 1, n + 1, step, True)
+    else:
+        from .map_engine import _exact_grid_par
+        samp = _exact_grid_par(wkey, bx, bz, n + 1, step, True)
+    samp = np.asarray(samp, np.float32)
+    fx = np.arange(w, dtype=np.float32) * scale / step
+    fz = np.arange(h, dtype=np.float32) * scale / step
+    ix = np.minimum(fx.astype(np.int32), n - 1)
+    iz = np.minimum(fz.astype(np.int32), n - 1)
+    tx = (fx - ix)[None, :]
+    tz = (fz - iz)[:, None]
+    rows = samp[iz] * (1 - tz) + samp[iz + 1] * tz
+    return rows[:, ix] * (1 - tx) + rows[:, ix + 1] * tx
 
 
 def noise_rgb(wkey, noise, palette, x0, z0, w, h, scale, octave=None):
@@ -247,14 +276,17 @@ def noise_rgb(wkey, noise, palette, x0, z0, w, h, scale, octave=None):
         samp = rows[:, ix] * (1 - tx) + rows[:, ix + 1] * tx
         arr = samp
         vmin, vmax = HEIGHT_RANGE
+    elif noise == "Exact Y":                              # (12/12)
+        arr = _exact_cells(wkey, x0, z0, w, h, scale)
+        vmin, vmax = HEIGHT_RANGE
     else:
         raise ValueError(f"no such noise map here: {noise}")
     pos = (arr - vmin) / max(vmax - vmin, 1e-6)
     u = npal.u_from_pos(pos, npal.editor_noise(noise))
-    raw = np.clip(np.rint(np.asarray(u) * 255.0), 0, 255).astype(np.uint8)
-    if noise == "Approx height":                          # the sinkhole level: its own colours
-        sk = npal.sink_index()
-        raw = np.where(arr <= npal.SINK_Y, np.minimum(raw, sk), np.maximum(raw, sk + 1)).astype(np.uint8)
+    raw = npal.tile_index(u)                              # (q442) npal.LEVELS levels
+    if noise in ("Approx height", "Exact Y"):             # the sinkhole level: its own colours
+        sk = npal.sink_index(npal.LEVELS)
+        raw = np.where(arr <= npal.SINK_Y, np.minimum(raw, sk), np.maximum(raw, sk + 1)).astype(raw.dtype)
     pal = palette if palette in npal.NOISE_PALETTE_NAMES or palette in npal.CUSTOM_PALETTES else "Semantic"
     return noise_lut(noise, pal)[raw]
 
@@ -2482,6 +2514,21 @@ class _MapCanvas(QWidget):
         p.setPen(QPen(QColor(255, 255, 255, 110), 1.2, Qt.PenStyle.DashLine))
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawRoundedRect(fr, 12, 12)
+        if getattr(self.ed, "is_cover", False):
+            # (12/12) the seed's card in the library shows the middle of the mini-map at its own
+            # format, and its foot (sigil, name) covers the bottom: the part really seen, in gold
+            cw_, ch_, foot = SeedCard.W - 12, SeedCard.CH, 40
+            k = max(cw_ / bw, ch_ / bh)
+            vw, vh = cw_ / k, ch_ / k
+            cr = QRectF(c.x() - vw / 2, c.y() - vh / 2, vw, vh * (ch_ - foot) / ch_)
+            gq = QColor(GOLD)
+            gq.setAlpha(200)
+            p.setPen(QPen(gq, 1.4, Qt.PenStyle.DashLine))
+            p.drawRoundedRect(cr, 10, 10)
+            p.setFont(theme.ui_font(7.6, QFont.Weight.DemiBold))
+            p.setPen(gq)
+            p.drawText(QRectF(cr.left() + 8, cr.top() + 4, cr.width() - 16, 16),
+                       Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "Library card")
         # labels
         if self._hot:
             from . import struct_icons
@@ -2533,11 +2580,17 @@ class MapEditor(QDialog):
                       nalpha=float(data.get("nalpha", 1.0)))
         self.noises = [n for n in MAP_NOISES if noise_ok(n, mc)]
         self.block_size = BLOCK_SIZES["map"]
+        blk = None
         if not self.new:
             for b in s.get("board", []):
                 if b.get("data") is data or (b["kind"] == "map" and b["data"] == data):
                     self.block_size = (b["w"], b["h"])
+                    blk = b
                     break
+        # (12/12) this mini-map is (or will be) the seed's cover: the editor also frames what its card shows
+        shot = any(b["kind"] == "shot" and os.path.isfile(image_path(b["id"])) for b in s.get("board", []))
+        first = next((b for b in s.get("board", []) if b["kind"] == "map"), None)
+        self.is_cover = not shot and (first is None if self.new else first is blk)
         self.setObjectName("MapEditor")
         self.setWindowTitle("Mini-map")
         self.resize(1100, 720)

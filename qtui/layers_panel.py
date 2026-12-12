@@ -555,7 +555,8 @@ class LayersPanel(QWidget):
         self.oct_mode.changed.connect(lambda _v: self._apply_octave())
         ol.addWidget(self.oct_mode)
         self.oct_list = QListWidget(); self.oct_list.setFixedHeight(150); self.oct_list.setFont(theme.mono_font(9))
-        self.oct_list.currentRowChanged.connect(lambda _r: self._apply_octave())
+        self.oct_list.currentRowChanged.connect(lambda _r: self._oct_picked())
+        self.oct_list.itemClicked.connect(lambda _it: self._oct_picked())   # (12/12) the same row again
         ol.addWidget(self.oct_list)
         self.oct_hint = body("", muted=True, small=True)
         self.oct_hint.setVisible(False)
@@ -947,7 +948,20 @@ class LayersPanel(QWidget):
         self._sync_oct_enabled()
 
     def _sync_oct_enabled(self):
-        self.oct_list.setEnabled(self.oct_mode.value() != "All")
+        """(12/12) The list is always usable (it was disabled under « All »: no click, no scrolling);
+        under « All » no row is highlighted (none is used)."""
+        self.oct_list.setEnabled(True)
+        it = self.oct_list.currentItem()
+        if self.oct_mode.value() == "All":
+            self.oct_list.clearSelection()
+        elif it is not None and not it.isSelected():
+            it.setSelected(True)
+
+    def _oct_picked(self):
+        """(12/12) An octave clicked (or chosen with the keys) under « All »: that octave alone (« Only »)."""
+        if self.oct_mode.value() == "All" and self.oct_list.currentItem() is not None:
+            self.oct_mode.set_value("Only")
+        self._apply_octave()
 
     def _octave_spec(self):
         mode = self.oct_mode.value()

@@ -461,6 +461,18 @@ class SettingsDialog(QDialog):
                   "A condition without a name of its own is called by what it looks for "
                   "(« Continentalness ≤ -11 500 · r 2 000 », « Village ×2 · abandoned »). "
                   "Give it a name and that one stays.", self._switch("auto_names"))
+        sw = self._switch("cost_order")
+        desc = ("The search tests the fastest, most selective conditions first (same results, often much "
+                "faster); the list keeps your order. Off: every condition is tested in the list's order, "
+                "parents first, like cubiomes-viewer.")
+        try:
+            import custom_search as _cs
+            if not _cs.cost_order_supported():
+                sw.setEnabled(False)
+                desc += " Needs the rebuilt engine (py tools/build_native.py --cubiomes)."
+        except Exception:                                               # noqa: BLE001
+            pass
+        self._add(lay, "searches", "Test the cheapest conditions first", desc, sw)
         self._section(lay, "Questions SSA can answer by itself")
         for key in ("resume_conditions_changed", "resume_space_changed", "topy_family"):
             self._add(lay, "searches", prefs.LABELS[key], prefs.CHOICES[key][2].replace("\n", " "),
@@ -594,6 +606,17 @@ class SettingsDialog(QDialog):
             now = memory.usage(self.win.link.engine, getattr(self.win.link, "views", ()))
         use = body(f"{memory.fmt(now / (1 << 20))} of {memory.fmt(memory.budget_mb())}", small=True)
         self._add(lay, "performance", "Map memory in use", "Right now, estimated.", use)
+        # (12/12) the 3D view's own memory: the places it generated, kept to show them again at once
+        cb3 = self._combo_values("view3d_memory", memory.view3d_choices(), lambda v: memory.fmt(int(v)))
+        cb3.setToolTip(f"This PC: {ram} of RAM. Auto: 1/6 of it, at most 4 GB.")
+        self._add(lay, "performance", "Memory for the 3D view",
+                  "What the 3D view keeps of the places it generated: flying back there shows them at once "
+                  "instead of generating them again. More: more places kept (no more frames per second).", cb3)
+        wins = memory.view3d_windows()
+        if wins:
+            kept = sum(getattr(w, "_gcache_bytes", 0) for w in wins)
+            self._add(lay, "performance", "3D view memory in use", "Places kept right now (open 3D views).",
+                      body(f"{memory.fmt(kept / (1 << 20))} of {memory.fmt(memory.view3d_budget_mb())}", small=True))
 
     def _page_appearance(self, lay):
         self._section(lay, "Look")
@@ -855,6 +878,13 @@ class SettingsDialog(QDialog):
         if "map_memory" in self.pending:
             from . import memory
             memory.apply()
+        if "view3d_memory" in self.pending:                             # (12/12) the open 3D views follow
+            from . import memory
+            for w in memory.view3d_windows():
+                try:
+                    w.set_cache_budget(memory.view3d_budget_mb() << 20)
+                except Exception:                                       # noqa: BLE001
+                    pass
         changed_theme = False
         for fn in self.extra_save:
             try:

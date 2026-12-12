@@ -121,7 +121,10 @@ class ShaderPack:
             m["MC_RENDER_STAGE_" + n] = str(i)
         # the pack's own options (#define NAME value // [..] and //#define NAME)
         m.update(self.option_defaults())
+        consts = {k for k, o in self.options().items() if o[0] == "const"} if self.option_overrides else set()
         for k, v in self.option_overrides.items():
+            if k in consts:
+                continue                            # (12/12) a const option: its line rewritten, not a macro
             if v is False:
                 m.pop(k, None)
             else:
@@ -143,6 +146,136 @@ class ShaderPack:
                     out[mm.group(1)] = mm.group(2)
         self._macros = out
         return dict(out)
+
+    # ── (12/12) the pack's own settings screen (as Iris shows it): options, menus, sliders, profiles, names ──
+    def iris_only(self):
+        """(12/12) options that need Iris itself (the pack shows an error screen without it: "#if defined X && !defined
+        IS_IRIS"), e.g. Photon's Colored Lights (Iris' custom images): kept off, shown unavailable."""
+        if getattr(self, "_iris", None) is None:
+            names = set(self.options())
+            out = set()
+            for rel in self.files():
+                if rel.endswith((".fsh", ".vsh", ".csh", ".glsl", ".gsh")):
+                    txt = self.read(rel) or ""
+                    if "IS_IRIS" in txt:
+                        out.update(re.findall(r"defined\s*\(?\s*([A-Za-z_]\w*)\s*\)?\s*&&\s*!\s*defined\s*\(?\s*IS_IRIS", txt))
+            self._iris = out & names
+        return self._iris
+
+    def set_overrides(self, ov):
+        """The user's option values ({name: True / False / text}); sources and properties made again with them.
+        (12/12) the options that need Iris are kept off."""
+        self.option_overrides = {k: v for k, v in dict(ov or {}).items() if k not in self.iris_only()}
+        for k in self.iris_only():
+            if self.options()[k][0] == "bool" and self.options()[k][1]:
+                self.option_overrides[k] = False
+        for kv in filter(None, os.environ.get("SSA_PACK_OPTS", "").split(",")):     # tests: NAME=1,OTHER=0
+            k, _, v = kv.partition("=")
+            self.option_overrides[k.strip()] = True if v in ("", "1", "true") else False if v in ("0", "false") else v
+        self._props = None
+
+    def options(self):
+        """{name: (kind, default, values)} — kind "bool" (#define NAME / //#define NAME), "value" (#define NAME v //
+        [a b c]) or "const" (const type NAME = v; // [a b c]); values: the allowed ones (None for a bool)."""
+        if getattr(self, "_opts", None) is not None:
+            return self._opts
+        out = {}
+        named = set()
+        for v in self.screens().values():
+            named.update(t for t in v if not t.startswith(("[", "<")) and t != "*")
+        for prof in self._raw_profiles().values():
+            for t in prof:
+                named.add(t.lstrip("!").split("=", 1)[0])
+        for rel in ("settings.glsl", "lib/settings.glsl", "include/settings.glsl", "lib/common.glsl"):
+            src = self.read(rel)
+            if src is None:
+                continue
+            for line in _join_continuations(src).split("\n"):
+                m = re.match(r"\s*(//)?\s*#define\s+([A-Za-z_]\w*)\s*(//.*)?$", line)
+                if m and (m.group(2) in named or m.group(1) is None) and not m.group(2).startswith("INCLUDE"):
+                    if m.group(2) in named:
+                        out.setdefault(m.group(2), ("bool", m.group(1) is None, None))
+                    continue
+                m = re.match(r"\s*#define\s+([A-Za-z_]\w*)\s+(\S+)\s*//[^\[]*\[([^\]]*)\]", line)
+                if m:
+                    out.setdefault(m.group(1), ("value", m.group(2), m.group(3).split()))
+                    continue
+                m = re.match(r"\s*const\s+\w+\s+([A-Za-z_]\w*)\s*=\s*([^;]+);\s*//[^\[]*\[([^\]]*)\]", line)
+                if m:
+                    out.setdefault(m.group(1), ("const", m.group(2).strip(), m.group(3).split()))
+        self._opts = out
+        return out
+
+    def screens(self):
+        """{"": the main screen's items, "name": a sub-screen's} — items: OPTION, [screen], <empty>, <profile>, *."""
+        if getattr(self, "_screens", None) is not None:
+            return self._screens
+        out = {}
+        for k, v in self._raw_props().items():
+            if k == "screen":
+                out[""] = v.split()
+            elif k.startswith("screen.") and not k.endswith(".columns"):
+                out[k[7:]] = v.split()
+        self._screens = out
+        return out
+
+    def sliders(self):
+        return set(self._raw_props().get("sliders", "").split())
+
+    def _raw_props(self):
+        """shaders.properties as written (no #if taken out: the settings screen lists every option)."""
+        if getattr(self, "_rawp", None) is None:
+            txt = self.read("shaders.properties") or ""
+            props = {}
+            for line in _join_continuations(txt).split("\n"):
+                s = line.strip()
+                if not s or s.startswith("#") or "=" not in s:
+                    continue
+                k, v = s.split("=", 1)
+                props.setdefault(k.strip(), v.strip())
+            self._rawp = props
+        return self._rawp
+
+    def _raw_profiles(self):
+        return {k[8:]: v.split() for k, v in self._raw_props().items() if k.startswith("profile.")}
+
+    def profiles(self):
+        """{profile name: {option: True / False / text}} (a profile naming another takes its values first)."""
+        raw = self._raw_profiles()
+        out = {}
+
+        def resolve(name, depth=0):
+            vals = {}
+            for t in raw.get(name, ()):
+                if t.startswith("profile.") and depth < 8:
+                    vals.update(resolve(t[8:], depth + 1))
+                elif t.startswith("!"):
+                    vals[t[1:]] = False
+                elif "=" in t:
+                    k, v = t.split("=", 1)
+                    vals[k] = v
+                else:
+                    vals[t] = True
+            return vals
+        for n in raw:
+            out[n] = resolve(n)
+        return out
+
+    def lang(self, code="en_US"):
+        """The pack's names and help (lang/<code>.lang, else en_US): {"option.X": …, "option.X.comment": …,
+        "value.X.v": …, "screen.X": …, "profile.X": …} — Minecraft's § colour codes taken out."""
+        for c in (code, "en_US", "en_us"):
+            txt = self.read(f"lang/{c}.lang")
+            if txt:
+                out = {}
+                for line in txt.split("\n"):
+                    s = line.strip()
+                    if not s or s.startswith("#") or "=" not in s:
+                        continue
+                    k, v = s.split("=", 1)
+                    out[k.strip()] = re.sub(r"§.", "", v.strip())
+                return out
+        return {}
 
     # ── GLSL ──
     def expand_includes(self, rel, depth=0):
@@ -317,9 +450,11 @@ def _apply_overrides(src, ov):
         if v is True:
             src = re.sub(rf"^(\s*)//\s*#define\s+{k}\b", rf"\1#define {k}", src, flags=re.M)
         elif v is False:
-            src = re.sub(rf"^(\s*)#define\s+{k}\b(?!\s+\S)", rf"\1//#define {k}", src, flags=re.M)
+            src = re.sub(rf"^(\s*)#define\s+{k}\b(?![ \t]+[^/\s])", rf"\1//#define {k}", src, flags=re.M)
         else:
             src = re.sub(rf"^(\s*)#define\s+{k}\s+\S+", rf"\1#define {k} {v}", src, flags=re.M)
+            # (12/12) a const option (const int shadowMapResolution = 2048; // [...])
+            src = re.sub(rf"^(\s*const\s+\w+\s+{k}\s*=\s*)[^;]+;", rf"\g<1>{v};", src, flags=re.M)
     return src
 
 

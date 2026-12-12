@@ -3,10 +3,13 @@ position card (seed, version, coordinates, facing, biome, the climate noises), t
 (Enter: /tp and the rest to copy) and a short toast.
 
 Everything is drawn over the OpenGL view as child widgets; none of them takes the mouse except the copy panel.
+(12/12) The view is a window of its own (view3d_gl.View3DGL, a QOpenGLWindow): no widget can be drawn over it. The cards
+are children of a HudHost, never on screen, drawn into images when they change and drawn by the view over its frame;
+the copy panel is a frameless window over the view (CopyPanel.as_window).
 """
 import math
 
-from PySide6.QtCore import Qt, QTimer, QRectF, Signal, QPropertyAnimation, QEasingCurve
+from PySide6.QtCore import Qt, QTimer, QRectF, Signal, QPropertyAnimation, QEasingCurve, QEvent, QPoint
 from PySide6.QtGui import QColor, QPainter, QPen, QGuiApplication
 from PySide6.QtWidgets import (QFrame, QGraphicsOpacityEffect, QGridLayout, QHBoxLayout, QLabel, QVBoxLayout,
                                QWidget)
@@ -64,6 +67,57 @@ EYE = 1.62                              # the player's eyes above the feet: the 
 
 def feet(cam):
     return float(cam[0]), float(cam[1]) - EYE, float(cam[2])
+
+
+# ── (12/12) the cards' parent, off screen: their images for the view ─────────────────────────────────────────────
+class HudHost(QWidget):
+    """The overlays' parent (the size of the view; never on screen). Each card added with track() is drawn into an
+    image when it changed (a paint of it or of one of its children); layers() gives the visible ones to draw."""
+
+    def __init__(self):
+        super().__init__(None, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+        self.setAttribute(Qt.WidgetAttribute.WA_QuitOnClose, False)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self._cards = []
+        self._owner = {}          # widget → its card
+        self._ver = {}            # card → version (bumped when it changed)
+        self._img = {}            # card → (version, QImage)
+        self._busy = False
+        self.show()
+
+    def track(self, card):
+        self._cards.append(card)
+        self._ver[card] = 1
+        for w in [card] + card.findChildren(QWidget):
+            self._owner[w] = card
+            w.installEventFilter(self)
+
+    def eventFilter(self, o, e):
+        if not self._busy and e.type() == QEvent.Type.Paint:
+            c = self._owner.get(o)
+            if c is not None:
+                self._ver[c] += 1
+        return False
+
+    def layers(self):
+        """[(key, x, y, QImage, version, alpha)] of the visible cards, x / y in the view's logical pixels, the
+        images at their device pixel ratio (the view scales them)."""
+        out = []
+        for c in self._cards:
+            if not c.isVisible() or c.width() <= 0 or c.height() <= 0:
+                continue
+            v = self._ver[c]
+            got = self._img.get(c)
+            if got is None or got[0] != v:
+                self._busy = True
+                try:
+                    img = c.grab().toImage()
+                finally:
+                    self._busy = False
+                got = self._img[c] = (v, img)
+            out.append((id(c), c.x(), c.y(), got[1], v, 1.0))
+        return out
 
 
 # ── a small bar for a value in [-1, 1] ──────────────────────────────────────
@@ -146,7 +200,9 @@ class StatusCard(QFrame):
         self.msg = _lab("", "V3Val")
         self.msg.setWordWrap(True)
         self.msg.setMaximumWidth(520)
-        for w in (self.gen, self.bar, self.extra, self.msg):
+        self.details = _lab("", "V3Muted")         # (11/12) F3: where the frame's time goes
+        self.details.setStyleSheet(f"font-family: {MONO}; font-size: 8.5pt;")
+        for w in (self.gen, self.bar, self.extra, self.msg, self.details):
             v.addWidget(w)
             w.hide()
         self._top = top
@@ -158,12 +214,18 @@ class StatusCard(QFrame):
         self.msg.setVisible(bool(text))
         self.adjustSize()
 
+    def set_details(self, text):
+        """(11/12) the frame's details under the figures ("" → hidden)."""
+        self.details.setText(text)
+        self.details.setVisible(bool(text))
+        self.adjustSize()
+
     def set_state(self, fps, speed, busy, frac, done, left, extra=""):
         self.msg.hide()
         col = "#5fd08a" if fps >= 55 else "#f2c14e" if fps >= 30 else "#ef6b6b"
         self.dot.setStyleSheet(f"color: {col}; font-size: 11pt;")
         self.fps.setText(f"{fps:.0f}")
-        self.speed.setText(f"{speed:.3g}")
+        self.speed.setText(f"{speed:.0f}" if speed >= 100 else f"{speed:.3g}")     # (12/12) not "2e+03"
         self.gen.setVisible(busy)
         self.bar.setVisible(busy)
         if busy:
@@ -373,6 +435,21 @@ class CopyPanel(QFrame):
         self.items, self.frames, self.sel = [], [], 0
         self.hide()
 
+    def as_window(self, anchor):
+        """(12/12) a frameless window of its own, centred over anchor (the 3D view's container): no widget can be
+        drawn over the view's own window. Enter: enter(), as the view's shortcut did (the field's too)."""
+        self._anchor = anchor
+        self.setWindowFlags(Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.field.installEventFilter(self)
+        self.hide()
+
+    def eventFilter(self, o, e):
+        if o is self.field and e.type() == QEvent.Type.KeyPress and e.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self.enter()
+            return True
+        return False
+
     @staticmethod
     def parse_place(text):
         """A /tp (relative ~ left out), F3's "XYZ: x / y / z", "x y z" or "x z" → (x, y | None, z, yaw | None,
@@ -439,14 +516,17 @@ class CopyPanel(QFrame):
         from PySide6.QtGui import QCursor
         self._cur0 = QCursor.pos()              # the panel opens under a still cursor: no hover until it moves
         self.adjustSize()
-        p = self.parentWidget()
+        p = getattr(self, "_anchor", None) or self.parentWidget()
         self.setMaximumWidth(max(420, p.width() - 80) if p else 900)
         self.adjustSize()
         if p is not None:
-            self.move((p.width() - self.width()) // 2, max(20, (p.height() - self.height()) // 2))
+            pos = QPoint((p.width() - self.width()) // 2, max(20, (p.height() - self.height()) // 2))
+            self.move(p.mapToGlobal(pos) if self.isWindow() else pos)
         self.field.clear()
         self.show()
         self.raise_()
+        if self.isWindow():
+            self.activateWindow()
         self.setFocus()
 
     def _hover(self, i):
@@ -476,7 +556,7 @@ class CopyPanel(QFrame):
     def keyPressEvent(self, e):
         k = e.key()
         if k in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
-            self.copy(self.sel)
+            self.enter()
         elif k == Qt.Key.Key_Escape:
             self.close_panel()
         elif k in (Qt.Key.Key_Down, Qt.Key.Key_Tab):

@@ -718,6 +718,16 @@ int getParaRange(const DoublePerlinNoise *para, double *pmin, double *pmax,
     int x, int z, int w, int h, void *data, int (*func)(void*,int,int,double));
 
 /**
+ * SSA (q440): getParaRange restricted to the disk of the radial area centred on
+ * the block (at_x, at_z): only the quart cells of the x,z,w,h box whose corner
+ * (X*4, Z*4) satisfies (X*4-at_x)^2 + (Z*4-at_z)^2 < rmax_sq, plus the cell
+ * holding the centre, are sampled (func is only called on those cells).
+ */
+int getParaRangeDisk(const DoublePerlinNoise *para, double *pmin, double *pmax,
+    int x, int z, int w, int h, int at_x, int at_z, int64_t rmax_sq,
+    void *data, int (*func)(void*,int,int,double));
+
+/**
  * Gets the min/max parameter values within which a biome change can occur.
  */
 const int *getBiomeParaExtremes(int mc);

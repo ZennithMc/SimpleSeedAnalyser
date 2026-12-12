@@ -5640,6 +5640,496 @@ L_end:
     return err;
 }
 
+/* ═══════════════════════════════════════════════════════════════════════════
+ * SSA (q440): getParaRange restricted to a DISK, for the radial areas of the
+ * session engine (before, a radius was searched as its bounding square).
+ * Same algorithm as getParaRange / getParaDescent above (copied, the
+ * originals are unchanged): every bounds test of the rectangle also requires
+ * the cell to be in the disk, and a grid start point that falls outside the
+ * disk is moved to the nearest disk cell along the ray to the centre.
+ * A quart cell (X, Z) is in the disk when its corner (X*4, Z*4) is strictly
+ * within the radius ((X*4-at_x)^2 + (Z*4-at_z)^2 < rmax_sq, the convention of
+ * the engine's other radial tests); the cell holding the centre always is.
+ * ═══════════════════════════════════════════════════════════════════════════ */
+typedef struct { int x, z, w, h, cx, cz; int64_t ax, az, r2; } PrDisk;
+
+static inline int prd_in(const PrDisk *d, int i, int j)
+{
+    if (i < 0 || i >= d->w || j < 0 || j >= d->h) return 0;
+    int X = d->x + i, Z = d->z + j;
+    if (X == d->cx && Z == d->cz) return 1;
+    int64_t dx = (int64_t)X * 4 - d->ax, dz = (int64_t)Z * 4 - d->az;
+    return dx*dx + dz*dz < d->r2;
+}
+#define PRD_IN(a, b) prd_in(dk, (a), (b))
+
+/* Cells of row j that are in the disk: [*a, *b] (a disk row is one interval);
+ * returns 0 when the row has none. */
+static int prd_span(const PrDisk *d, int j, int *a, int *b)
+{
+    if (j < 0 || j >= d->h) return 0;
+    int64_t dz = (int64_t)(d->z + j) * 4 - d->az, rem = d->r2 - dz*dz;
+    int lo, hi;
+    if (rem > 0)
+    {
+        double s = sqrt((double)rem);
+        lo = (int) floor((d->ax - s) / 4.0) - d->x - 1;
+        hi = (int) floor((d->ax + s) / 4.0) - d->x + 1;
+        if (lo < 0) lo = 0;
+        if (hi > d->w - 1) hi = d->w - 1;
+        while (lo <= hi && !prd_in(d, lo, j)) lo++;
+        while (hi >= lo && !prd_in(d, hi, j)) hi--;
+    }
+    else
+    {
+        lo = 1; hi = 0;
+    }
+    if (d->z + j == d->cz && d->cx - d->x >= 0 && d->cx - d->x < d->w)
+    {   // the centre cell is always in
+        int c = d->cx - d->x;
+        if (lo > hi) lo = hi = c;
+        if (c < lo) lo = c;
+        if (c > hi) hi = c;
+    }
+    *a = lo; *b = hi;
+    return lo <= hi;
+}
+
+/* 0 = (i, j) already in the disk, 1 = moved to a disk cell at most `lim`
+ * cells away (Chebyshev), -1 = no such cell on the ray to the centre. */
+static int prd_snap(const PrDisk *d, int *pi, int *pj, int lim)
+{
+    int i = *pi, j = *pj, ni, nj;
+    if (prd_in(d, i, j)) return 0;
+    double px = d->x + i, pz = d->z + j;
+    double vx = d->ax / 4.0 - px, vz = d->az / 4.0 - pz;
+    double L = sqrt(vx*vx + vz*vz);
+    double R = sqrt((double)d->r2) / 4.0;
+    if (L - R > 1.5 * lim + 2.0) return -1;
+    double t = (L > R + 1.5) ? (L - R - 1.5) / L : 0.0;
+    double dt = 0.5 / (L > 1.0 ? L : 1.0);
+    for (; t <= 1.0; t += dt)
+    {
+        ni = (int) floor(px + t*vx + 0.5) - d->x;
+        nj = (int) floor(pz + t*vz + 0.5) - d->z;
+        if (abs(ni - i) > lim || abs(nj - j) > lim) return -1;
+        if (prd_in(d, ni, nj)) { *pi = ni; *pj = nj; return 1; }
+    }
+    ni = d->cx - d->x; nj = d->cz - d->z;
+    if (abs(ni - i) > lim || abs(nj - j) > lim) return -1;
+    *pi = ni; *pj = nj;
+    return 1;
+}
+
+static double getParaDescentD(const PrDisk *dk, const DoublePerlinNoise *para, double factor,
+    int x, int z, int w, int h, int i0, int j0, int maxrad,
+    int maxiter, double alpha, void *data, int (*func)(void*,int,int,double))
+{
+    /// Do a gradient descent on a grid...
+    /// To start with, we will just consider a step size of 1 in one axis:
+    ///   Try going in positive x: if gradient is upwards go to negative x
+    ///   then do the same with z - if all 4 directions go upwards then we have
+    ///   found a minimum, otherwise repeat.
+    /// We can remember and try the direction from the previous cycle first to
+    /// reduce the number of wrong guesses.
+    ///
+    /// We can also use a larger step size than 1, as long as we believe that
+    /// the minimum is not in between. To determine if this is viable, we check
+    /// the step size of 1 first, and then jump if the gradient appears large
+    /// enough in that direction.
+    ///
+    ///TODO:
+    /// The perlin noise can be sampled continuously, so more established
+    /// minima algorithms can also be considered...
+
+    int dirx = 0, dirz = 0, dira;
+    int k, i, j;
+    double v, vd, va;
+    v = factor * pr_sample(para, x+i0, z+j0);
+    if (func)
+    {
+        if (func(data, x+i0, z+j0, factor < 0 ? -v : v))
+            return nan("");
+    }
+
+    i = i0; j = j0;
+    for (k = 0; k < maxiter; k++)
+    {
+        if (dirx == 0) dirx = +1;
+        if (PRD_IN(i+dirx, j))
+            vd = factor * pr_sample(para, x+i+dirx, z+j);
+        else vd = v;
+        if (vd >= v)
+        {
+            dirx *= -1;
+            if (PRD_IN(i+dirx, j))
+                vd = factor * pr_sample(para, x+i+dirx, z+j);
+            else vd = v;
+            if (vd >= v)
+                dirx = 0;
+        }
+        if (dirx)
+        {
+            dira = (int)(dirx * alpha * (v - vd));
+            if (abs(dira) > 2 && PRD_IN(i+dira, j))
+            {   // try jumping by more than 1
+                va = factor * pr_sample(para, x+i+dira, z+j);
+                if (va < vd)
+                {
+                    i += dira;
+                    v = va;
+                    goto L_x_end;
+                }
+            }
+            v = vd;
+            i += dirx;
+        L_x_end:
+            if (func)
+            {
+                if (func(data, x+i, z+j, factor < 0 ? -v : v))
+                    return nan("");
+            }
+        }
+
+        if (dirz == 0) dirz = +1;
+        if (PRD_IN(i, j+dirz))
+            vd = factor * pr_sample(para, x+i, z+j+dirz);
+        else vd = v;
+        if (vd >= v)
+        {
+            dirz *= -1;
+            if (PRD_IN(i, j+dirz))
+                vd = factor * pr_sample(para, x+i, z+j+dirz);
+            else vd = v;
+            if (vd >= v)
+                dirz = 0;
+        }
+        if (dirz)
+        {
+            dira = (int)(dirz * alpha * (v - vd));
+            if (abs(dira) > 2 && PRD_IN(i, j+dira))
+            {   // try jumping by more than 1
+                va = factor * pr_sample(para, x+i, z+j+dira);
+                if (va < vd)
+                {
+                    j += dira;
+                    v = va;
+                    goto L_z_end;
+                }
+            }
+            j += dirz;
+            v = vd;
+        L_z_end:
+            if (func)
+            {
+                if (func(data, x+i, z+j, factor < 0 ? -v : v))
+                    return nan("");
+            }
+        }
+        if (dirx == 0 && dirz == 0)
+        {   // this is very likely a fix point
+            // but there could be a minimum along a diagonal path in rare cases
+            int c;
+            for (c = 0; c < 4; c++)
+            {
+                dirx = (c & 1) ? -1 : +1;
+                dirz = (c & 2) ? -1 : +1;
+                if (!PRD_IN(i+dirx, j+dirz))
+                    continue;
+                vd = factor * pr_sample(para, x+i+dirx, z+j+dirz);
+                if (vd < v)
+                {
+                    v = vd;
+                    i += dirx;
+                    j += dirz;
+                    break;
+                }
+            }
+            if (c >= 4)
+                break;
+        }
+        if (abs(i - i0) > maxrad || abs(j - j0) > maxrad)
+            break; // we have gone too far from the origin
+    }
+
+    return v;
+}
+
+
+int getParaRangeDisk(const DoublePerlinNoise *para, double *pmin, double *pmax,
+    int x, int z, int w, int h, int at_x, int at_z, int64_t rmax_sq,
+    void *data, int (*func)(void*,int,int,double))
+{
+    PrDisk dk_, *dk = &dk_;
+    dk->x = x; dk->z = z; dk->w = w; dk->h = h;
+    dk->ax = at_x; dk->az = at_z; dk->r2 = rmax_sq;
+    dk->cx = at_x >> 2; dk->cz = at_z >> 2;
+    int si, sj, sn;
+    const double beta = 1.5;
+    const double factor = 10000;
+    const double perlin_grad = 2.0 * 1.875; // max perlin noise gradient
+    double v, lmin, lmax, dr, vdif, small_regime;
+    char *skip = NULL;
+    int i, j, step, ii, jj, ww, hh, skipsiz;
+    int maxrad, maxiter;
+    int err = 1;
+
+    if (pmin) *pmin = DBL_MAX;
+    if (pmax) *pmax = -DBL_MAX;
+
+    lmin = DBL_MAX, lmax = 0;
+    for (i = 0; i < para->octA.octcnt; i++)
+    {
+        double lac = para->octA.octaves[i].lacunarity;
+        if (lac < lmin) lmin = lac;
+        if (lac > lmax) lmax = lac;
+    }
+
+    // Sort out the small area cases where we are less likely to improve upon
+    // checking all positions.
+    small_regime = 1e3 * sqrt(lmax);
+    if (w*h < small_regime)
+    {
+        for (j = 0; j < h; j++)
+        {
+            for (i = 0; i < w; i++)
+            {
+                if (!PRD_IN(i, j)) continue;
+                v = factor * sampleDoublePerlin(para, x+i, 0, z+j);
+                if (func)
+                {
+                    err = func(data, x+i, z+j, v);
+                    if (err)
+                        return err;
+                }
+                if (pmin && v < *pmin) *pmin = v;
+                if (pmax && v > *pmax) *pmax = v;
+            }
+        }
+        return 0;
+    }
+
+    pr_begin(para);   // SSA (p93): memo of the samples of this call
+
+    // Edge of the disk: every cell with a neighbour (8) outside the disk is
+    // sampled. A descent cannot slide along a curved edge, so an extreme on
+    // the edge is taken here exactly; every other extreme is a local extreme
+    // of the noise, found by the descents as in the rectangle.
+    {
+        int *sp = (int*) malloc(4 * (size_t)(h + 2) * sizeof(int));
+        if (!sp) goto L_end;
+        int *sa = sp, *sb = sp + (h + 2), *sok = sp + 2 * (h + 2);
+        for (j = -1; j <= h; j++)
+            sok[j+1] = prd_span(dk, j, &sa[j+1], &sb[j+1]);
+        for (j = 0; j < h; j++)
+        {
+            if (!sok[j+1]) continue;
+            int ilo = INT_MAX, ihi = INT_MIN;   // interior cells of row j
+            if (sok[j] && sok[j+2])
+            {
+                ilo = sa[j+1]; ihi = sb[j+1];
+                if (sa[j] > ilo) ilo = sa[j];
+                if (sa[j+2] > ilo) ilo = sa[j+2];
+                if (sb[j] < ihi) ihi = sb[j];
+                if (sb[j+2] < ihi) ihi = sb[j+2];
+                ilo++; ihi--;
+            }
+            for (i = sa[j+1]; i <= sb[j+1]; i++)
+            {
+                if (i >= ilo && i <= ihi)
+                {
+                    i = ihi;
+                    continue;
+                }
+                v = factor * pr_sample(para, x+i, z+j);
+                if (func)
+                {
+                    int e = func(data, x+i, z+j, v);
+                    if (e)
+                    {
+                        free(sp);
+                        err = e;
+                        goto L_end;
+                    }
+                }
+                if (pmin && v < *pmin) *pmin = v;
+                if (pmax && v > *pmax) *pmax = v;
+            }
+        }
+        free(sp);
+    }
+
+    // Start with the largest noise period to get some bounds for pmin, pmax
+    step = (int) (0.5 / lmin - FLT_EPSILON) + 1;
+
+    dr = lmax / lmin * beta;
+    for (j = 0; j < h; j += step)
+    {
+        for (i = 0; i < w; i += step)
+        {
+            si = i; sj = j;
+            if (prd_snap(dk, &si, &sj, step) < 0) continue;
+            if (pmin)
+            {
+                v = getParaDescentD(dk, para, +factor, x, z, w, h, si, sj,
+                    step, step, dr, data, func);
+                if (v != v) goto L_end;
+                if (v < *pmin) *pmin = v;
+            }
+            if (pmax)
+            {
+                v = -getParaDescentD(dk, para, -factor, x, z, w, h, si, sj,
+                    step, step, dr, data, func);
+                if (v != v) goto L_end;
+                if (v > *pmax) *pmax = v;
+            }
+        }
+    }
+
+    //(*(double*)data) = -1e9+1; // testing
+
+    step = (int) (1.0 / (perlin_grad * lmax + FLT_EPSILON)) + 1;
+
+    /// We can determine the maximum contribution we expect from all noise
+    /// periods for a distance of step. If this does not account for the
+    /// necessary difference, we can skip that point.
+    vdif = 0;
+    for (i = 0; i < para->octA.octcnt; i++)
+    {
+        const PerlinNoise *p = para->octA.octaves + i;
+        double contrib = step * p->lacunarity * 1.0;
+        if (contrib > 1.0) contrib = 1;
+        vdif += contrib * p->amplitude;
+    }
+    for (i = 0; i < para->octB.octcnt; i++)
+    {
+        const double lac_factB = 337.0 / 331.0;
+        const PerlinNoise *p = para->octB.octaves + i;
+        double contrib = step * p->lacunarity * lac_factB;
+        if (contrib > 1.0) contrib = 1;
+        vdif += contrib * p->amplitude;
+    }
+    vdif = fabs(factor * vdif * para->amplitude);
+    //printf("%g %g %g\n", para->amplitude, 1./lmin, 1./lmax);
+    //printf("first pass: [%g %g] diff=%g step:%d\n", *pmin, *pmax, vdif, step);
+
+    maxrad = step;
+    maxiter = step*2;
+    ww = (w+step-1) / step;
+    hh = (h+step-1) / step;
+    skipsiz = (ww+1) * (hh+1) * sizeof(*skip);
+    skip = (char*) malloc(skipsiz);
+
+    if (pmin)
+    {   // look for minima
+        memset(skip, 0, skipsiz);
+
+        for (jj = 0; jj <= hh; jj++)
+        {
+            j = jj * step; if (j >= h) j = h-1;
+            for (ii = 0; ii <= ww; ii++)
+            {
+                i = ii * step; if (i >= w) i = w-1;
+                if (skip[jj*ww+ii]) continue;
+                si = i; sj = j;
+                sn = prd_snap(dk, &si, &sj, step);
+                if (sn < 0) continue;
+
+                v = factor * pr_sample(para, x+si, z+sj);
+                if (func)
+                {
+                    int e = func(data, x+si, z+sj, v);
+                    if (e)
+                    {
+                        err = e;
+                        goto L_end;
+                    }
+                }
+                // not looking for maxima yet, but update the bounds anyway
+                if (pmax && v > *pmax) *pmax = v;
+
+                dr = beta * (v - *pmin) / vdif;
+                if (dr > 1.0)
+                {   // difference is too large -> mark visinity to be skipped
+                    int a, b, r = (int) dr - (sn > 0);
+                    for (b = 0; b < r; b++)
+                    {
+                        if (b+jj < 0 || b+jj >= hh) continue;
+                        for (a = -r+1; a < r; a++)
+                        {
+                            if (a+ii < 0 || a+ii >= ww) continue;
+                            skip[(b+jj)*ww + (a+ii)] = 1;
+                        }
+                    }
+                    continue;
+                }
+                v = getParaDescentD(dk, para, +factor, x, z, w, h, si, sj,
+                    maxrad, maxiter, dr, data, func);
+                if (v != v) goto L_end;
+                if (v < *pmin) *pmin = v;
+            }
+        }
+    }
+
+    if (pmax)
+    {   // look for maxima
+        memset(skip, 0, skipsiz);
+
+        for (jj = 0; jj <= hh; jj++)
+        {
+            j = jj * step; if (j >= h) j = h-1;
+            for (ii = 0; ii <= ww; ii++)
+            {
+                i = ii * step; if (i >= w) i = w-1;
+                if (skip[jj*ww+ii]) continue;
+                si = i; sj = j;
+                sn = prd_snap(dk, &si, &sj, step);
+                if (sn < 0) continue;
+
+                v = -factor * pr_sample(para, x+si, z+sj);
+                if (func)
+                {
+                    int e = func(data, x+si, z+sj, -v);
+                    if (e)
+                    {
+                        err = e;
+                        goto L_end;
+                    }
+                }
+
+                dr = beta * (v + *pmax) / vdif;
+                if (dr > 1.0)
+                {   // difference too large -> mark visinity to be skipped
+                    int a, b, r = (int) dr - (sn > 0);
+                    for (b = 0; b < r; b++)
+                    {
+                        if (b+jj < 0 || b+jj >= hh) continue;
+                        for (a = -r+1; a < r; a++)
+                        {
+                            if (a+ii < 0 || a+ii >= ww) continue;
+                            skip[(b+jj)*ww + (a+ii)] = 1;
+                        }
+                    }
+                    continue;
+                }
+                v = -getParaDescentD(dk, para, -factor, x, z, w, h, si, sj,
+                    maxrad, maxiter, dr, data, func);
+                if (v != v) goto L_end;
+                if (v > *pmax) *pmax = v;
+            }
+        }
+    }
+
+    err = 0;
+L_end:
+    pr_end();
+    if (skip)
+        free(skip);
+    return err;
+}
+
+#undef PRD_IN
+
 #define IMIN INT_MIN
 #define IMAX INT_MAX
 static const int g_biome_para_range_18[][13] = {

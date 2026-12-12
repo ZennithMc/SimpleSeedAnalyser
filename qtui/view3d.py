@@ -305,31 +305,49 @@ class View3DWindow(QWidget):
         self.radius = int(radius)
         self.version = version
         self._pack_setting = opts["shader_pack"]
-        self.gl = View3DGL(self, pack_path=pack_path(opts["shader_pack"]))
+        # (12/12) the 3D image is a window of its own (QOpenGLWindow) in a container: drawn straight to the screen
+        # (12/12) Unlimited: no VSync at all (no limit, even beyond the screen's rate)
+        _vs = bool(opts["vsync"]) and int(opts["max_fps"]) > 0
+        self.gl = View3DGL(self, pack_path=pack_path(opts["shader_pack"]), vsync=_vs)
+        self.gl_box = QWidget.createWindowContainer(self.gl, self)
+        self.gl_box.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.gl.box = self.gl_box
+        if self.gl.pack_path:                    # (12/12) the user's options of that pack
+            self.gl.pack_opts = vo.pack_opts_get(vo.pack_name(self.gl.pack_path))
         vo.apply_gl(self.gl, opts)
-        self._vsync_window(bool(opts["vsync"]))
+        self._vsync_window(_vs)
+        self._vsync_on = self.gl.vsync = _vs
         self.stream = bool(opts["stream"])
         self._gen = 0                 # (26/11) bumped when the view is generated again: late results dropped
         self._opts_dlg = None
         self.lod = int(lod)
-        self.far_lod = min(int(far_lod), self.lod) if far_lod is not None else min(768, self.lod)
+        self.far_lod = int(far_lod) if far_lod is not None else 768
+        if self.lod > 0:                    # (11/12) horizon Off: the distant terrain keeps its own distance
+            self.far_lod = min(self.far_lod, self.lod)
         self.lod_levels = vo.far_levels(opts)         # blocks: cells of 1 / 2 / 4 blocks up to there, then 8
         self.far_quality = int(opts["far_quality"])
-        self.gl.far = float(max(self.lod, self.radius * 16))
+        self.gl.far = float(max(self.lod, self.far_lod, self.radius * 16))
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
-        lay.addWidget(self.gl, 1)
+        lay.addWidget(self.gl_box, 1)
         # (27/11) no bar: everything is in Settings (Esc). Overlays (qtui/view3d_hud): the status card (fps, speed,
         # generation) top left, the position card (seed, version, coordinates, biome, noises) top right, hints at
         # the bottom, Enter: what to copy (/tp…)
         from qtui import view3d_hud as hud
-        self.status = hud.StatusCard(self.gl)
+        # (12/12) the cards drawn by the 3D window over its image (their parent is never on screen)
+        self.hud_host = hud.HudHost()
+        self.hud_host.resize(1280, 760)
+        self.status = hud.StatusCard(self.hud_host)
         self.status.move(14, 14)
-        self.info = hud.InfoCard(self.gl, self.seed, self.version or "26.2", self.large)
-        self.hint = hud.HintChip(self.gl)
-        self.toast = hud.Toast(self.gl)
-        self.copy_panel = hud.CopyPanel(self.gl)
+        self.info = hud.InfoCard(self.hud_host, self.seed, self.version or "26.2", self.large)
+        self.hint = hud.HintChip(self.hud_host)
+        self.toast = hud.Toast(self.hud_host)
+        for c in (self.status, self.info, self.hint, self.toast):
+            self.hud_host.track(c)
+        self.gl.hud_host = self.hud_host
+        self.copy_panel = hud.CopyPanel(self)
+        self.copy_panel.as_window(self.gl_box)
         self.copy_panel.copied.connect(lambda lab, txt: self.toast.show_text(f"Copied  ·  {txt}"))
         self.copy_panel.closed.connect(self._copy_closed)
         self.copy_panel.goto.connect(self._goto)
@@ -354,7 +372,12 @@ class View3DWindow(QWidget):
             sc = QShortcut(QKeySequence(k), self, self._copy_open)
             sc.setAutoRepeat(False)
         QShortcut(QKeySequence(Qt.Key.Key_F2), self, self._screenshot)
-        QShortcut(QKeySequence(Qt.Key.Key_F3), self, self._toggle_hud)
+        sc = QShortcut(QKeySequence(Qt.Key.Key_F3), self, self._toggle_hud)
+        sc.setAutoRepeat(False)                   # (12/12) F3 held: one step (then F4 for every detail)
+        sc = QShortcut(QKeySequence(Qt.Key.Key_F4), self, self._toggle_full)   # (12/12) F3 + F4: every detail
+        sc.setAutoRepeat(False)
+        self._f3_prev = None
+        self._f3_full = False
         self._want_full = bool(opts["fullscreen"])
         self._speed_save = QTimer(self)
         self._speed_save.setSingleShot(True)
@@ -371,6 +394,35 @@ class View3DWindow(QWidget):
         self._done = {}
         self._jobs = []
         self._terrain = {}          # (cx, cz) → encoded bare terrain (world3d_jobs.encode_terrain)
+        # (11/12) the caves' dark faces: kept here (near the camera) until it goes underground, then on the GPU;
+        # made again by "cave" jobs where they were not kept
+        self._deep = {}             # (cx, cz) → (solid, water) not on the GPU yet
+        self._deep_lock = _threading.Lock()
+        self._cave_up = set()       # 4 x 4 groups whose dark faces are on the GPU
+        self._tops = {}             # (cx, cz) → the ground's height per column (world3d_mesh.column_tops)
+        self._under = False
+        # (11/12) the groups already made stay in memory (most recently left kept, up to a share of the RAM): coming
+        # back draws them again at once instead of generating them again
+        import collections
+        self._gcache = collections.OrderedDict()   # (gx, gz) → (solid, order, water, caps, chunks, tops, bytes)
+        self._gcache_bytes = 0
+        try:
+            from qtui.memory import view3d_budget_mb      # (12/12) Settings › Performance › Memory for the 3D view
+            self._gcache_max = int(view3d_budget_mb()) << 20
+        except Exception:
+            self._gcache_max = 1 << 30
+        # (11/12) the drawing thread gets Python's hand back every 1 ms (5 ms by default) while the results of the
+        # generation are taken in another thread: fewer hitches when flying
+        import sys
+        self._switch0 = sys.getswitchinterval()
+        sys.setswitchinterval(0.001)
+        # (11/12) what exists now is never scanned again by the full garbage collections (SSA runs one every
+        # ~60 s in the drawing thread: a long hitch with a big memory) — only what is made from now on
+        try:
+            import gc
+            gc.freeze()
+        except Exception:
+            pass
         self._models = None
         self._tints = None
         self._t0 = time.time()
@@ -449,6 +501,14 @@ class View3DWindow(QWidget):
             self._cam_off = (self.x0 - float(self.gl.cam[0]), self.z0 - float(self.gl.cam[2]))
         except Exception:
             pass
+
+    def apply_pack_options(self, opts):
+        """(12/12) the shader pack's own options (Settings → Shaders): its programs made again in this window, the
+        world kept. → "" or what went wrong."""
+        err = self.gl.reload_pack(opts)
+        if not err:
+            self.toast.show_text("Shader options applied")
+        return err
 
     def reopen(self):
         """(27/11) the same view in a new window (a shader pack needs a new OpenGL context)."""
@@ -594,6 +654,9 @@ class View3DWindow(QWidget):
             self._det_parts = {}          # (04/12) the first region's quarters already drawn, per 4 x 4 group
             self._merged, self._member_of, self._group_got = {}, {}, {}
             self._ter_done, self._ter_sent = set(), set()
+            self._cave_up = set()                      # (11/12) gone with the GPU's chunks (gl.reset)
+            with self._deep_lock:
+                self._deep.clear()
         R = self.region
         regs = []
         rx0, rz0 = (cx0 - r) // R, (cz0 - r) // R
@@ -605,7 +668,8 @@ class View3DWindow(QWidget):
         regs.sort()
         lods = []
         T = 128
-        for tx in range((self.x0 - self.lod) // T, (self.x0 + self.lod) // T + 1):
+        # (11/12) horizon Off (0): no coarse tiles at all (the range below still held the tiles around)
+        for tx in range((self.x0 - self.lod) // T, (self.x0 + self.lod) // T + 1) if self.lod > 0 else ():
             for tz in range((self.z0 - self.lod) // T, (self.z0 + self.lod) // T + 1):
                 d = math.hypot((tx + 0.5) * T - self.x0, (tz + 0.5) * T - self.z0)
                 if d <= self.lod + T:
@@ -617,7 +681,7 @@ class View3DWindow(QWidget):
         fars = []
         det = (cx0 - r, cz0 - r, cx0 + r, cz0 + r)          # chunks of the detailed area
         L = self.far_lod
-        for rx in range((self.x0 - L) // (FR * 16), (self.x0 + L) // (FR * 16) + 1):
+        for rx in range((self.x0 - L) // (FR * 16), (self.x0 + L) // (FR * 16) + 1) if L > 0 else ():
             for rz in range((self.z0 - L) // (FR * 16), (self.z0 + L) // (FR * 16) + 1):
                 if rx * FR >= det[0] and rz * FR >= det[1] and rx * FR + FR - 1 <= det[2] and rz * FR + FR - 1 <= det[3]:
                     continue                                  # all detailed
@@ -647,6 +711,15 @@ class View3DWindow(QWidget):
                 self._group_exp.setdefault(gk, set()).add(("lod", tx, tz))
         have = self._have
         regs = [e for e in regs if ("deco", e[1], e[2]) not in have]
+        # (11/12) regions whose groups are all in memory: drawn again from there (the mesh thread), not generated
+        keep_regs = []
+        for e in regs:
+            if self._mesh_pool is not None and self._cached_region(e[1], e[2]):
+                self._have.add(("deco", e[1], e[2]))
+                self._mesh_submit(self._from_cache, e[1], e[2], self._gen)
+            else:
+                keep_regs.append(e)
+        regs = keep_regs
         fars = [e for e in fars if ("far", e[1], e[2]) not in have]
         lods = [e for e in lods if ("lod", e[1], e[2]) not in have and ("lod", e[1], e[2]) not in self._member_of]
         # nearest first: each region's bare terrain (+2 chunks around) first, in blocks of 4 x 4 chunks made once
@@ -794,7 +867,8 @@ class View3DWindow(QWidget):
         keep_lod = self.lod + 320
         for key in list(self.gl.chunks):
             k0 = key[0]
-            if k0 == "det" and far_of((key[1] * G // R) * R * 16, (key[2] * G // R) * R * 16, R * 16) > keep_det:
+            if k0 in ("det", "cap") and far_of((key[1] * G // R) * R * 16, (key[2] * G // R) * R * 16,
+                                                R * 16) > keep_det:
                 self.gl.remove_chunk(key)
             elif k0 == "far" and far_of(key[1] * FR * 16, key[2] * FR * 16, FR * 16) > keep_far:
                 self.gl.remove_chunk(key)
@@ -860,7 +934,8 @@ class View3DWindow(QWidget):
                 ter = {(cx, cz): self._terrain[(cx, cz)] for cx in range(c0x - 2, c0x + S + 2)
                        for cz in range(c0z - 2, c0z + S + 2) if (cx, cz) in self._terrain}
                 fut = self._pool.submit(wj.timed, wj.region_job, self.seed, self.mc, self.large, c0x, c0z,
-                                        S, True, True, ter, False, origin=(self.x0 >> 4, self.z0 >> 4))
+                                        S, True, True, ter, False, origin=(self.x0 >> 4, self.z0 >> 4),
+                                        prep=self._prep(kind))
             elif kind == "far":
                 R = self.FAR_REGION
                 c0x, c0z = rx * R, rz * R
@@ -876,7 +951,9 @@ class View3DWindow(QWidget):
                 ter = {(cx, cz): self._terrain[(cx, cz)] for cx in range(c0x - 2, c0x + R + 2)
                        for cz in range(c0z - 2, c0z + R + 2) if (cx, cz) in self._terrain}
                 fut = self._pool.submit(wj.timed, wj.region_job, self.seed, self.mc, self.large, c0x, c0z,
-                                        R, kind == "deco", True, ter, True, origin=(self.x0 >> 4, self.z0 >> 4))
+                                        R, kind in ("deco", "cave"), True, ter, True,
+                                        origin=(self.x0 >> 4, self.z0 >> 4),
+                                        prep=self._prep(kind) if kind in ("deco", "cave") else None)
             self._futures[fut] = (kind, rx, rz)
             self._sub_t[fut] = time.time()
             if kind in ("deco", "dq") and self._is_centre(kind, rx, rz):
@@ -909,6 +986,9 @@ class View3DWindow(QWidget):
                 self._ter_done.add((rx, rz))
                 self._centre_ter()
                 continue
+            if "groups" in res:                 # (11/12) prepared in the worker: the textures to map, then drawn
+                self._mesh_submit(self._take_groups, res, kind, rx, rz, self._gen)
+                continue
             if "meshes" in res:                 # meshed in the worker: only the texture layers to map
                 self._mesh_submit(self._take_meshes, res, kind, rx, rz, self._gen)
                 continue
@@ -920,6 +1000,7 @@ class View3DWindow(QWidget):
                 continue                       # the decorated version came first
             self._mesh_submit(self._mesh_region, res, dec, rx, rz, self._gen)
         self._stream_tick()
+        self._cave_tick()
         self._submit()
         self._report_times()
         n_dec = sum(1 for v in self._done.values() if v)
@@ -1138,6 +1219,8 @@ class View3DWindow(QWidget):
             return
         if (kind, rx, rz) not in self._have:
             return                              # (27/11) left behind while it was made (the camera went on)
+        if kind == "cave":
+            self._have.discard((kind, rx, rz))  # (11/12) taken: asked again later if its faces are let go
         try:
             # (04/12) only the layers this result uses: a worker sends every texture it ever met (refs), and a
             # 3D view opened again on kept workers got hundreds of them to load at once (4 s of waiting)
@@ -1193,6 +1276,8 @@ class View3DWindow(QWidget):
                     self._far_loaded[(rx, rz)] = self._far_sub.get((rx, rz), 8)
                 else:
                     det[key] = (solid, water)
+            if kind == "cave":
+                return                          # (11/12) cave jobs come prepared (_take_groups)
             # (27/11) the detailed chunks by 4 x 4 in one draw each (a region comes whole)
             G = self.DET_GROUP
             groups = {}
@@ -1228,7 +1313,316 @@ class View3DWindow(QWidget):
             import traceback
             traceback.print_exc()
 
+    def _prep(self, kind):
+        """(11/12) what the workers prepare: (camera chunk x, z, keep) — the caves' faces only within keep chunks
+        of the camera (all for a cave job, -1)."""
+        ccx, ccz = self._cam_chunk()
+        if kind == "cave":
+            return (ccx, ccz, -1)
+        # (12/12) 4th: the groups made ready to draw by the worker (not with a shader pack: it reads the full vertices)
+        cmp = not (self.gl.pack_path or self.gl.pack_r is not None)
+        return (ccx, ccz, self._cave_r() + self.DET_GROUP if self._under else self.DEEP_KEEP, cmp)
+
+    def _take_groups(self, res, kind, rx, rz, gen=None):
+        """(11/12, mesh thread) a detailed region prepared by its worker (world3d_mesh.prepare_groups): the texture
+        layers mapped, the groups drawn (their opaque faces first) with their caves' caps, kept in memory; the caves'
+        faces kept for when the camera goes underground; the ground's heights noted."""
+        from world3d_mesh import NO_LAYER, merge_parts
+        if gen is not None and gen != self._gen:
+            return
+        if (kind, rx, rz) not in self._have:
+            return                              # left behind while it was made (the camera went on)
+        if kind == "cave":
+            self._have.discard((kind, rx, rz))  # taken: asked again later if its faces are let go
+        try:
+            refs = res["refs"]
+            # the caves' faces kept as they came (their textures mapped when they are shown: _upload_cave)
+            with self._deep_lock:
+                for k, (ds, dw) in res["deep"].items():
+                    self._deep[k] = (ds, dw, refs)
+            if kind == "cave":
+                return
+            used = res.get("used")
+            arrays = [a for grp in res["groups"].values() for a in grp[:3]]
+            if used is None:
+                used = set()
+                for v in arrays:
+                    if len(v):
+                        used.update(np.unique(v["layer"]).tolist())
+                        l2 = v["layer2"]
+                        used.update(np.unique(l2[l2 != NO_LAYER]).tolist())
+            lut = self._lut(refs, used)
+            for v in arrays:
+                self._map_layers(v, lut)
+            self._tops.update(res["tops"])
+            G = self.DET_GROUP
+            groups = res["groups"]
+            if kind == "dq":
+                # a quarter of the first region: drawn with the quarters already there, unless the whole region
+                # came first
+                if self._done.get(self._quarter[1]):
+                    return
+                r = getattr(self, "_t_report", None)
+                if r is not None and "t_centre" not in r and self._quarter[1] == r["centre"]:
+                    r["t_centre"] = time.time()
+                merged = {}
+                for g, grp in groups.items():
+                    parts = self._det_parts.setdefault(g, {})
+                    parts[(rx, rz)] = grp
+                    ps = list(parts.values())
+                    # (12/12) the quarters' faces ordered again together (here)
+                    merged[g] = tuple(merge_parts([(0.0, 0.0, p[i]) for p in ps]) for i in range(3)) + \
+                        ([k for p in ps for k in p[3]], None)
+                groups = merged
+            else:
+                for g in groups:
+                    self._det_parts.pop(g, None)
+            for (gx, gz), grp in groups.items():
+                if gen is not None and gen != self._gen:
+                    return
+                solid, water, caps, mem = grp[:4]
+                order = grp[4] if len(grp) > 4 else None     # (12/12) ordered (and compact) by the worker
+                if order is None and len(solid):
+                    solid, order = self.gl._order_faces(solid)
+                self._show_group(gx, gz, solid, order, water, caps, mem)
+                if kind == "deco" and len(mem) == G * G:
+                    self._cache_put((gx, gz), solid, order, water, caps, mem,
+                                    [res["tops"][k] for k in mem if k in res["tops"]])
+            if kind == "deco":
+                self._done[(rx, rz)] = True
+        except Exception:
+            import traceback
+            traceback.print_exc()
+
+    def _lut(self, refs, used):
+        """(11/12) a worker's texture indices → this view's layers (only those used: a worker knows every texture it
+        ever met; known ones from a cache)."""
+        nl = len(refs)
+        known = self.__dict__.setdefault("_ref_layer", {})
+        lut = np.zeros(nl + 1, np.uint16)
+        for i in used:
+            if 0 <= i < nl:
+                r = refs[i]
+                j = known.get(r)
+                if j is None:
+                    j = known[r] = self._models.layer(r)
+                lut[i] = j
+        return lut
+
+    @staticmethod
+    def _map_layers(v, lut):
+        from world3d_mesh import NO_LAYER
+        if len(v):
+            nl = len(lut) - 1
+            v["layer"] = lut[np.minimum(v["layer"], nl)]
+            l2 = v["layer2"]
+            m = l2 != NO_LAYER
+            l2[m] = lut[np.minimum(l2[m], nl)]
+
+    def _upload_cave(self, gx, gz, got, gen=None):
+        """(mesh thread) a group's caves: their textures mapped, merged, on the GPU (drawn underground only)."""
+        from world3d_mesh import NO_LAYER, merge_parts
+        if gen is not None and gen != self._gen:
+            return
+        G = self.DET_GROUP
+        parts_s, parts_w = [], []
+        for (cx, cz), (ds, dw, refs) in got.items():
+            if not (len(ds) or len(dw)):
+                continue
+            used = set()
+            for v in (ds, dw):
+                if len(v):
+                    used.update(np.unique(v["layer"]).tolist())
+                    l2 = v["layer2"]
+                    used.update(np.unique(l2[l2 != NO_LAYER]).tolist())
+            lut = self._lut(refs, used)
+            self._map_layers(ds, lut)                 # (theirs alone: taken out of self._deep)
+            self._map_layers(dw, lut)
+            off = ((cx - gx * G) * 16.0, (cz - gz * G) * 16.0)
+            parts_s.append(off + (ds,))
+            parts_w.append(off + (dw,))
+        if (gx, gz) not in self._cave_up:
+            return                                  # let go meanwhile
+        if parts_s:
+            solid, water = merge_parts(parts_s), merge_parts(parts_w)
+            self.gl.add_chunk(("cave", gx, gz), (gx * G * 16.0, 0.0, gz * G * 16.0), solid, water,
+                              size=G * 16, mask=False, deep=True)
+
+    def _show_group(self, gx, gz, solid, order, water, caps, mem):
+        G = self.DET_GROUP
+        org = (gx * G * 16.0, 0.0, gz * G * 16.0)
+        marks = True if len(mem) == G * G else [((cx * 16, 0, cz * 16), 16, 0) for (cx, cz) in mem]
+        self.gl.add_chunk(("det", gx, gz), org, solid, water, size=G * 16, mask=marks, order=order)
+        if len(caps):
+            self.gl.add_chunk(("cap", gx, gz), org, caps, caps[:0], size=G * 16, mask=False, cap=True)
+        else:
+            self.gl.remove_chunk(("cap", gx, gz))
+
+    def set_cache_budget(self, nbytes):
+        """(12/12) the setting changed while the view is open: the kept places beyond it let go now."""
+        with self._deep_lock:
+            self._gcache_max = int(nbytes)
+            while self._gcache_bytes > self._gcache_max and len(self._gcache) > 1:
+                _, v = self._gcache.popitem(last=False)
+                self._gcache_bytes -= v[6]
+
+    def _cache_put(self, g, solid, order, water, caps, mem, tops):
+        """(11/12) a group kept in memory (the least recently left ones let go beyond the budget)."""
+        nb = solid.nbytes + water.nbytes + caps.nbytes + 1024 * len(tops)
+        with self._deep_lock:
+            old = self._gcache.pop(g, None)
+            if old is not None:
+                self._gcache_bytes -= old[6]
+            self._gcache[g] = (solid, order, water, caps, list(mem), list(zip(mem, tops)), nb)
+            self._gcache_bytes += nb
+            while self._gcache_bytes > self._gcache_max and len(self._gcache) > 1:
+                _, v = self._gcache.popitem(last=False)
+                self._gcache_bytes -= v[6]
+
+    def _region_groups(self, rx, rz):
+        G, R = self.DET_GROUP, self.region
+        n = max(1, R // G)
+        return [(rx * n + i, rz * n + j) for i in range(n) for j in range(n)]
+
+    def _cached_region(self, rx, rz):
+        with self._deep_lock:
+            return all(g in self._gcache for g in self._region_groups(rx, rz))
+
+    def _from_cache(self, rx, rz, gen=None):
+        """(mesh thread) a region drawn again from memory (its caves made again if the camera goes underground)."""
+        if gen is not None and gen != self._gen:
+            return
+        if ("deco", rx, rz) not in self._have:
+            return
+        got = []
+        with self._deep_lock:
+            for g in self._region_groups(rx, rz):
+                e = self._gcache.get(g)
+                if e is None:
+                    break
+                self._gcache.move_to_end(g)
+                got.append((g, e))
+        if len(got) < len(self._region_groups(rx, rz)):
+            self._have.discard(("deco", rx, rz))     # let go meanwhile: generated again
+            return
+        for (gx, gz), (solid, order, water, caps, mem, tops, _nb) in got:
+            self._tops.update(dict(tops))
+            self._show_group(gx, gz, solid, order, water, caps, mem)
+        self._done[(rx, rz)] = True
+
     DET_GROUP = 4               # detailed chunks merged by 4 x 4
+
+    # ── (11/12) the caves: their dark faces with the camera underground only ─────────────────────────────────
+    DEEP_KEEP = 4               # chunks around the camera whose dark faces are kept when it is above the ground
+    CAVE_R = 8                  # chunks around the camera whose caves are shown underground (≤ the render distance)
+
+    def _cave_r(self):
+        return max(1, min(self.CAVE_R, self.radius))
+
+    def _cam_chunk(self):
+        return int(math.floor(self.gl.cam[0])) >> 4, int(math.floor(self.gl.cam[2])) >> 4
+
+    def _surface_near(self, x, z, r=6):
+        """The highest ground within r blocks of (x, z), from the lit faces (None: not known)."""
+        best = None
+        for cx in range((x - r) >> 4, ((x + r) >> 4) + 1):
+            for cz in range((z - r) >> 4, ((z + r) >> 4) + 1):
+                t = self._tops.get((cx, cz))
+                if t is None:
+                    continue
+                x0, x1 = max(0, x - r - cx * 16), min(15, x + r - cx * 16)
+                z0, z1 = max(0, z - r - cz * 16), min(15, z + r - cz * 16)
+                if x0 > x1 or z0 > z1:
+                    continue
+                m = float(t[z0:z1 + 1, x0:x1 + 1].max())
+                if m > -9999.0 and (best is None or m > best):
+                    best = m
+        return best
+
+    def _cave_tick(self):
+        """(main thread, with _poll) underground or not (the camera's eye under the ground of its column, 1 block
+        around, 1 block of margin each way); underground: the caves around shown, nearest first — their dark faces from memory, or
+        made again by "cave" jobs put first in the queue; above the ground: those jobs paused (the generation
+        goes elsewhere), what is far let go."""
+        if self._models is None or not hasattr(self, "_have"):
+            return
+        cam = self.gl.cam
+        x, y, z = int(math.floor(cam[0])), float(cam[1]), int(math.floor(cam[2]))
+        sfc = self._surface_near(x, z, r=1)      # (11/12) its own column (was 6 blocks: near a cliff = "underground")
+        if sfc is None:
+            under = False
+        elif self._under:
+            under = y < sfc + 1.0
+        else:
+            under = y < sfc - 1.0
+        self._under = self.gl.underground = under
+        ccx, ccz = x >> 4, z >> 4
+        G, R = self.DET_GROUP, self.region
+        cr = self._cave_r()
+
+        def gdist(gx, gz):                          # chunks from the camera's to the group's nearest chunk
+            dx = max(gx * G - ccx, 0, ccx - (gx * G + G - 1))
+            dz = max(gz * G - ccz, 0, ccz - (gz * G + G - 1))
+            return max(dx, dz)
+        # let go: groups far away or no longer there, kept faces far away
+        for g in list(self._cave_up):
+            if gdist(*g) > cr + 3 or ("det",) + g not in self.gl.chunks:
+                self.gl.remove_chunk(("cave",) + g)
+                self._cave_up.discard(g)
+        keep = cr + G + 2 if under else self.DEEP_KEEP + 2       # (a group shown is up to G - 1 chunks further)
+        with self._deep_lock:
+            for k in [k for k in self._deep if max(abs(k[0] - ccx), abs(k[1] - ccz)) > keep]:
+                del self._deep[k]
+        if len(self._tops) > 4 * (2 * self.radius + 24) ** 2:
+            lim = self.radius + 12
+            for k in [k for k in self._tops if max(abs(k[0] - ccx), abs(k[1] - ccz)) > lim]:
+                del self._tops[k]
+        if not under:
+            # paused: the cave jobs not started go back (made again if the camera goes down again)
+            if any(j[0] == "cave" for j in self._jobs):
+                self._jobs = [j for j in self._jobs if j[0] != "cave"]
+            for fut, job in list(self._futures.items()):
+                if job[0] == "cave" and not fut.running() and fut.cancel():
+                    self._futures.pop(fut, None)
+                    self._sub_t.pop(fut, None)
+                    self._have.discard(job)
+            return
+        # underground: the groups around, nearest first
+        self.gl.cave_shown = set(self._cave_up)
+        want = []
+        for gx in range((ccx - cr) // G, (ccx + cr) // G + 1):
+            for gz in range((ccz - cr) // G, (ccz + cr) // G + 1):
+                g = (gx, gz)
+                if g in self._cave_up or ("det",) + g not in self.gl.chunks or gdist(gx, gz) > cr:
+                    continue
+                want.append((gdist(gx, gz), g))
+        want.sort()
+        sent, need = 0, []
+        for _, (gx, gz) in want:
+            reg = (gx * G // R, gz * G // R)
+            if not self._done.get(reg):
+                continue                            # its detail still on its way (its dark faces come with it)
+            mem = [(gx * G + i, gz * G + j) for i in range(G) for j in range(G)]
+            with self._deep_lock:
+                got = {k: self._deep[k] for k in mem if k in self._deep}
+            if len(got) < len(mem):
+                if reg not in need:
+                    need.append(reg)
+                continue
+            if sent >= 2:
+                continue
+            sent += 1
+            with self._deep_lock:
+                for k in mem:
+                    self._deep.pop(k, None)
+            self._cave_up.add((gx, gz))
+            self.gl.cave_shown = set(self._cave_up)
+            self._mesh_submit(self._upload_cave, gx, gz, got, self._gen)
+        # the regions to make again: first in the queue, nearest first
+        queued = {(j[1], j[2]) for j in self._jobs if j[0] == "cave"}
+        new = [("cave",) + r for r in need if ("cave",) + r not in self._have and r not in queued]
+        if new:
+            self._jobs[:0] = new
     GROUP = {"lod": 4}          # horizon tiles by 4 x 4 once all have come (distant regions alone: they get finer
                                 # as the camera comes closer)
 
@@ -1300,7 +1694,9 @@ class View3DWindow(QWidget):
         self._place_overlays()
 
     def _place_overlays(self):
-        w = self.gl.width()
+        if self.hud_host.size() != self.gl_box.size():
+            self.hud_host.resize(self.gl_box.size())
+        w = self.gl_box.width()
         self.info.adjustSize()
         self.info.move(max(14, w - self.info.width() - 14), 14)
         self.hint.place()
@@ -1389,6 +1785,7 @@ class View3DWindow(QWidget):
     def _copy_closed(self):
         if self._closing or not self.isVisible():
             return
+        self.activateWindow()                     # (12/12) the panel is a window of its own
         self.gl.setFocus()
         if self.gl.mouse_mode == "capture" and not (self._opts_dlg is not None and self._opts_dlg.isVisible()):
             self.gl.capture_mouse()
@@ -1396,6 +1793,154 @@ class View3DWindow(QWidget):
     def _fps(self, v):
         self._fps_v = v
         self._update_status(*self._dec_counts())
+        self._show_details()
+
+    def _show_details(self):
+        """(11/12) F3 (second press): a few figures — the frame's size, the CPU's and the graphics card's times, how
+        steady the frames are. (12/12) F3 + F4: everything in one screenshot, to find what is slow."""
+        g = self.gl
+        if not g.details or self._msg:
+            self.status.set_details("")
+            return
+        st = g.frame_stats
+        # (12/12) the counters read about once a second (a toggle in between shows the last figures)
+        t_now = time.perf_counter()
+        last = getattr(self, "_dbg_last", None)
+        if last is None or t_now - self._dbg_t >= 0.5:
+            el = t_now - getattr(self, "_dbg_t", t_now - 1.0)          # s since the counters were read
+            self._dbg_t = t_now
+            self._dbg_last = last = g.take_cpu() + (max(0.05, el),)
+        cpu, dbg, nfr, el = last
+        w, h, W, H = st.get("size", (0, 0, 0, 0))
+        fsr = ", FSR 1" if g.fsr and g.pack_r is None else ""
+        size = f"{W}×{H}" + (f"  (3D at {w}×{h}{fsr})" if (w, h) != (W, H) else "")
+        gpu = st.get("gpu")
+        gtot = f"{sum(gpu.values()):.1f} ms" if gpu else ("not measured" if getattr(g, "_tmons", ()) is None else "…")
+        # (11/12) how steady the frames are: the time between frames (last second)
+        ts = list(g._frame_ts)
+        now = time.perf_counter()
+        ts = [t for t in ts if now - t <= 1.0]
+        iv = [(b - a) * 1000.0 for a, b in zip(ts, ts[1:])]
+        if iv:
+            srt = sorted(iv)
+            med = srt[len(iv) // 2]
+            avg = sum(iv) / len(iv)
+            hitch = sum(1 for x in iv if x > 2.0 * med)          # (11/12) frames twice as long as usual
+            low = srt[min(len(srt) - 1, int(len(srt) * 0.99))]   # (12/12) the slowest 1 %
+            pace = (f"frames  {avg:.1f} ms on average · slowest {max(iv):.1f} ms · "
+                    f"{hitch} hitch{'es' if hitch != 1 else ''}")
+        else:
+            avg = low = 0.0
+            pace = "frames  …"
+        caves = "caves shown (underground)" if st.get("under") else "caves hidden (above ground)"
+        if not self._f3_full:
+            lines = [f"{size}  ·  CPU {st.get('cpu', 0.0):.1f} ms  ·  GPU {gtot}" + ("  ·  VSync" if g.vsync else ""),
+                     pace,
+                     f"chunks  {len(g.chunks)} on the GPU · {self.radius} of detail  ·  {caves}",
+                     "F3 + F4: all the details"]
+            self.status.set_details("\n".join(lines))
+            return
+        self.status.set_details("\n".join(self._full_details(st, cpu, dbg, nfr, size, gpu, el, avg, low, pace, caves)))
+
+    def _full_details(self, st, cpu, dbg, nfr, size, gpu, nsec, avg, low, pace, caves):
+        """(12/12) F3 + F4: what to send when the 3D view is slow or wrong — one screenshot."""
+        import sys
+        import gc
+        from qtui import view3d_options as vo
+        g = self.gl
+        s = vo.load()
+
+        def m(n):
+            return f"{n / 1e6:.2f} M" if n >= 1e5 else f"{n / 1e3:.0f} k"
+        try:
+            import ssa_paths
+            app = ssa_paths.APP_VERSION
+        except Exception:
+            app = "?"
+        try:
+            import PySide6
+            qt = PySide6.__version__
+        except Exception:
+            qt = "?"
+        gi = getattr(g, "gl_info", {}) or {}
+        lines = [f"SSA {app} · Java {self.version or '?'} · seed {self.seed} · Python {sys.version.split()[0]} · "
+                 f"PySide {qt} · numpy {np.__version__}",
+                 f"GPU  {getattr(g, 'renderer', '') or '?'} · {gi.get('vendor', '?')} · GL {gi.get('version', '?')} · "
+                 f"GLSL {gi.get('glsl', '?')}"]
+        if g.pack_r is not None:
+            path = f"shader pack {g.pack_r.pack.name}"
+        else:
+            path = ("Fast" if g.fast else "Fancy") + f" · shadows {g.shadow_q}" + "".join(
+                f" · {n}" for n, on in (("SSAO", g.ssao), ("SSR", g.ssr), ("bloom", g.bloom), ("FXAA", g.fxaa),
+                                        ("clouds", g.clouds > 0)) if on)
+        lines.append(f"preset {s.get('preset', '?')} · {path} · textures ×{g.aniso} · "
+                     f"{'one draw call (MDI)' if (g._parena if g.pack_r is not None else g._arena) is not None else 'a draw per chunk'}"
+                     + (" · faces by direction" if g.face_cull else ""))
+        lim = "Unlimited" if g.max_fps <= 0 else f"{g.max_fps} fps"
+        lines.append(f"{size} · scale {g.render_scale * 100:.0f} % · ×{g.devicePixelRatioF():g} · screen "
+                     f"{g.refresh_rate():.0f} Hz · limit {lim}" + (" · VSync" if g.vsync else " · no VSync"))
+        lines.append(pace + (f" · slowest 1 % {low:.1f} ms · {1000.0 / avg:.0f} fps" if avg else ""))
+        order = ("camera", "uploads", "prep", "sky", "shadows", "terrain", "water", "clouds", "post", "hud")
+        ks = [k for k in order if k in cpu] + [k for k in cpu if k not in order]
+        tot = sum(cpu.values())
+        lines.append("CPU ms  " + " · ".join(f"{k} {cpu[k]:.2f}" for k in ks) + f"  = {tot:.2f}"
+                     + (f"  ·  outside the frame {max(0.0, avg - tot):.2f} (events, other threads, swap)" if avg else ""))
+        if gpu:
+            lines.append("GPU ms  " + " · ".join(f"{k} {v:.2f}" for k, v in gpu.items())
+                         + f"  = {sum(gpu.values()):.2f}")
+        else:
+            lines.append("GPU ms  (not measured on this card)" if getattr(g, "_tmons", ()) is None else "GPU ms  …")
+        fs = st.get("faces", (0, 0, 0))
+        lines.append(f"faces  terrain {m(fs[1])} · water {m(fs[2])} · shadows {m(fs[0])} (drawn this frame)")
+        sh = " · ".join(f"{n} {dbg.get(f'shadow{i}', 0) / nsec:.0f}/s"
+                        for i, n in enumerate(("near", "middle", "far")[:len(g.CASCADES.get(g.shadow_q, ()))]))
+        if g.pack_r is not None:                    # (12/12) a pack: its own shadow map, drawn at every frame
+            lines.append("shadow maps  the pack's own, drawn at every frame")
+        else:
+            lines.append(f"shadow maps redrawn  {sh or 'none (shadows off)'}")
+        lines.append(f"chunks  {len(g.chunks)} on the GPU · {st.get('visible', 0)} in view · {self.radius} of detail · "
+                     f"distant terrain {s.get('far_lod', 0)} · horizon {s.get('lod', 0)}  ·  {caves}")
+        A = g._arena
+        mem = f" · terrain buffer {A.used * 24 / 2**20:.0f} / {A.cap * 24 / 2**20:.0f} MB" if A is not None else ""
+        lines.append(f"uploads  {dbg.get('uploads', 0) / nsec:.0f} chunks/s · {dbg.get('upload_kb', 0) / 1024 / nsec:.1f}"
+                     f" MB/s · {len(g._pending)} waiting{mem}")
+        busy = len(self._futures)
+        lines.append(f"generation  {len(self._jobs)} queued · {busy} running · {_workers()} workers")
+        c = g.cam
+        lines.append(f"camera  {c[0]:.1f} {c[1]:.1f} {c[2]:.1f} · yaw {g.yaw:.1f} pitch {g.pitch:.1f} · "
+                     f"{g.speed:.0f} blocks/s" + (" · underground" if g.underground else ""))
+        lines.append(f"memory  {self._rss_mb():.0f} MB used by SSA · gc {gc.get_count()}  ·  "
+                     f"{nfr} frames measured")
+        lines.append("F3 + F4: fewer details")
+        return lines
+
+    @staticmethod
+    def _rss_mb():
+        """(12/12) the memory this process uses (MB), without psutil."""
+        try:
+            if os.name == "nt":
+                import ctypes as ct
+                from ctypes import wintypes as wt
+
+                class PMC(ct.Structure):
+                    _fields_ = [("cb", wt.DWORD), ("PageFaultCount", wt.DWORD), ("PeakWorkingSetSize", ct.c_size_t),
+                                ("WorkingSetSize", ct.c_size_t), ("QuotaPeakPagedPoolUsage", ct.c_size_t),
+                                ("QuotaPagedPoolUsage", ct.c_size_t), ("QuotaPeakNonPagedPoolUsage", ct.c_size_t),
+                                ("QuotaNonPagedPoolUsage", ct.c_size_t), ("PagefileUsage", ct.c_size_t),
+                                ("PeakPagefileUsage", ct.c_size_t)]
+                pmc = PMC()
+                pmc.cb = ct.sizeof(PMC)
+                k32 = ct.windll.kernel32
+                k32.GetCurrentProcess.restype = wt.HANDLE
+                ps = ct.windll.psapi
+                ps.GetProcessMemoryInfo.argtypes = [wt.HANDLE, ct.POINTER(PMC), wt.DWORD]
+                if ps.GetProcessMemoryInfo(k32.GetCurrentProcess(), ct.byref(pmc), pmc.cb):
+                    return pmc.WorkingSetSize / 2**20
+                return 0.0
+            with open("/proc/self/statm") as fh:
+                return int(fh.read().split()[1]) * os.sysconf("SC_PAGE_SIZE") / 2**20
+        except Exception:
+            return 0.0
 
     def _speed(self, v):
         self._speed_save.start(600)
@@ -1495,12 +2040,46 @@ class View3DWindow(QWidget):
         else:
             self.hint.hide_hint()
 
-    def _toggle_hud(self):
+    def _toggle_full(self):
+        """(12/12) F3 + F4 (F3 held, then F4; or F4 alone): all the details ↔ a few (the overlays shown).
+        The F3 pressed just before (to hold it) does not count: what it changed is undone first."""
         from qtui import view3d_options as vo
         s = vo.load()
-        s["hud"] = not s["hud"]
-        vo.save(s)
+        prev = self._f3_prev
+        self._f3_prev = None
+        if prev is not None and time.monotonic() - prev[0] < 3.0:
+            _t, hud, det = prev
+            self.gl.details = det
+            if s["hud"] != hud:
+                s["hud"] = hud
+                vo.save(s)
+        if self.gl.details and self._f3_full:
+            self._f3_full = False
+        else:
+            self._f3_full = True
+            self.gl.details = True
+            if not s["hud"]:
+                s["hud"] = True
+                vo.save(s)
         self._overlays(s)
+        self._show_details()
+        if self._opts_dlg is not None:
+            self._opts_dlg.s["hud"] = s["hud"]
+            self._opts_dlg._fill()
+
+    def _toggle_hud(self):
+        """F3: the overlays → (11/12) the overlays and the frame's details → nothing → the overlays."""
+        from qtui import view3d_options as vo
+        s = vo.load()
+        self._f3_prev = (time.monotonic(), bool(s["hud"]), bool(self.gl.details))   # (12/12) for F3 + F4
+        if s["hud"] and not self.gl.details:
+            self.gl.details = True
+        else:
+            self.gl.details = False
+            s["hud"] = not s["hud"]
+            vo.save(s)
+        self._overlays(s)
+        self._show_details()
         if self._opts_dlg is not None:
             self._opts_dlg.s["hud"] = s["hud"]
             self._opts_dlg._fill()
@@ -1528,11 +2107,11 @@ class View3DWindow(QWidget):
         self._jobs = []
         self._done = {}
         self.radius, self.lod = int(s["radius"]), int(s["lod"])
-        self.far_lod = min(int(s["far_lod"]), self.lod)
+        self.far_lod = min(int(s["far_lod"]), self.lod) if self.lod > 0 else int(s["far_lod"])
         self.far_quality = int(s["far_quality"])
         self.lod_levels = vo.far_levels(s)
         self.x0, self.z0 = int(math.floor(self.gl.cam[0])), int(math.floor(self.gl.cam[2]))
-        self.gl.far = float(max(self.lod, self.radius * 16))
+        self.gl.far = float(max(self.lod, self.far_lod, self.radius * 16))
         self.gl.reset()
         self._jobs_for_view()
         if not self.poll.isActive():
@@ -1546,10 +2125,20 @@ class View3DWindow(QWidget):
 
     def closeEvent(self, e):
         self._closing = True
+        try:
+            import sys
+            sys.setswitchinterval(getattr(self, "_switch0", 0.005))
+            import gc
+            gc.unfreeze()
+        except Exception:
+            pass
         if self._opts_dlg is not None:               # (04/12) its Settings window goes with it
             self._opts_dlg.close()
         self._info_timer.stop()
         self.poll.stop()
+        self.gl.timer.stop()                         # (12/12) no more frames asked for (a window: not deleted with it)
+        self.hud_host.hide()
+        self.copy_panel.hide()
         if self._pool is not None:
             # (04/12) this view's jobs not started are dropped; the processes are kept a moment (_keep_pool)
             for f in list(self._futures):

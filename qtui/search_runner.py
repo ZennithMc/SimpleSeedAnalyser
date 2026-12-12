@@ -61,6 +61,7 @@ class SearchRunner(QObject):
     # live progress at all (seen on a 4-structure GPU session, 27/09).
     progress = Signal(object)              # done, total, sps, eta, found, elapsed
     engine = Signal(str, str)              # label, tooltip
+    gpu_note = Signal(str)                 # (11/12) why the GPU asked for is not used ("" → none)
     stateChanged = Signal(str)             # idle / running / pausing / paused / stopping / done / error
     message = Signal(str)                  # short status text
     failed = Signal(str)
@@ -159,6 +160,7 @@ class SearchRunner(QObject):
         self._rate = []
         self._engine_modes = []
         self._gpu_note = ""
+        self._note_sent = None
         self.can_pause = seed_list is None and job is None
         self.resume_point = None
         self._run_start, self._run_count = int(start), int(count) if seed_list is None else 0
@@ -532,12 +534,59 @@ class SearchRunner(QObject):
                 tip += (f"\nRequested mode {MODE_LABEL.get(want)} was adapted to "
                         f"{MODE_LABEL.get(m)} for this session (results are exact).")
             if self._gpu_note:
-                lab += " · GPU unavailable"
+                lab += " · GPU not used"            # (11/12) it can be there and refused (said below)
                 tip += "\n" + self._gpu_note
             return lab, tip
         if p["seed_list"] is not None:
             return "Seed list · C engine", "Tests exactly the seeds of the list."
         return "Running…", ""
+
+    def _gpu_note_text(self):
+        """(11/12) a line under the engine when the GPU asked for (a condition ticked GPU, or Engine: Auto) is not
+        what runs — why, in plain words, and what to do; and always when the native engine is out of date."""
+        import custom_search as cs
+        try:
+            prob = cs.native_problem()
+        except Exception:
+            prob = ""
+        if prob:
+            return "Native engine out of date — " + prob
+        p = self.params or {}
+        if self.state not in ("running", "pausing", "paused", "stopping", "done") or self._planning:
+            return ""
+        if p.get("gpu") == "cpu" or p.get("seed_list") is not None or p.get("job") is not None:
+            return ""
+        modes = self._engine_modes
+        ints = [m for m in modes if isinstance(m, int)]
+        if not ints or ints[-1] == 3:
+            return ""                                   # not started yet, or the GPU runs
+        plan = getattr(self, "plan", None)
+        asked = p.get("gpu") in ("auto", "plan") or any(
+            (c.get("params") or {}).get("use_gpu") for c in cs.active_conditions(p.get("conditions") or []))
+        if not asked:
+            return ""
+        msgs = [str(m[1]) for m in modes if isinstance(m, tuple) and m and m[0] == "gpu_status"]
+        why = msgs[-1] if msgs else (self._gpu_note or "")
+        if not why and plan is not None and "CPU" in plan.label:
+            why = plan.detail
+            ex = [f"{n}: {w}" for n, w in (plan.excluded or [])][:3]
+            if ex:
+                why += "  (" + " · ".join(ex) + ")"
+        if not why:
+            why = "the GPU pipeline did not start for these conditions; the C engine runs instead."
+        low = why.lower()
+        if "older than" in low or "rebuild" in low:
+            todo = "Rebuild the native libraries (py tools/build_native.py), then restart SSA."
+        elif "keeps" in low and "seeds" in low:
+            todo = ("That condition lets almost every seed through: tick GPU on a more selective one, "
+                    "or use Engine → Analyse to find the fastest.")
+        elif "cuda" in low or "not available" in low or "no usable" in low:
+            todo = "Check the NVIDIA driver (the [native] lines in the console at launch)."
+        elif "measured" in low:
+            todo = "Measured slower than the CPU for this session: nothing to do."
+        else:
+            todo = "Engine → Analyse shows what each condition can do on the GPU."
+        return f"GPU not used — {why.rstrip('.')}. {todo}"
 
     def _eff_now(self):
         ints = [m for m in self._engine_modes if isinstance(m, int) and m in EFF]
@@ -561,6 +610,16 @@ class SearchRunner(QObject):
             self.resultsReady.emit(batch)
         lab, tip = self._engine_label()
         self.engine.emit(lab, tip)
+        note = self._gpu_note_text()
+        if note != self._note_sent:
+            self._note_sent = note
+            self.gpu_note.emit(note)
+            if note:
+                try:
+                    import custom_search as cs
+                    cs._say_once(note)
+                except Exception:
+                    pass
         done, total = self._last
         mult = self._unit_mult()               # everything shown / kept in SEEDS
         done, total = done * mult, total * mult
