@@ -162,6 +162,13 @@ def cv_square_radius_count(conditions: List[dict]) -> int:
     return n
 
 
+def _biome_y(params):
+    """(q504) the Y of a biome condition for cubiomes-viewer: SSA's Top / Fixed Y (« Surface »
+    has no equivalent there: Y 256, noted by cv_square_radius_note)."""
+    from custom_search import biome_y_of
+    return int(biome_y_of(params))
+
+
 def cv_square_radius_note(conditions: List[dict]) -> str:
     """'' or a short status-bar warning for cubiomes-viewer exports: radius read
     as a square (q440), picked octaves and iterator grids on the reference that
@@ -179,6 +186,20 @@ def cv_square_radius_note(conditions: List[dict]) -> str:
     if g:
         notes.append(f"{g} iterator(s) under another condition use its world grid, "
                      "not the reference")
+    # (19/12) SSA only: « outside » ranges, extra climates of climate center / noise samples
+    _I0, _I1 = -2147483648, 2147483647
+    inv = sum(1 for c in act if int((c.get("params") or {}).get("cn_inv", 0) or 0))
+    if inv:
+        notes.append(f"{inv} condition(s) with « outside » climate ranges are read as « inside »")
+    ext = sum(1 for c in act if c.get("type") in ("climate_center", "noise_sample") and any(
+        int(lo) != _I0 or int(hi) != _I1 for lo, hi in zip((c.get("params") or {}).get("ok_lo") or [],
+                                                         (c.get("params") or {}).get("ok_hi") or [])))
+    if ext:
+        notes.append(f"{ext} condition(s) ignore their « Also require » climates")
+    srf = sum(1 for c in act if c.get("type") in ("biome_filter", "biome_sample", "biome_center")
+              and (c.get("params") or {}).get("y_mode") == "surface")
+    if srf:
+        notes.append(f"{srf} biome condition(s) at « Surface » are read at Y 256")
     if not notes:
         return ""
     return " Note: in cubiomes-viewer, " + "; ".join(notes) + " (results may differ)."
@@ -239,7 +260,7 @@ def write_session_file(
     n_hex = 0
     n_ssa = 0
     for pos, cond in enumerate(conditions, start=1):
-        c = dict(cond)
+        c = dict(origin_link(cond, conditions))
         c["save"] = pos
         for k in ("_orig_relative", "_rel_in_batch", "parent_idx"):
             c.pop(k, None)
@@ -283,7 +304,7 @@ def encode_conditions_to_text(conditions: List[dict], orig_save_idx=None) -> str
     lines = []
     n = len(conditions)
     for i, cond in enumerate(conditions):
-        c = dict(cond)
+        c = dict(origin_link(cond, conditions))
         # save_idx = position originale si fournie, sinon index séquentiel
         save_idx = orig_save_idx[i] if (orig_save_idx and i < len(orig_save_idx)) else (i + 1)
         # relative = position 1-based de la cible dans la session source ; on la
@@ -299,6 +320,24 @@ def encode_conditions_to_text(conditions: List[dict], orig_save_idx=None) -> str
             except Exception:
                 pass
     return "\n".join(lines)
+
+
+def origin_link(cond: dict, conditions: List[dict]) -> dict:
+    """(q519) « From 0, 0 » as written in a file: no link where that means the same (nothing over
+    it is an OR / a NOT), so that cubiomes-viewer and older SSA read the right zone; `origin_of`
+    keeps the link for SSA. conditions: the list its `relative` (1-based) points into."""
+    try:
+        r = first = int(cond.get("relative", 0) or 0)
+    except (TypeError, ValueError):
+        return cond
+    if not cond.get("from_origin") or first <= 0:
+        return cond
+    hops = 0
+    while 1 <= r <= len(conditions) and hops <= len(conditions):
+        if conditions[r - 1].get("type") in ("logic_or", "logic_not", "ring", "distance"):
+            return cond
+        r, hops = int(conditions[r - 1].get("relative", 0) or 0), hops + 1
+    return dict(cond, relative=0, origin_of=first)
 
 
 def _encode_condition(cond: dict, save_idx: int) -> str:
@@ -336,6 +375,8 @@ def _encode_condition(cond: dict, save_idx: int) -> str:
     coverage        = 0.0; confidence = 0.0
 
     f_type = _SSA_TO_F[t]
+    if t == "logic_or" and params.get("mode") == "none":      # (q532) « None passes » is its NOT
+        f_type = F_LOGIC_NOT
 
     if t in ("biome_filter", "nether_biomes", "end_biomes"):
         scale  = int(params.get("scale", 4))
@@ -348,7 +389,7 @@ def _encode_condition(cond: dict, save_idx: int) -> str:
         step = scale if scale in (1, 4, 16, 64, 256) else 4
         if dim == "end" and step > 64:
             step = 64
-        y = int(params.get("y", 0))
+        y = _biome_y(params)           # (q504) was 0 when absent: SSA itself reads them at Y 256
         biome_to_find, biome_to_find_m = _list_to_biome_mask(params.get("biomes_incl", []))
         biome_to_excl, biome_to_excl_m = _list_to_biome_mask(params.get("biomes_excl", []))
         if params.get("match_any", False):
@@ -357,7 +398,7 @@ def _encode_condition(cond: dict, save_idx: int) -> str:
             flags |= 0x0001                       # FLG_APPROX
 
     elif t == "biome_sample":
-        y = int(params.get("y", 0))
+        y = _biome_y(params)           # (q504) was 0 when absent: SSA itself reads them at Y 256
         biome_to_find, biome_to_find_m = _list_to_biome_mask(params.get("biomes_incl", []))
         biome_to_excl, biome_to_excl_m = _list_to_biome_mask(params.get("biomes_excl", []))
         count      = int(params.get("blocks_count", 0))
@@ -371,7 +412,7 @@ def _encode_condition(cond: dict, save_idx: int) -> str:
         biome_size = int(params.get("min_size", 0))
         tol        = int(params.get("tolerance", 0))
         count      = instances
-        y          = int(params.get("y", 256))
+        y          = _biome_y(params)
 
     elif t in ("climate_minmax", "climate_center"):
         para   = _PARA_FROM_NAME.get(params.get("para", "Continentalness"), 2)

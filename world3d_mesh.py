@@ -91,6 +91,9 @@ def _native():
             L.w3_light.restype = None
             L.w3_vert_light.argtypes = [i, vp, vp, vp, i, i, i, vp, vp, vp, vp, i, i, i, vp]
             L.w3_vert_light.restype = None
+            if hasattr(L, "w3_light_st"):
+                L.w3_light_st.argtypes = [vp, vp, vp, vp, i, i, i, i, vp, vp]
+                L.w3_light_st.restype = None
             if hasattr(L, "w3_mesh"):
                 L.w3_mesh.argtypes = [vp, i, vp, vp, vp]
                 L.w3_mesh.restype = i
@@ -369,6 +372,13 @@ class Mesher:
         """Approximate sky light (straight down, then a few steps sideways) and block light (emitters), uint8."""
         self._tables()
         L = _native()
+        if L is not None and hasattr(L, "w3_light_st") and self.damp.dtype == np.uint8 and self.emit.dtype == np.uint8:
+            pad = np.ascontiguousarray(pad, np.uint16)      # (23/12) the tables read there too
+            dp, op, em = (np.ascontiguousarray(a) for a in (self.damp, self.opaque.view(np.uint8), self.emit))
+            sky, blk = np.empty(pad.shape, np.uint8), np.empty(pad.shape, np.uint8)
+            L.w3_light_st(pad.ctypes.data, dp.ctypes.data, op.ctypes.data, em.ctypes.data, len(dp), pad.shape[0],
+                          pad.shape[1], pad.shape[2], sky.ctypes.data, blk.ctypes.data)
+            return sky, blk
         if L is not None:                                   # (22/11) in C, same results
             dp = np.ascontiguousarray(self.damp[pad])
             op = np.ascontiguousarray(self.opaque[pad]).view(np.uint8)

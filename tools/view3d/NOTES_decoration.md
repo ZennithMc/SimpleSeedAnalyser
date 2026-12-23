@@ -596,3 +596,27 @@ Far LOD: terrain.surface_grid_exact(mc, seed, x0, z0, w, h, step=1) ~8 µs/sampl
   everything 8.3 s. Optimisation of the opening closed by Ed.
 - The console keeps "3D view opened: loaded · workers ready · detail under the camera · everything" (+ the old
   libcubiomes note); "details", "workers", "centre" only with SSA_3D_DETAILS=1.
+
+## p525 (22/12) — 26.4 exact in the 3D view (Ice Caves included)
+- What 26.4 changed in the game's code (jar 26.3 ↔ 26.4, bytecode; mc ≥ 36 in the code, C and Python):
+  - OreFeature: by columns (x, z, then y), another random order → ore_264 / _ore_264 (flag 0x10000 in the size);
+  - SpeleothemClusterFeature: placement_options (ceiling only, no water, attached base), room left checked;
+  - CrevasseFeature (ice crevasse): CF_CREVASSE / deco_cave.crevasse. CFR 0.151 gives the wrong order for the step
+    and the turn: read the bytecode;
+  - TreeFeature.updateLeaves: from the tree's own logs, all its leaves in the shape (vines at its edge);
+  - biomes read in the chunk, block by block: y clamped to −64 … 319 (features above 319);
+  - one water / lava fluid with a "source" state (matching_fluids); mushrooms survive on any solid centre;
+  - ice crystals survive on a sturdy top.
+- blocks3d.json.gz: the 25 blocks of 26.4 (icicle, ice_crystal, brittle_ice…). blockrot.json.gz rebuilt with 26.4:
+  it stopped at 26.2 — poplar and wool / concrete stairs of the 26.3 camps were never turned nor sturdy.
+- Checked against two 26.4 servers (seed 12345, decoagent log, MARGIN=5: all the chunks the server decorated):
+  no structures, 16 areas of 4 × 4 chunks: 14 at 99.9 – 100 % (the 6 of ice caves 99.98 – 100 %; the 3 re-run with the
+  former code gave 97.98 – 99.7 %), lush caves 99.6 %, old growth pine taiga 98.0 %;
+  structures, 23 areas: 20 at 99.9 – 100 % (villages, camps, monument, mansion, stronghold, trial chambers, ancient
+  city…), taiga village 99.5 % (a house one block off), ocean ruin over lush caves 98.7 %, jungle 98.5 %.
+- What is left: single terrain blocks where the game (float densities) and SSA (double) fall on either side of 0.
+  Followed block by block in two places (swamp −1780 −19 −1766, jungle −1557 71 21): one such block changes the random
+  of all that follows (moss, sculk, trees). The other gaps look the same but were not followed. Doing the terrain in
+  float (26.3+) is the way to fix it.
+- C ≡ Python on 6 areas; 1.18.2, 1.19.4, 1.21.4, 26.1 – 26.3 unchanged (6 areas each). featcmp.py: loops of one
+  feature merged, the placed feature's name; check_deco.py ALL=1 lists every block that differs.

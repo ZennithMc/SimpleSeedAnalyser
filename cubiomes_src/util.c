@@ -274,6 +274,8 @@ const char *biome2str(int mc, int id)
     // 26.2 / 26.3
     case sulfur_caves: return "sulfur_caves";
     case dappled_forest: return "dappled_forest";
+    // 26.4
+    case ice_caves: return "ice_caves";
     }
     return NULL;
 }

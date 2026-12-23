@@ -48,6 +48,13 @@ CHOICES = {
          ("sound", "Flash the taskbar + a sound")],
         "When a search ends by itself (finished, or paused at its limit) while SSA is\n"
         "in the background."),
+    "saved_move_ask": (
+        "10000000000000",
+        [("0", "Never ask"), ("1000000000", "Ask above 1 B seeds"), ("100000000000", "Ask above 100 B seeds"),
+         ("1000000000000", "Ask above 1 T seeds"), ("10000000000000", "Ask above 10 T seeds"),
+         ("100000000000000", "Ask above 100 T seeds"), ("1000000000000000", "Ask above 1 Q seeds")],
+        "A search started from the Saved start moves it on to where it stopped. Beyond this,\n"
+        "SSA asks first (a long search can move it a long way without you noticing)."),
     "default_threads": (
         "remember",
         [("remember", "Remember the last value"), ("all", "All the cores"),
@@ -61,6 +68,7 @@ LABELS = {
     "safety_first": "Many results",
     "topy_family": "Top Y session not in 48-bit family",
     "notify_done": "When a search ends",
+    "saved_move_ask": "Saved start moves",
     "default_threads": "Threads at launch",
 }
 
@@ -78,7 +86,8 @@ VALUES = {
     "struct_boxes": True,           # (22/10) the footprint box of each structure when zoomed in
     "hide_structs_on_noise": False, # (22/10) no structures over a noise / height layer
     "auto_names": True,             # (15/11) a condition without a label is named from its settings
-    "cost_order": True,             # (12/12) the engine tests the cheapest conditions first (off: list order)
+    "cost_order": True,             # (12/12) the engine tests the cheapest conditions first (off: Custom = list order)
+    "parents_first": True,          # (17/12) 2+ conditions with children: structure parents tested alone first
     "map_memory": 0,                # (15/11) MB the map may keep (0 = Auto: a share of the RAM, qtui/memory.py)
     "view3d_memory": 0,             # (12/12) MB the 3D view keeps of what it generated (0 = Auto: RAM/6, ≤ 4 GB)
     "use_gpu": True,                # RESTART: NVIDIA GPU libraries
@@ -120,7 +129,7 @@ def get(key: str):
     elif isinstance(default, int):
         try:
             v = int(float(v))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             v = default
     else:
         v = "" if v is None else str(v)

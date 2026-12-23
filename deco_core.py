@@ -901,6 +901,8 @@ class Level:
         return P.block[self.get(x, y, z)]
 
     def biome(self, x, y, z):
+        if self.ctx.w.mc >= 36:                  # (22/12) 26.4: read in the chunk, block by block (y clamped to it)
+            y = min(max(y, MIN_Y), MAX_Y - 1)
         nb = self._nbio
         if nb is None:
             nb = self._nbio = self._make_nbio()
@@ -1119,7 +1121,12 @@ def predicate(o, ctx):
             if f == "minecraft:empty":                 # (27/11) Fluids.EMPTY: no fluid at all
                 empty = True
                 continue
-            want.add((1 if "water" in f else 2, "flowing" not in f))
+            k = 1 if "water" in f else 2
+            if ctx.w.mc >= 36:                         # (22/12) 26.4: one fluid, flowing or not (a state: "source")
+                src = (o.get("state") or {}).get("source")
+                want |= {(k, b) for b in (True, False) if src is None or b == (str(src).lower() == "true")}
+            else:
+                want.add((k, "flowing" not in f))
 
         def mf(lv, x, y, z):
             s = lv.get(x + dx, y + dy, z + dz)
@@ -1154,6 +1161,9 @@ def predicate(o, ctx):
                             return False
             return True
         return vol
+    if t == "minecraft:below_heightmap":            # (19/12) 26.4: BelowHeightmapPredicate (no offset)
+        hm = HM_NAMES[o["heightmap"]]
+        return lambda lv, x, y, z: y < lv.height(hm, x, z)
     if t == "minecraft:matching_biomes":
         bs = blocks_of(o.get("biomes"), ctx)
         return lambda lv, x, y, z: lv.biome(x + dx, y + dy, z + dz) in bs
@@ -1572,6 +1582,11 @@ def native_lib():
                 if hasattr(L, "w3_surface_cells"):
                     L.w3_surface_cells.argtypes = [vp, i32, i32, i32, i32, vp, vp, vp, vp, vp]
                     L.w3_surface_cells.restype = i32
+                if hasattr(L, "w3_noise_normal_n") and hasattr(L, "w3_ore_veins"):       # (23/12)
+                    L.w3_noise_normal_n.argtypes = [vp, i32, vp, vp, vp, vp]
+                    L.w3_noise_normal_n.restype = None
+                    L.w3_ore_veins.argtypes = [vp, vp, vp, vp, vp, _ct.c_uint64, _ct.c_uint64, i32, i32, i32, vp, vp]
+                    L.w3_ore_veins.restype = i32
                 if hasattr(L, "w3_heightmaps"):
                     L.w3_heightmaps.argtypes = [vp, i32, i32, vp, vp, vp, i32, vp]
                     L.w3_heightmaps.restype = None

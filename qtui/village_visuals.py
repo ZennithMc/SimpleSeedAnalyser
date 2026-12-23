@@ -117,6 +117,7 @@ class VillageTypePicker(QWidget):
         super().__init__(parent)
         self._sel = [t for t in TYPES if t in (chosen or ())]
         self._hover = -1
+        self._why = ""                           # (q526) why not in this version
         self._pix = {}
         for t in TYPES:
             p = os.path.join(_ROOT, "assets", "village_types", t + ".png")
@@ -132,6 +133,16 @@ class VillageTypePicker(QWidget):
     def value(self):
         return list(self._sel)
 
+    def set_locked(self, why):
+        """(q526) A version where the types are not known: greyed, a chosen one can only be removed."""
+        if why != self._why:
+            self._why, self._hover = why, -1
+            self.setToolTip(why or "None ticked = any type.")
+            self.update()
+
+    def _free(self, i):
+        return not self._why or (i >= 0 and TYPES[i] in self._sel)
+
     def _rects(self):
         n = len(TYPES)
         gap = 8.0
@@ -146,8 +157,11 @@ class VillageTypePicker(QWidget):
 
     def mouseMoveEvent(self, e):
         i = self._at(e.position())
+        i = i if self._free(i) else -1
         if i != self._hover:
             self._hover = i
+            self.setCursor(Qt.CursorShape.PointingHandCursor if i >= 0 or not self._why
+                           else Qt.CursorShape.ArrowCursor)
             self.update()
 
     def leaveEvent(self, _e):
@@ -158,7 +172,7 @@ class VillageTypePicker(QWidget):
         if e.button() != Qt.MouseButton.LeftButton:
             return
         i = self._at(e.position())
-        if i < 0:
+        if i < 0 or not self._free(i):
             return
         t = TYPES[i]
         if t in self._sel:
@@ -178,6 +192,7 @@ class VillageTypePicker(QWidget):
         for i, (t, r) in enumerate(zip(TYPES, self._rects())):
             on = t in self._sel
             hov = i == self._hover
+            p.setOpacity(1.0 if self._free(i) else 0.35)
             card = QPainterPath(); card.addRoundedRect(r, 10, 10)
             bg = QColor(theme.BG2 or "#2a2f38")
             if hov:

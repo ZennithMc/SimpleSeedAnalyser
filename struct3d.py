@@ -11,7 +11,6 @@ from __future__ import annotations
 import json
 import os
 import threading
-import zipfile
 
 from blocks3d import PALETTE as P, F_FULL, transform as btransform
 import nbt_read
@@ -58,7 +57,8 @@ class Jar:
         self.path = path
         self.mc = mc
         self.ver = version_data(mc) if mc is not None else None     # (28/11) the shown version's structures
-        self.z = zipfile.ZipFile(path)
+        import mc_assets
+        self.z = mc_assets.JarZip.open(path)         # (23/12) shared with the textures
         self.names = set(self.z.namelist())
         self.sdir = "data/minecraft/structure/" if any(n.startswith("data/minecraft/structure/")
                                                        for n in self.names) else "data/minecraft/structures/"
@@ -671,7 +671,7 @@ class StructWorld:
         if v is None:
             v = dict(JIGSAW_KINDS)
             from world3d import data_version
-            if data_version(self.mc) == "26.3" and self.jar.json("structure", "abandoned_camp_forest") is not None:
+            if data_version(self.mc) in ("26.3", "26.4") and self.jar.json("structure", "abandoned_camp_forest") is not None:
                 v["abandoned_camp"] = "beard_thin"          # (03/12) 26.3: the abandoned camps (jigsaw, 18 biomes)
             if not os.environ.get("SSA_W3_NOEXTRA"):     # (28/11) the version's structures (ancient city 1.19+)
                 for k in JIGSAW_EXTRA:

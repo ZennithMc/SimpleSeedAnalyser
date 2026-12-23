@@ -27,7 +27,7 @@ from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetricsF, QImage, QLinear
                            QPainter, QPainterPath, QPen, QPixmap, QTransform)
 from PySide6.QtWidgets import (QAbstractButton, QAbstractItemView, QComboBox, QDialog, QFileDialog,
                                QFrame, QGraphicsOpacityEffect, QGridLayout, QHBoxLayout,
-                               QHeaderView, QLabel, QLineEdit, QMessageBox, QProgressBar,
+                               QHeaderView, QLabel, QLineEdit, QMessageBox,
                                QPushButton, QScrollArea, QSizePolicy, QSpinBox, QStackedWidget,
                                QStyledItemDelegate, QTableWidget, QTableWidgetItem, QTimeEdit,
                                QToolButton, QVBoxLayout, QWidget)
@@ -40,7 +40,7 @@ import mc_assets as ma
 from . import icons, struct_icons, theme
 from .loot_table_dialog import STRUCT_SCOPE, LootTablesView, pct, table_label
 from .mc_widgets import ItemSlot, assets, container_icon, display_name, draw_stack, hide_tooltip
-from .widgets import AdaptiveButton, CoordEdit, FlowLayout, Segmented, remember_path, user_path
+from .widgets import BusyBar, AdaptiveButton, CoordEdit, FlowLayout, Segmented, remember_path, user_path
 
 # (15/11) in a logical order: the surface, the sea, underground, the Nether, the End;
 # the stronghold and the mineshaft can be searched too — (20/11) and the dungeons
@@ -99,17 +99,32 @@ def _anim(owner, ms, cb, start=0.0, end=1.0, curve=QEasingCurve.Type.OutCubic):
     a.setDuration(ms)
     a.setStartValue(float(start)); a.setEndValue(float(end))
     a.setEasingCurve(curve)
-    a.valueChanged.connect(lambda v: cb(float(v)))
+
+    def tick(v):
+        try:
+            cb(float(v))
+        except RuntimeError:                 # (23/12) what it moved is gone (closed, its effect replaced)
+            try:
+                a.stop()
+            except RuntimeError:
+                pass
+    a.valueChanged.connect(tick)
     return a
 
 
 def fade_in(w, ms=260):
     """a widget appears: opacity 0 → 1"""
+    old = getattr(w, "_fade", None)          # (23/12) a fade started again before its end: the first one stops
+    if old is not None:
+        try:
+            old.stop()
+        except RuntimeError:
+            pass
     eff = QGraphicsOpacityEffect(w)
     eff.setOpacity(0.0)
     w.setGraphicsEffect(eff)
     a = _anim(w, ms, eff.setOpacity)
-    a.finished.connect(lambda: w.setGraphicsEffect(None))
+    a.finished.connect(lambda: w.setGraphicsEffect(None) if w.graphicsEffect() is eff else None)
     a.start()
     w._fade = a
 
@@ -2304,7 +2319,7 @@ class LootPage(QWidget):
             row.addWidget(b, 0, Qt.AlignmentFlag.AlignBottom)
         v.addLayout(row)
         prow = QHBoxLayout(); prow.setSpacing(12)
-        self.prog = QProgressBar(); self.prog.setRange(0, 1000); self.prog.setTextVisible(False)
+        self.prog = BusyBar(); self.prog.setRange(0, 1000); self.prog.setTextVisible(False)
         self.prog.setFixedHeight(6); prow.addWidget(self.prog, 1)
         self.stat = _StatLabel("Idle"); self.stat.setObjectName("Muted"); self.stat.setFont(theme.mono_font(9))
         prow.addWidget(self.stat, 2)

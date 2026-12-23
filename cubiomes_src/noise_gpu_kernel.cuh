@@ -324,6 +324,7 @@ GPUDEV static int Ng_resnode(const int64_t np[6], const BiomeTreeG *bt, int idx,
     int inner = node >> 48;
     int leaf = alt;
     for (uint32_t i = 0, n = bt->order; i < n; i++){
+        if (bt->param[2*(int)(bt->nodes[inner] & 0xFF)] >= 1000000000) break;   /* (26.4) padding: the real children are done */
         uint64_t dsi = Ng_npdist(np, bt, inner);
         if (dsi < ds){
             int leaf2 = Ng_resnode(np, bt, inner, leaf, ds, depth);

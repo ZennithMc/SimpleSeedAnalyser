@@ -24,7 +24,8 @@ FEATURE_TYPES = frozenset("minecraft:" + t for t in (
     "scattered_ore", "sculk_patch", "sequence", "simple_block", "simple_random_selector", "single_block_pillar",
     "speleothem", "speleothem_cluster", "spike", "spring_feature", "stepped_column_cluster", "template", "tree",
     "underwater_magma", "vegetation_patch", "vines", "void_start_platform", "waterlogged_vegetation_patch",
-    "weighted_random_selector"))
+    "weighted_random_selector",
+    "large_speleothem", "crevasse"))      # (19/12) 26.4 (large_dripstone with its block a parameter; the ice crevasse)
 
 
 def _t(o):

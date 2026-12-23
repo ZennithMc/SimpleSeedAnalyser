@@ -13,6 +13,7 @@
 #include "tables/btree21wd.h"
 #include "tables/btree262.h"
 #include "tables/btree263.h"
+#include "tables/btree264.h"
 
 #ifdef _WIN32
   #define EXPORT __declspec(dllexport)
@@ -50,7 +51,12 @@ EXPORT int noise_gpu_get_tables(int mc,
     ng_flatten(g.bn.sp, spline_out, &cnt);
     *spline_n = cnt;
 
-    if (mc >= MC_26_3){
+    if (mc >= MC_26_4){
+        *steps = btree264_steps; *steps_n = sizeof(btree264_steps)/sizeof(uint32_t);
+        *param = &btree264_param[0][0]; *param_n = sizeof(btree264_param)/sizeof(int32_t);
+        *nodes = btree264_nodes; *nodes_n = sizeof(btree264_nodes)/sizeof(uint64_t);
+        *order = btree264_order;
+    } else if (mc >= MC_26_3){
         *steps = btree263_steps; *steps_n = sizeof(btree263_steps)/sizeof(uint32_t);
         *param = &btree263_param[0][0]; *param_n = sizeof(btree263_param)/sizeof(int32_t);
         *nodes = btree263_nodes; *nodes_n = sizeof(btree263_nodes)/sizeof(uint64_t);

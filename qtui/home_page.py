@@ -16,7 +16,7 @@ import time
 from PySide6.QtCore import QObject, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (QColor, QFont, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap,
                            QRadialGradient)
-from PySide6.QtWidgets import (QFrame, QGraphicsOpacityEffect, QHBoxLayout, QLabel, QPushButton, QScrollArea,
+from PySide6.QtWidgets import (QFrame, QGraphicsOpacityEffect, QHBoxLayout, QLabel, QMenu, QPushButton, QScrollArea,
                                QVBoxLayout, QWidget)
 
 from . import brand, icons, motion, theme
@@ -1071,7 +1071,7 @@ class NewsCard(QFrame):
         top.addWidget(t)
         top.addStretch(1)
         self.pills = []
-        for i, ver in enumerate(self.versions[:4]):
+        for i, ver in enumerate(self.versions):
             b = QPushButton(ver["ver"])
             b.setObjectName("VerPill")
             b.setCheckable(True)
@@ -1081,6 +1081,15 @@ class NewsCard(QFrame):
             b.clicked.connect(lambda _c=False, k=i: self.show_version(k))
             top.addWidget(b)
             self.pills.append(b)
+        # (22/12) every version, not only the last four: the oldest ones that do not fit in the row are in a menu
+        self.older = QPushButton()
+        self.older.setObjectName("VerPill")
+        self.older.setCheckable(True)
+        self.older.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.older.setToolTip("The older versions")
+        self.older.clicked.connect(self._older_menu)
+        top.addWidget(self.older)
+        self._title, self._shown = t, len(self.pills)
         v.addLayout(top)
         self.head = QLabel()
         self.head.setObjectName("Muted")
@@ -1108,6 +1117,7 @@ class NewsCard(QFrame):
         if self.versions:
             self.show_version(0, animate=False)
         else:
+            self.older.hide()
             self.head.setText("Updates.txt was not found next to SSA.")
 
     @staticmethod
@@ -1120,6 +1130,7 @@ class NewsCard(QFrame):
     def show_version(self, k, animate=True):
         for i, b in enumerate(self.pills):
             b.setChecked(i == k)
+        self._fit(k)
         if k == self.cur:
             return
         self.cur = k
@@ -1129,6 +1140,7 @@ class NewsCard(QFrame):
         self.note.setVisible(bool(ver.get("note")))
         for r in self.rows:
             self.rows_lay.removeWidget(r)
+            r.hide()
             r.deleteLater()
         self.rows = []
         from . import news_icons
@@ -1147,6 +1159,40 @@ class NewsCard(QFrame):
                 fx.setOpacity(0.0)
                 r.setGraphicsEffect(fx)
                 QTimer.singleShot(22 * i, lambda w=r: motion.fade_in(w, 220))
+
+    def _fit(self, k=None):
+        """The pills that fit in the row; the others under « Older » (its label: the one shown, if any)."""
+        k = self.cur if k is None else k
+        room = self.width() - 40 - self._title.sizeHint().width() - 12
+        w = [b.sizeHint().width() + 4 for b in self.pills]
+        n = len(w)
+        if sum(w) > room:
+            self.older.setText("v0.0.0  \u25be")
+            room -= self.older.sizeHint().width() + 4
+            while n > 1 and sum(w[:n]) > room:
+                n -= 1
+        self._shown = n
+        for i, b in enumerate(self.pills):
+            b.setVisible(i < n)
+        self.older.setVisible(n < len(w))
+        self.older.setText((self.versions[k]["ver"] if k >= n else "Older") + "  \u25be")
+        self.older.setChecked(k >= n)
+
+    def _older_menu(self):
+        self.older.setChecked(self.cur >= self._shown)          # a click opens the menu, nothing more
+        m = QMenu(self)
+        for i in range(self._shown, len(self.versions)):
+            ver = self.versions[i]
+            a = m.addAction(ver["ver"] + (f"   \u00b7   {ver['date']}" if ver["date"] else ""))
+            a.setCheckable(True)
+            a.setChecked(i == self.cur)
+            a.triggered.connect(lambda _c=False, k=i: self.show_version(k))
+        m.exec(self.older.mapToGlobal(self.older.rect().bottomLeft()))
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        if self.versions:
+            self._fit()
 
     def _toggle(self, row):
         for r in self.rows:
@@ -1294,28 +1340,28 @@ class _MiniSeed(QWidget):
         self.setFixedSize(self.W, self.H)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self._hov, self._an, self._pm = 0.0, None, None
-        from .seed_library import _cover_image, renderer, world_key
-        img = _cover_image(s)
+        # (18/12) the same cover as the library's card: the same choice (the cover screenshot, the cover
+        # mini-map as it shows on the board, else the spawn), the same crop, the same melting foot
+        from .seed_library import cover_request, renderer
+        renderer().done.connect(self._in)
+        img = cover_request(s, ("home", s["id"]), win)
         if img is not None:
             self._set(img)
-        else:
-            renderer().done.connect(self._in)
-            renderer().request(("home", s["id"]), 0, world_key(s), 0, 0, 16, 120, 70, structs=False,
-                               around_spawn=True)
         self.setToolTip(s.get("name") and s["seed"] or "")
 
     def _in(self, owner, tok, img, info):
-        if owner == ("home", self.s["id"]) and isinstance(img, QImage):
+        if owner == ("home", self.s["id"]):
             try:
-                from .seed_store import thumb_path
-                img.save(thumb_path(self.s["id"]))
-                self._set(img)
+                from .seed_library import cover_received
+                img = cover_received(self.s, tok, img, info)       # (a mini-map: cover_saved → Home again)
+                if img is not None:
+                    self._set(img)
             except RuntimeError:
                 pass
 
     def _set(self, img):
-        from .seed_library import _rounded
-        self._pm = _rounded(img, self.W, self.H - 30, 12, top_only=True)
+        from .seed_library import cover_pixmap
+        self._pm = cover_pixmap(img, self.W, 12)
         self.update()
 
     def enterEvent(self, e):
@@ -1358,7 +1404,10 @@ class _MiniSeed(QWidget):
         p.setBrush(bg)
         p.drawRoundedRect(r, 12, 12)
         if self._pm is not None:
-            p.drawPixmap(QRectF(r.left(), r.top(), r.width(), r.height() - 30), self._pm, QRectF(self._pm.rect()))
+            from .seed_library import COVER_H, COVER_W, cover_fade
+            cr = QRectF(r.left() - 0.5, r.top() - 0.5, self.W, round(self.W * COVER_H / COVER_W))   # (whole pixels)
+            p.drawPixmap(cr, self._pm, QRectF(self._pm.rect()))
+            cover_fade(p, cr, bg)                                   # (18/12) the foot melts, as in the library
         sg = brand.sigil(int(self.s["seed"]), 22)
         p.drawPixmap(QRectF(r.left() + 8, r.bottom() - 26, 22, 22), sg, QRectF(sg.rect()))
         f = theme.ui_font(8.8, QFont.Weight.DemiBold)

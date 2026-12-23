@@ -1269,6 +1269,7 @@ _EYE_SURFACE_INDEX = {   # mc -> stronghold index within SURFACE_STRUCTURES (1.1
     # (one per biome, read from the 26.3 jar), all sorted before "stronghold":
     # the stronghold moves to index 37 (eye counts were wrong in 26.3)
     35: 37,   # 26.3 (jar-verified list of the step)
+    36: 37,   # 26.4 (the same 52 structures, checked in its jar)
 }
 
 
@@ -1354,7 +1355,7 @@ def _eyes_per_frame(world_seed: int, gen: StrongholdGenerator, mc_version: int =
         each. Checked on the 26.2 server: 6 of 7 cave cases right (0 of 7
         before), no change on the others (44 / 45)."""
         global AIR_TEST
-        if not (EYES_CAVES and (22 <= int(mc_version) <= 35 or int(mc_version) in (19, 20, 21))):
+        if not (EYES_CAVES and (22 <= int(mc_version) <= 36 or int(mc_version) in (19, 20, 21))):
             return None
         before = False
         for q in gen.pieces:

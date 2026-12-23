@@ -83,11 +83,95 @@ _JARS = None
 _JAR_LOCK = threading.Lock()
 
 
+class JarZip:
+    """(23/12) A Minecraft jar, for reading only: its list of files is read once per process and shared, and only the
+    game's data (assets/, data/) is kept — the 20 000 classes of a jar made zipfile spend 0.15 s on every opening
+    (twice in each worker of the 3D view, once per installed version at launch). namelist() and read(name) as
+    zipfile.ZipFile's; a jar this short reader doesn't understand is read by zipfile."""
+    _OPEN = {}
+    _LOCK = threading.Lock()
+
+    @classmethod
+    def open(cls, path):
+        st = os.stat(path)
+        k = (os.path.abspath(path), st.st_mtime_ns, st.st_size)
+        with cls._LOCK:
+            z = cls._OPEN.get(k)
+        if z is None:
+            z = cls(path)
+            with cls._LOCK:
+                z = cls._OPEN.setdefault(k, z)
+        return z
+
+    def __init__(self, path):
+        self.path = path
+        self._lock = threading.Lock()
+        self._full = None
+        self._f = None
+        try:
+            self._at = self._directory()
+        except Exception:                                    # noqa: BLE001
+            self._full = zipfile.ZipFile(path)
+            self._at = {n: None for n in self._full.namelist()}
+
+    def _directory(self):
+        import struct
+        out = {}
+        with open(self.path, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - 66000))
+            tail = f.read()
+            e = tail.rfind(b"PK\x05\x06")
+            _d, _d2, n, n2, csize, cstart = struct.unpack_from("<HHHHII", tail, e + 4)
+            if e < 0 or n != n2 or n == 0xFFFF or cstart == 0xFFFFFFFF or cstart + csize > size:
+                raise ValueError("not a plain zip")
+            f.seek(cstart)
+            cd = f.read(csize)
+        get, p = struct.Struct("<HH4xIIIHHH8xI").unpack_from, 0      # (from the entry's byte 8)
+        for _ in range(n):
+            if cd[p:p + 4] != b"PK\x01\x02":
+                raise ValueError("bad directory")
+            flags, method, crc, cs, us, nl, xl, ml, at = get(cd, p + 8)
+            if cd[p + 46:p + 53] == b"assets/" or cd[p + 46:p + 51] == b"data/":
+                name = cd[p + 46:p + 46 + nl]
+                if not name.endswith(b"/"):
+                    if method not in (0, 8) or flags & 1 or at == 0xFFFFFFFF or cs == 0xFFFFFFFF:
+                        raise ValueError("unknown entry")
+                    out[name.decode("utf-8" if flags & 0x800 else "cp437")] = (at, cs, us, method, crc)
+            p += 46 + nl + xl + ml
+        return out
+
+    def namelist(self):
+        return list(self._at)
+
+    def __contains__(self, name):
+        return name in self._at
+
+    def read(self, name):
+        if self._full is not None:
+            return self._full.read(name)
+        at, cs, us, method, crc = self._at[name]
+        import zlib
+        with self._lock:
+            if self._f is None:
+                self._f = open(self.path, "rb")
+            self._f.seek(at)
+            h = self._f.read(30)
+            if h[:4] != b"PK\x03\x04":
+                raise zipfile.BadZipFile(f"{name}: bad local header")
+            self._f.seek(at + 30 + (h[26] | h[27] << 8) + (h[28] | h[29] << 8))
+            b = self._f.read(cs)
+        if method == 8:
+            b = zlib.decompress(b, -15)
+        if len(b) != us or zlib.crc32(b) != crc:
+            raise zipfile.BadZipFile(f"{name}: bad data")
+        return b
+
+
 def _jar_ok(path: str) -> bool:
     try:
-        with zipfile.ZipFile(path) as z:
-            z.getinfo("assets/minecraft/textures/gui/container/generic_54.png")
-        return True
+        return "assets/minecraft/textures/gui/container/generic_54.png" in JarZip(path)      # (not kept)
     except Exception:
         return False
 
@@ -230,7 +314,7 @@ class Assets:
         self.path = path
         m = _VER_RE.search(os.path.basename(os.path.dirname(path))) or _VER_RE.search(os.path.basename(path))
         self.version = m.group(1) if m else "?"
-        self._z = zipfile.ZipFile(path)
+        self._z = JarZip.open(path)
         self._names = set(self._z.namelist())
         self._lock = threading.RLock()
         self._json = {}

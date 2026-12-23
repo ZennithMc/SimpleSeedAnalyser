@@ -220,7 +220,7 @@ def _world(seed, mc, large):
     return w
 
 
-STRUCT_MC = tuple(range(22, 36))          # (28/11) 1.18.2 → 26.3 (loot_tables/structures3d.json.gz: each version's order); was 1.19.4+
+STRUCT_MC = tuple(range(22, 37))          # (28/11) 1.18.2 → 26.4 (loot_tables/structures3d.json.gz: each version's order); was 1.19.4+
 
 
 def _structures(seed, mc, large):

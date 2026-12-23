@@ -238,27 +238,13 @@ class BiomePalette(QWidget):
 
     def __init__(self, mc, dim, incl, excl=None, single=False, label="Biomes", search=True, parent=None):
         super().__init__(parent)
-        from biome_catalog import biome_display_name, dim_biomes_for
         self.mc, self.single, self.tri = mc, single, excl is not None
+        self.dim = dim
         self.excl = _Value(self) if self.tri else None
-        listed = list(dim_biomes_for(mc, dim))
-        have = {b for b, _n in listed if b is not None}
-        chosen = self._ids(incl) + self._ids(excl)
-        gone = [b for b in dict.fromkeys(chosen) if b not in have]
-        self.fams, cur = [], None
-        for bid, name in listed:
-            if bid is None:
-                cur = (name, [])
-                self.fams.append(cur)
-                continue
-            if cur is None:
-                cur = ("Biomes", [])
-                self.fams.append(cur)
-            cur[1].append((bid, name, True))
-        if gone:                                # chosen before, absent from this version
-            self.fams.append(("Not in this version", [(b, biome_display_name(b), False) for b in gone]))
-        self.order = [b for _f, items in self.fams for b, _n, _ok in items]
-        self.names = {b: n for _f, items in self.fams for b, n, _ok in items}
+        # (q504) biomes chosen in another version and absent from this one: not shown, kept in
+        # the value (they come back in a version that has them; the search leaves them out)
+        self.hidden_incl, self.hidden_excl = [], []
+        self._list(mc)
         self.state = {}
 
         v = QVBoxLayout(self); v.setContentsMargins(0, 0, 0, 0); v.setSpacing(7)
@@ -281,8 +267,7 @@ class BiomePalette(QWidget):
                 b = QPushButton(text); b.setProperty("kind", "ghost")
                 b.setStyleSheet("padding: 1px 8px; min-height: 16px; font-size: 7.5pt;")
                 b.setCursor(Qt.CursorShape.PointingHandCursor)
-                b.clicked.connect(lambda _=False, s=st: self.set_many(
-                    [x for x in self.order if x in have or not s], s))
+                b.clicked.connect(lambda _=False, s=st: self.set_many(list(self.order), s))
                 row.addWidget(b)
             row.addStretch(1)
             v.addLayout(row)
@@ -293,6 +278,36 @@ class BiomePalette(QWidget):
         self.info.setStyleSheet("font-size: 8pt;")
         v.addWidget(self.info)
         self.load(incl, excl, keep=True)
+
+    def _list(self, mc):
+        from biome_catalog import dim_biomes_for
+        self.fams, cur = [], None
+        for bid, name in dim_biomes_for(mc, self.dim):
+            if bid is None:
+                cur = (name, [])
+                self.fams.append(cur)
+                continue
+            if cur is None:
+                cur = ("Biomes", [])
+                self.fams.append(cur)
+            cur[1].append((bid, name, True))
+        self.order = [b for _f, items in self.fams for b, _n, _ok in items]
+        self.names = {b: n for _f, items in self.fams for b, n, _ok in items}
+
+    def set_mc(self, mc):
+        """(q504) Another version: its biomes, the chosen ones it lacks hidden (and kept)."""
+        if int(mc) == int(self.mc):
+            return
+        incl = self.property("value")
+        excl = self.excl.property("value") if self.excl is not None else None
+        self.mc = int(mc)
+        self._list(self.mc)
+        self.mosaic.hot = None
+        self.load(incl, excl, keep=True)
+        h = self.mosaic.place(self.mosaic.width())
+        if h != self.mosaic.height():
+            self.mosaic.setFixedHeight(h)
+        self.mosaic.update()
 
     @staticmethod
     def _ids(v):
@@ -306,6 +321,8 @@ class BiomePalette(QWidget):
     def load(self, incl, excl=None, keep=False):
         """Show these lists. keep: they are the stored ones — left as they are
         (order included) until a change by hand."""
+        self.hidden_incl = [b for b in dict.fromkeys(self._ids(incl)) if b not in self.names]
+        self.hidden_excl = [b for b in dict.fromkeys(self._ids(excl)) if b not in self.names]
         self.state = {b: 2 for b in self._ids(excl) if b in self.names}
         self.state.update({b: 1 for b in self._ids(incl) if b in self.names})
         if keep:
@@ -319,11 +336,15 @@ class BiomePalette(QWidget):
     def _store(self):
         if self.single:
             cur = next((b for b in self.order if self.state.get(b) == 1), None)
+            if cur is None and self.hidden_incl:        # (q504) kept until one is chosen here
+                cur = self.hidden_incl[0]
             self.setProperty("value", cur)
         else:
-            self.setProperty("value", [int(b) for b in self.order if self.state.get(b) == 1])
+            self.setProperty("value", [int(b) for b in self.order if self.state.get(b) == 1]
+                             + [int(b) for b in self.hidden_incl])
         if self.excl is not None:
-            self.excl.setProperty("value", [int(b) for b in self.order if self.state.get(b) == 2])
+            self.excl.setProperty("value", [int(b) for b in self.order if self.state.get(b) == 2]
+                                  + [int(b) for b in self.hidden_excl])
 
     def set_many(self, ids, st):
         changed = False
@@ -343,6 +364,7 @@ class BiomePalette(QWidget):
         if self.state.get(bid) == 1 and len(self.state) == 1:
             return
         self.state = {bid: 1}
+        self.hidden_incl = []
         self._store()
         self._refresh()
         self.changed.emit()

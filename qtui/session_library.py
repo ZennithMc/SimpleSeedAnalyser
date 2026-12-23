@@ -14,6 +14,7 @@ import datetime
 import json
 import os
 import shutil
+import time
 import uuid
 
 from PySide6.QtCore import QRectF, QSize, Qt, Signal
@@ -283,6 +284,27 @@ class SaveSessionDialog(QDialog):
         self.hint.setObjectName("Muted")
         self.hint.setWordWrap(True)
         v.addWidget(self.hint)
+        # (q516) where it goes in the library
+        from . import session_categories as sc
+        from PySide6.QtCore import QSettings
+        from PySide6.QtGui import QIcon
+        from PySide6.QtWidgets import QComboBox
+        self.cat = None
+        cats = sc.categories()
+        if cats:
+            v.addSpacing(2)
+            v.addWidget(QLabel("Category"))
+            self.cat = QComboBox()
+            self.cat.setIconSize(QSize(20, 20))
+            self.cat.addItem("Uncategorised", "")
+            for k in cats:
+                self.cat.addItem(QIcon(sc.cat_pixmap(k, 20)), k["name"], k["id"])
+            path = getattr(getattr(parent, "model", None), "path", None)
+            cur = sc.category_of(path) if is_library_path(path) else \
+                str(QSettings("SSA", "SimpleSeedAnalyser").value("sessions/last_category", "") or "")
+            self.cat.setCurrentIndex(max(0, self.cat.findData(cur)))
+            v.addWidget(self.cat)
+        v.addSpacing(4)
         bar = QHBoxLayout()
         bar.setSpacing(8)
         c = QPushButton("Cancel")
@@ -320,6 +342,17 @@ class SaveSessionDialog(QDialog):
         else:
             self.hint.setText("A new session in the library; the open one stays as it was."
                               if self.linked else "A new session in the library.")
+
+    def put_away(self, path):
+        """(q516) The saved entry in the category chosen."""
+        if self.cat is None or not is_library_path(path):
+            return
+        from . import session_categories as sc
+        from PySide6.QtCore import QSettings
+        cid = self.cat.currentData() or ""
+        QSettings("SSA", "SimpleSeedAnalyser").setValue("sessions/last_category", cid)
+        if cid != sc.category_of(path):
+            sc.assign([path], cid)
 
     def _new(self):
         if not self.new.isEnabled():
@@ -365,7 +398,14 @@ def update_meta(path, **kw):
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8", newline="\n") as f:
         f.write("\n".join(lines))
-    os.replace(tmp, path)
+    for k in range(12):                    # (q517) Windows: the file can be held a moment (antivirus…)
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if k == 11:
+                raise
+            time.sleep(0.02)
 
 
 def _when(iso):
@@ -598,11 +638,16 @@ class _CardDelegate(QStyledItemDelegate):
         p.setFont(theme.ui_font(8.2))
         when = _when(m["modified"])
         dw = p.fontMetrics().horizontalAdvance(when)
+        # (q516) a long name takes the whole line: the date goes down beside the pills
+        nf = theme.ui_font(10.2, QFont.Weight.DemiBold)
+        from PySide6.QtGui import QFontMetrics
+        low = QFontMetrics(nf).horizontalAdvance(m["name"]) > r.right() - dw - 22 - x0
         p.setPen(QColor(theme.TEXT3))
-        p.drawText(QRectF(r.right() - dw - 12, r.top() + 11, dw, 18),
-                   Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, when)
-        p.setFont(theme.ui_font(10.2, QFont.Weight.DemiBold)); p.setPen(QColor(theme.TEXT))
-        nw = r.right() - dw - 22 - x0
+        if not low:
+            p.drawText(QRectF(r.right() - dw - 12, r.top() + 11, dw, 18),
+                       Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, when)
+        p.setFont(nf); p.setPen(QColor(theme.TEXT))
+        nw = r.right() - (12 if low else dw + 22) - x0
         p.drawText(QRectF(x0, r.top() + 10, nw, 20), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                    p.fontMetrics().elidedText(m["name"], Qt.TextElideMode.ElideRight, int(nw)))
         # line 2: pills
@@ -628,6 +673,10 @@ class _CardDelegate(QStyledItemDelegate):
             p.setPen(QColor(col))
             p.drawText(pr, Qt.AlignmentFlag.AlignCenter, txt)
             x += w + 5
+        if low and x + dw + 8 < r.right() - 12:             # the pills first, the date where there is room
+            p.setFont(theme.ui_font(8.2)); p.setPen(QColor(theme.TEXT3))
+            p.drawText(QRectF(r.right() - dw - 12, y, dw, 19),
+                       Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, when)
         p.restore()
 
 
@@ -677,7 +726,7 @@ class _GalleryDelegate(QStyledItemDelegate):
 class PictureGallery(QDialog):
     """(19/11) SSA's pictures for a session: by kind (terrain, structures, the Nether…),
     a search over names and keywords (« mushroom », « ring », « sinkhole »…)."""
-    CATS = ("All", "Terrain", "Biomes", "Landscapes", "Structures", "Underground", "Nether", "End", "Abstract")
+    CATS = ("All", "Real seeds", "Terrain", "Biomes", "Landscapes", "Structures", "Underground", "Nether", "End", "Abstract")
 
     def __init__(self, parent=None, current=None):
         super().__init__(parent)
@@ -690,7 +739,7 @@ class PictureGallery(QDialog):
         t = QLabel("Choose a picture"); t.setObjectName("PageTitle"); top.addWidget(t)
         n = QLabel(_plural(len(self.items), "picture")); n.setObjectName("Muted"); top.addWidget(n)
         top.addStretch(1)
-        self.search = QLineEdit(); self.search.setPlaceholderText("mushroom, ring, sinkhole, nether…")
+        self.search = QLineEdit(); self.search.setPlaceholderText("cherry ring, island, sinkhole, village…")
         self.search.setClearButtonEnabled(True); self.search.setMinimumWidth(260)
         self.search.addAction(icons.icon("search", 16, theme.TEXT3), QLineEdit.ActionPosition.LeadingPosition)
         self.search.textChanged.connect(self._filter)
@@ -753,6 +802,7 @@ class PictureGallery(QDialog):
             ok = (cat == "All" or g["category"] == cat) and \
                 (not q or all(w in (g["title"] + " " + g["tags"] + " " + g["category"]).lower() for w in q.split()))
             it.setHidden(not ok)
+        self.list.scrollToTop()
         from . import motion
         motion.fade_in(self.list.viewport(), 180)
 
@@ -836,7 +886,7 @@ class LibraryDialog(QDialog):
         from .widgets import section_title
         self.page = page
         self.setWindowTitle("Session library")
-        self.resize(1080, 680)
+        self.resize(1140, 740)
         self.setStyleSheet(f"""
             QListWidget#LibList {{ background: transparent; border: 0; outline: 0; }}
             QListWidget#LibList::item {{ background: transparent; border: 0; padding: 0; margin: 0; }}
@@ -865,6 +915,12 @@ class LibraryDialog(QDialog):
         self.count = QLabel(""); self.count.setObjectName("LibCount")
         head.addStretch(1); head.addWidget(self.count)
         from PySide6.QtWidgets import QToolButton
+        addc = QPushButton(" Category"); addc.setProperty("kind", "ghost")          # (q516)
+        icons.bind(addc, "plus", 13)
+        addc.setStyleSheet("padding: 2px 9px; min-height: 18px; font-size: 8.5pt;")
+        addc.setToolTip("New category: its name, colour and picture are chosen on the right")
+        addc.clicked.connect(lambda: self._new_category([]))
+        head.addWidget(addc)
         fold = QToolButton(); icons.bind(fold, "folder", 15); fold.setAutoRaise(True)
         fold.setToolTip(f"Open the library folder\n{lib_dir()}\n(deleted sessions go to _trash)")
         fold.clicked.connect(self._open_folder)
@@ -874,17 +930,20 @@ class LibraryDialog(QDialog):
         self.search.setClearButtonEnabled(True)
         self.search.textChanged.connect(self._filter)
         lv.addWidget(self.search)
-        self.list = QListWidget(); self.list.setObjectName("LibList")
-        self.list.setItemDelegate(_CardDelegate(self))
-        self.list.setMouseTracking(True)
-        self.list.setVerticalScrollMode(QListWidget.ScrollMode.ScrollPerPixel)
-        self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.list.setSpacing(1)
-        self.list.currentItemChanged.connect(lambda *_: self._show())
-        self.list.itemDoubleClicked.connect(lambda *_: self._open())
+        from .session_categories import CategoryPage, LibList, RowDelegate, SelectionPage
+        from PySide6.QtCore import QTimer
+        self.list = LibList()
+        self._rows = RowDelegate(self, _CardDelegate(self))
+        self.list.setItemDelegate(self._rows)
+        self._sel_timer = QTimer(self); self._sel_timer.setSingleShot(True); self._sel_timer.setInterval(0)
+        self._sel_timer.timeout.connect(self._show)
+        self.list.itemSelectionChanged.connect(self._sel_timer.start)
+        self.list.itemDoubleClicked.connect(lambda it: "cat" not in it.data(Qt.ItemDataRole.UserRole) and self._open())
+        self.list.toggled.connect(self._toggle_cat)
+        self.list.dropped.connect(self._move_to)
+        self.list.moved.connect(self._move_cat)
         self.list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.list.customContextMenuRequested.connect(
-            lambda pos: self.list.itemAt(pos) is not None and self._picture_menu(self.list.viewport().mapToGlobal(pos)))
+        self.list.customContextMenuRequested.connect(self._list_menu)
         lv.addWidget(self.list, 1)
         row = QHBoxLayout(); row.setSpacing(6)
         self.b_new = QPushButton("  Save current session")
@@ -900,7 +959,24 @@ class LibraryDialog(QDialog):
 
         # ── right: the selected session
         right = QFrame(); right.setObjectName("LibCard")
-        rv = QVBoxLayout(right); rv.setContentsMargins(16, 12, 16, 14); rv.setSpacing(8)
+        # (q516) three faces: a session, a category, several sessions
+        from PySide6.QtWidgets import QStackedWidget
+        fv = QVBoxLayout(right); fv.setContentsMargins(16, 14, 16, 14)
+        self.pages = QStackedWidget(); fv.addWidget(self.pages)
+        one = QWidget(); self.pages.addWidget(one)
+        self.cat_page = CategoryPage(); self.pages.addWidget(self.cat_page)
+        self.cat_page.changed.connect(self.reload)
+        self.cat_page.named.connect(self._cat_named)
+        self.cat_page.openSession.connect(self._open_path)
+        self.cat_page.showSession.connect(lambda p: self.reload(select=p))
+        self.cat_page.saveHere.connect(lambda _c: self._save_current_new())
+        self.cat_page.deleteAsked.connect(self._delete_cat)
+        self.cat_page.pictureAsked.connect(self._cat_picture)
+        self.sel_page = SelectionPage(); self.pages.addWidget(self.sel_page)
+        self.sel_page.moveTo.connect(lambda c: self._move_to([m["path"] for m in self.list.selected_sessions()], c))
+        self.sel_page.newCategory.connect(
+            lambda: self._new_category([m["path"] for m in self.list.selected_sessions()]))
+        rv = QVBoxLayout(one); rv.setContentsMargins(0, 0, 0, 0); rv.setSpacing(8)
         # (15/11) the session's picture beside its name
         hd = QHBoxLayout(); hd.setSpacing(12)
         self.sign = _PicLabel(); self.sign.setFixedSize(64, 64)          # (19/11) a click: its picture
@@ -910,6 +986,7 @@ class LibraryDialog(QDialog):
         self.name = QLineEdit(); self.name.setObjectName("LibName")
         self.name.setPlaceholderText("Name")
         self.name.editingFinished.connect(self._rename)
+        self.name.textEdited.connect(self._name_typed)
         hc.addWidget(self.name)
         self.info = QLabel(""); self.info.setObjectName("LibMeta")
         self.info.setTextFormat(Qt.TextFormat.RichText)
@@ -918,7 +995,13 @@ class LibraryDialog(QDialog):
         hd.addLayout(hc, 1)
         rv.addLayout(hd)
         rv.addSpacing(4)
-        rv.addWidget(section_title("Description"))
+        # (q517) the name and the description are written while they are typed
+        self._pend = {}                                 # path -> {"name": …, "description": …} to write
+        self._pend_t = QTimer(self); self._pend_t.setSingleShot(True); self._pend_t.timeout.connect(self._flush)
+        dh = QHBoxLayout(); dh.setSpacing(8)
+        dh.addWidget(section_title("Description")); dh.addStretch(1)
+        self.saved = QLabel(""); self.saved.setObjectName("LibMeta"); dh.addWidget(self.saved)
+        rv.addLayout(dh)
         self.desc = QPlainTextEdit(); self.desc.setObjectName("LibDesc")
         self.desc.setPlaceholderText("Add a description…")
         self.desc.setToolTip("Saved automatically")
@@ -964,7 +1047,7 @@ class LibraryDialog(QDialog):
         acts.addStretch(1); acts.addWidget(self.b_del)
         rv.addLayout(acts)
         split.addWidget(right)
-        split.setSizes([400, 660])
+        split.setSizes([440, 680])
         split.setStretchFactor(1, 1)
         root.addWidget(split, 1)
         self._loading = False
@@ -976,34 +1059,285 @@ class LibraryDialog(QDialog):
 
     # ── list ────────────────────────────────────────────────────────────────
     def reload(self, select=None):
-        cur = select or (self._cur() or {}).get("path")
+        """select: an entry's path, or « cat:<id> »."""
+        from . import session_categories as sc
+        self._flush()
+        ROLE = Qt.ItemDataRole.UserRole
+        if select is None:
+            it = self.list.currentItem()
+            d = it.data(ROLE) if it is not None else None
+            if d:
+                select = f"cat:{d['cat']['id']}" if "cat" in d else d["path"]
+        many = {os.path.normcase(m["path"]) for m in self.list.selected_sessions()}
+        y = self.list.verticalScrollBar().value()
+        self.list.blockSignals(True)
         self.list.clear()
         entries = list_entries()
-        for m in entries:
-            it = QListWidgetItem()
-            it.setData(Qt.ItemDataRole.UserRole, m)
-            it.setToolTip(m["description"] or m["name"])
-            self.list.addItem(it)
-            if cur and os.path.normcase(m["path"]) == os.path.normcase(cur):
-                self.list.setCurrentItem(it)
-        if self.list.currentItem() is None and self.list.count():
-            self.list.setCurrentRow(0)
-        self.count.setText(_plural(len(entries), "session"))
+        lib = sc.load()
+        cats, of = lib["list"], lib["of"]
+        groups = [(c, [m for m in entries if of.get(os.path.basename(m["path"])) == c["id"]]) for c in cats]
+        rest = [m for m in entries if os.path.basename(m["path"]) not in of]
+        if cats and rest:
+            groups.append((dict(id="", name="Uncategorised", color=theme.TEXT3, open=lib["open0"]), rest))
+        elif not cats:
+            groups = [(None, rest)]
+        target = None
+        for c, ms in groups:
+            if c is not None:
+                it = QListWidgetItem()
+                it.setData(ROLE, dict(cat=c, n=len(ms), open=c.get("open", True), peek=ms[:4]))
+                it.setToolTip("Click: open / close  ·  drag: reorder" if c["id"] else "Click: open / close")
+                self.list.addItem(it)
+                if select == f"cat:{c['id']}":
+                    target = it
+            for k, m in enumerate(ms):
+                it = QListWidgetItem()
+                m = dict(m, _cat=c["id"] if c else "", _col=c.get("color") if c else None, _last=k == len(ms) - 1)
+                it.setData(ROLE, m)
+                it.setToolTip(m["description"] or m["name"])
+                self.list.addItem(it)
+                if select and os.path.normcase(m["path"]) == os.path.normcase(select):
+                    target = it
+                    if c is not None and not c.get("open", True):          # shown: its category opens
+                        c["open"] = True
+                        sc.update(c["id"], open=True)
+                        self._head_of(c["id"]).setData(ROLE, dict(cat=c, n=len(ms), open=True, peek=ms[:4]))
         self._filter(self.search.text())
+        if target is None:
+            target = next((self.list.item(i) for i in range(self.list.count()) if not self.list.item(i).isHidden()), None)
+        if target is not None:
+            self.list.setCurrentItem(target)
+            td = target.data(ROLE)
+            if len(many) > 1 and "cat" not in td and os.path.normcase(td["path"]) in many:
+                for i in range(self.list.count()):
+                    d = self.list.item(i).data(ROLE)
+                    if "cat" not in d and os.path.normcase(d["path"]) in many and not self.list.item(i).isHidden():
+                        self.list.item(i).setSelected(True)
+        self.list.blockSignals(False)
+        self.list.verticalScrollBar().setValue(y)
+        if target is not None:
+            self.list.scrollToItem(target)
+        self.count.setText(_plural(len(entries), "session") +
+                           (f"  ·  {len(cats)} categor{'y' if len(cats) == 1 else 'ies'}" if cats else ""))
         self._show()
 
+    def _cat_named(self, cid, name):
+        """(q517) A category's name being typed: its header follows."""
+        h = self._head_of(cid)
+        if h is not None:
+            d = h.data(Qt.ItemDataRole.UserRole)
+            d["cat"] = dict(d["cat"], name=name)
+            h.setData(Qt.ItemDataRole.UserRole, d)
+
+    def _head_of(self, cid):
+        for i in range(self.list.count()):
+            d = self.list.item(i).data(Qt.ItemDataRole.UserRole)
+            if "cat" in d and d["cat"]["id"] == cid:
+                return self.list.item(i)
+        return None
+
     def _filter(self, text):
+        """Name / description / the category's name; a search opens what it finds."""
         t = text.strip().lower()
+        head, hit, all_in = None, False, False
+        opened = True
+
+        def close(h, found):
+            if h is not None:
+                h.setHidden(bool(t) and not found)
         for i in range(self.list.count()):
             it = self.list.item(i)
             m = it.data(Qt.ItemDataRole.UserRole)
-            it.setHidden(bool(t) and t not in (m["name"] + " " + m["description"]).lower())
+            if "cat" in m:
+                close(head, hit)
+                head, opened = it, m["open"]
+                all_in = bool(t) and t in m["cat"]["name"].lower() and bool(m["cat"]["id"])
+                hit = all_in
+                continue
+            ok = not t or all_in or t in (m["name"] + " " + m["description"]).lower()
+            hit = hit or ok
+            it.setHidden(not ok or (not t and not opened))
+        close(head, hit)
 
     def _cur(self):
         it = self.list.currentItem()
-        return it.data(Qt.ItemDataRole.UserRole) if it is not None else None
+        d = it.data(Qt.ItemDataRole.UserRole) if it is not None else None
+        return d if d and "cat" not in d else None
+
+    # ── (q516) categories ────────────────────────────────────────────────────
+    def _toggle_cat(self, cid):
+        from . import motion, session_categories as sc
+        if self.search.text().strip():
+            return
+        h = self._head_of(cid)
+        if h is None:
+            return
+        d = h.data(Qt.ItemDataRole.UserRole)
+        on = not d["open"]
+        d["open"] = on
+        d["cat"]["open"] = on
+        h.setData(Qt.ItemDataRole.UserRole, d)
+        sc.update(cid, open=on)
+        self._filter("")
+        turn = self._rows.turn
+
+        def step(t):
+            turn[cid] = t if on else 1.0 - t
+            self.list.viewport().update()
+
+        def done():
+            turn.pop(cid, None)
+            self.list.viewport().update()
+        if motion.enabled():
+            motion.run(self.list, 190, step, done)
+        self.list.setCurrentItem(h)
+        if on:                                     # what just opened is seen
+            r = self.list.row(h)
+            last = r
+            while last + 1 < self.list.count() and "cat" not in self.list.item(last + 1).data(Qt.ItemDataRole.UserRole):
+                last += 1
+            self.list.scrollToItem(self.list.item(last))
+            self.list.scrollToItem(h)
+
+    def _new_category(self, paths):
+        from . import session_categories as sc
+        cid = sc.create()
+        if paths:
+            sc.assign(paths, cid)
+        self.search.clear()
+        self.reload(select=f"cat:{cid}")
+        self.cat_page.edit_name()
+
+    def _move_to(self, paths, cid):
+        from . import session_categories as sc
+        paths = [p for p in paths if p and sc.category_of(p) != cid]
+        if not paths:
+            return
+        sc.assign(paths, cid)
+        self.reload(select=paths[0] if len(paths) == 1 else f"cat:{cid}")
+
+    def _move_cat(self, cid, before):
+        from . import session_categories as sc
+        sc.move(cid, before)
+        self.reload(select=f"cat:{cid}")
+
+    def _delete_cat(self, cid):
+        from . import session_categories as sc
+        c = sc.category(cid)
+        if c is None:
+            return
+        n = sum(1 for v in sc.load()["of"].values() if v == cid)
+        if n and QMessageBox.question(self, "Delete the category",
+                                      f"Delete the category “{c['name']}”?\n\nIts {_plural(n, 'session')} "
+                                      "are kept (uncategorised).") != QMessageBox.StandardButton.Yes:
+            return
+        sc.remove(cid)
+        self.reload()
+
+    def _cat_picture(self, cid, at):
+        from . import session_categories as sc
+        if cid:
+            self._picture_menu(at, sc.pic_key(cid))
+
+    def _list_menu(self, pos):
+        from PySide6.QtGui import QIcon
+        from PySide6.QtWidgets import QMenu
+        from . import session_categories as sc
+        it = self.list.itemAt(pos)
+        if it is None:
+            return
+        at = self.list.viewport().mapToGlobal(pos)
+        d = it.data(Qt.ItemDataRole.UserRole)
+        menu = QMenu(self)
+        if "cat" in d:
+            cid = d["cat"]["id"]
+            if not cid:
+                return
+            ids = [c["id"] for c in sc.categories()]
+            k = ids.index(cid) if cid in ids else 0
+            a_ren = menu.addAction(icons.icon("edit", 16), "Rename…")
+            a_pic = menu.addAction(icons.icon("palette", 16), "Picture…")
+            menu.addSeparator()
+            a_up = menu.addAction("Move up"); a_up.setEnabled(k > 0)
+            a_dn = menu.addAction("Move down"); a_dn.setEnabled(k < len(ids) - 1)
+            menu.addSeparator()
+            a_del = menu.addAction(icons.icon("trash", 16), "Delete the category…")
+            got = menu.exec(at)
+            if got is None:
+                return
+            if got is a_ren:
+                self._show(); self.cat_page.edit_name()
+            elif got is a_pic:
+                self._cat_picture(cid, at)
+            elif got is a_up:
+                self._move_cat(cid, ids[k - 1])
+            elif got is a_dn:
+                self._move_cat(cid, ids[k + 2] if k + 2 < len(ids) else None)
+            elif got is a_del:
+                self._delete_cat(cid)
+            return
+        ses = self.list.selected_sessions()
+        if not any(m["path"] == d["path"] for m in ses):
+            ses = [d]
+        a_open = menu.addAction(icons.icon("folder", 16), "Open in the editor") if len(ses) == 1 else None
+        sub = menu.addMenu(icons.icon("sessions", 16),
+                           "Move to" if len(ses) == 1 else f"Move the {len(ses)} sessions to")
+        acts = {}
+        for c in sc.categories():
+            a = sub.addAction(QIcon(sc.cat_pixmap(c, 18)), c["name"].replace("&", "&&"))
+            a.setEnabled(any(m.get("_cat") != c["id"] for m in ses))
+            acts[a] = c["id"]
+        if acts:
+            sub.addSeparator()
+        a_new = sub.addAction(icons.icon("plus", 16), "New category…")
+        if any(m.get("_cat") for m in ses):
+            acts[sub.addAction("Uncategorised")] = ""
+        a_pic = None
+        if len(ses) == 1:
+            menu.addSeparator()
+            a_pic = menu.addAction(icons.icon("palette", 16), "Picture…")
+        got = menu.exec(at)
+        if got is None:
+            return
+        paths = [m["path"] for m in ses]
+        if got is a_open:
+            self._open_path(paths[0])
+        elif got is a_new:
+            self._new_category(paths)
+        elif got is a_pic:
+            self._picture_menu(at)
+        elif got in acts:
+            self._move_to(paths, acts[got])
+
+    def _here(self):
+        """The category what is saved / imported goes to: the one selected."""
+        it = self.list.currentItem()
+        d = it.data(Qt.ItemDataRole.UserRole) if it is not None else None
+        return "" if not d else d["cat"]["id"] if "cat" in d else d.get("_cat", "")
 
     def _show(self):
+        self._flush()
+        self.saved.setText("")
+        # (q516) several sessions / a category / one session
+        it = self.list.currentItem()
+        d = it.data(Qt.ItemDataRole.UserRole) if it is not None else None
+        many = self.list.selected_sessions()
+        page = 0
+        if len(many) > 1:
+            self.sel_page.show_sel(many)
+            page = 2
+        elif d and "cat" in d:
+            cid = d["cat"]["id"]
+            ms = [x for x in (self.list.item(i).data(Qt.ItemDataRole.UserRole) for i in range(self.list.count()))
+                  if "cat" not in x and x.get("_cat") == cid]
+            self.cat_page.show_cat(d["cat"], ms)
+            page = 1
+        if self.pages.currentIndex() != page:
+            self.pages.setCurrentIndex(page)
+            from . import motion
+            motion.fade_in(self.pages.currentWidget(), 160)
+        if page:
+            return
         m = self._cur()
         on = m is not None
         for w in (self.name, self.desc, self.b_open, self.b_update, self.b_dup, self.b_exp, self.b_prev,
@@ -1067,9 +1401,10 @@ class LibraryDialog(QDialog):
         self.tree.expandAll()
 
     # ── (19/11) the picture of an entry ──────────────────────────────────────
-    def _picture_menu(self, at):
+    def _picture_menu(self, at, key=None):
+        """key: a category's picture (session_categories.pic_key), else the selected session's."""
         from PySide6.QtWidgets import QApplication, QMenu
-        m = self._cur()
+        m = self._cur() if key is None else dict(path=key)
         if not m:
             return
         spec = picture_of(m["path"])
@@ -1086,7 +1421,8 @@ class LibraryDialog(QDialog):
         a_cur = menu.addAction(brand.sigil(seed, 16), f"Sigil of the current seed  ({seed})")
         a_any = menu.addAction(icons.icon("dice", 16), "Sigil of a seed…")
         menu.addSeparator()
-        a_def = menu.addAction(icons.icon("sessions", 16), "Its conditions' icons")
+        a_def = menu.addAction(icons.icon("sessions" if key is None else "folder", 16),
+                               "Its conditions' icons" if key is None else "No picture (its colour)")
         a_def.setCheckable(True); a_def.setChecked(spec is None)
         got = menu.exec(at)
         if got is None:
@@ -1099,7 +1435,7 @@ class LibraryDialog(QDialog):
                     return
                 set_picture(m["path"], dict(kind="preset", name=d.chosen))
             elif got is a_img:
-                path, _ = QFileDialog.getOpenFileName(self, "A picture for this session", user_path(),
+                path, _ = QFileDialog.getOpenFileName(self, "Choose a picture", user_path(),
                                                       "Pictures (*.png *.jpg *.jpeg *.bmp *.webp *.gif)")
                 if not path:
                     return
@@ -1129,33 +1465,73 @@ class LibraryDialog(QDialog):
         self.list.viewport().update()
         self._show()
         from . import motion
-        motion.fade_in(self.sign, 260)
+        motion.fade_in(self.sign if key is None else self.cat_page.pic, 260)
 
     # ── actions ─────────────────────────────────────────────────────────────
     def _rename(self):
         m = self._cur()
         if not m or self._loading:
             return
-        new = self.name.text().strip()
-        if not new or new == m["name"]:
-            self.name.setText(m["name"])
-            return
-        update_meta(m["path"], name=new)
-        self.page.library_renamed(m["path"], new)
-        self.reload(select=m["path"])
+        self._flush()
+        self.name.setText(m["name"])                    # (as typed; an empty name: the last one)
+
+    def _name_typed(self, txt):
+        if txt.strip():
+            self._typed(name=txt.strip())
 
     def _desc_changed(self):
+        self._typed(description=self.desc.toPlainText())
+
+    def _typed(self, **kw):
+        """(q517) The name / description being typed: in the list at once, in the file a quarter
+        of a second later (and before anything else is done with the session)."""
         m = self._cur()
         if not m or self._loading:
             return
-        update_meta(m["path"], description=self.desc.toPlainText())
-        m["description"] = self.desc.toPlainText()
-        self.list.currentItem().setToolTip(m["description"] or m["name"])
+        it = self.list.currentItem()
+        m.update(kw)
+        it.setData(Qt.ItemDataRole.UserRole, m)         # (Qt gives copies: the entry kept its old text)
+        it.setToolTip(m["description"] or m["name"])
         self.list.viewport().update()
+        self._pend.setdefault(m["path"], {}).update(kw)
+        self.saved.setText("Saving…")
+        self._pend_t.start(250)
+
+    def _flush(self):
+        self._pend_t.stop()
+        pend, self._pend = self._pend, {}
+        for path, kw in pend.items():
+            if not os.path.exists(path):
+                continue
+            try:
+                update_meta(path, **kw)
+            except OSError as ex:                       # tried again until it goes in
+                self._pend[path] = kw
+                self.saved.setText(f"Not saved yet: {ex.strerror or ex}")
+                self._pend_t.start(1000)
+                continue
+            if "name" in kw:
+                self.page.library_renamed(path, kw["name"])
+            if "description" in kw:
+                self.page.library_described(path, kw["description"])
+            self.saved.setText("Saved ✓")
+
+    def done(self, r):
+        self._flush()
+        super().done(r)
+
+    def closeEvent(self, e):
+        self._flush()
+        super().closeEvent(e)
 
     def _open(self):
         m = self._cur()
-        if m and self.page.open_library_entry(m["path"]):
+        if m:
+            self._open_path(m["path"])
+
+    def _open_path(self, path):
+        self._flush()
+        if self.page.open_library_entry(path):
             self.accept()
 
     def _save_current_new(self):
@@ -1166,8 +1542,12 @@ class LibraryDialog(QDialog):
                                         text=self.page.model.name)
         if not ok or not name.strip():
             return
+        here = self._here()
         path = self.page.save_to_library(name.strip())
         if path:
+            if here:
+                from . import session_categories as sc
+                sc.assign([path], here)
             self.reload(select=path)
 
     def _replace(self):
@@ -1202,9 +1582,13 @@ class LibraryDialog(QDialog):
         m = self._cur()
         if not m:
             return
+        self._flush()
         p = new_entry_path()
         shutil.copyfile(m["path"], p)
         update_meta(p, name=m["name"] + " (copy)", created=now_iso())
+        if m.get("_cat"):
+            from . import session_categories as sc
+            sc.assign([p], m["_cat"])
         try:
             copy_picture(m["path"], p)
         except Exception:                               # noqa: BLE001 — the copy keeps its icons
@@ -1215,6 +1599,7 @@ class LibraryDialog(QDialog):
         m = self._cur()
         if not m:
             return
+        self._flush()
         safe = "".join(ch for ch in m["name"] if ch not in '<>:"/\\|?*').strip() or "session"
         path, _ = QFileDialog.getSaveFileName(self, "Export the session", user_path(safe + ".session"),
                                               "Sessions (*.session)")
@@ -1224,7 +1609,7 @@ class LibraryDialog(QDialog):
     def _import(self):
         paths, _ = QFileDialog.getOpenFileNames(self, "Import sessions", user_path(),
                                                 "Sessions (*.session);;All files (*.*)")
-        last = None
+        last, here = None, self._here()
         for src in paths:
             p = new_entry_path()
             shutil.copyfile(src, p)
@@ -1233,6 +1618,9 @@ class LibraryDialog(QDialog):
             if meta["name"] == os.path.splitext(os.path.basename(p))[0]:
                 kw["name"] = os.path.splitext(os.path.basename(src))[0]
             update_meta(p, **kw)
+            if here:
+                from . import session_categories as sc
+                sc.assign([p], here)
             last = p
         if last:
             self.reload(select=last)
@@ -1254,6 +1642,8 @@ class LibraryDialog(QDialog):
         shutil.move(m["path"], os.path.join(trash, os.path.basename(m["path"])))
         try:
             drop_picture(m["path"])
+            from . import session_categories as sc
+            sc.forget(m["path"])
         except Exception:                               # noqa: BLE001
             pass
         self.page.library_deleted(m["path"])

@@ -35,6 +35,13 @@ from .widgets import FlowLayout, user_path
 GOLD = "#f5b942"                      # the library's own colour (its star)
 GRID = 8                              # the board's snapping step
 MIME = "application/x-ssa-seed"
+MIME_SHELF = "application/x-ssa-shelf"         # (18/12) a library dragged to another place in the sidebar
+# (18/12) the icons a library can wear: structures (their own colours), then a few of SSA's (in the library's colour)
+SHELF_ICONS = ("village", "zombie_village", "pillager_outpost", "mansion", "monument", "desert_pyramid",
+               "jungle_temple", "swamp_hut", "igloo", "ancient_city", "ruined_portal", "stronghold",
+               "trial_chambers", "trail_ruins", "shipwreck", "buried_treasure", "fortress", "bastion", "end_city",
+               "spawn", "star_fill", "map", "forest", "chest", "globe", "cube3d", "bolt", "spark", "target",
+               "thermo", "pin", "dice")
 MAP_STRUCTS = ("village", "pillager_outpost", "mansion", "monument", "desert_pyramid", "jungle_temple",
                "swamp_hut", "igloo", "ancient_city", "ruined_portal", "stronghold")
 # (19/11 ter) what a mini-map can be coloured by: the biomes, or a noise map; (12/12) Exact Y too
@@ -60,7 +67,7 @@ def struct_ok(key, mc):
 
 def _mc(version):
     import cubiomes_wrap as cw
-    return cw.MC_VERSIONS.get(version) or cw.MC_VERSIONS[list(cw.MC_VERSIONS)[-1]]
+    return cw.MC_VERSIONS.get(version) or cw.MC_VERSIONS[cw.DROPDOWN_VERSIONS[-1]]
 
 
 def world_key(s):
@@ -377,13 +384,34 @@ def _rise(w, dx=0, dy=14, ms=420, delay=0):
     QTimer.singleShot(int(delay), go)
 
 
+# (18/12) the cover's format, the same on the library's card and on Home: its picture is cropped to
+# COVER_W × COVER_H (the middle of the image), its last COVER_FADE pixels melt into the card
+COVER_W, COVER_H, COVER_FADE = 232, 128, 40
+
+
+def _cover_block(s):
+    """(18/12) The block that is the seed's cover: the one chosen (« Use as the cover »), else its
+    first screenshot, else its first mini-map (None: none, the spawn at 1:16 then)."""
+    board = s.get("board", [])
+
+    def ok(b):
+        return b["kind"] == "map" or (b["kind"] == "shot" and os.path.isfile(image_path(b["id"])))
+    cid = s.get("cover_block")
+    if cid:
+        b = next((b for b in board if b["id"] == cid), None)
+        if b is not None and ok(b):
+            return b
+    b = next((b for b in board if b["kind"] == "shot" and ok(b)), None)
+    return b if b is not None else next((b for b in board if b["kind"] == "map"), None)
+
+
 def _cover_image(s):
-    """The picture that stands for a seed: its first screenshot, else its saved cover map."""
-    for b in s.get("board", []):
-        if b["kind"] == "shot" and os.path.isfile(image_path(b["id"])):
-            img = QImage(image_path(b["id"]))
-            if not img.isNull():
-                return img
+    """The picture that stands for a seed: its cover screenshot, else its saved cover map."""
+    b = _cover_block(s)
+    if b is not None and b["kind"] == "shot":
+        img = QImage(image_path(b["id"]))
+        if not img.isNull():
+            return img
     p = thumb_path(s["id"])
     if os.path.isfile(p):
         img = QImage(p)
@@ -392,12 +420,102 @@ def _cover_image(s):
     return None
 
 
+def cover_request(s, owner, win=None):
+    """(18/12) The cover of s as it is now (None: not made yet), and, when it is missing or behind its
+    mini-map, a new one asked of the renderer for owner — the cover mini-map as it shows on the board
+    (token ("map", block id)), else the spawn at 1:16 (token: the seed's id). The library's card and
+    Home ask the same way, so they show the same picture."""
+    img = _cover_image(s)
+    mb = cover_map(s)
+    if mb is not None and s.get("cover") != cover_key(mb):
+        # (20/11) the board's mini-map, as it shows there (not the spawn at 1:16)
+        d = mb["data"]
+        sc, w, h = view_cells(map_bpp(d), mb["w"], mb["h"])
+        renderer().request(owner, ("map", mb["id"]), world_key(s), d.get("x") or 0, d.get("z") or 0, sc, w, h,
+                           structs=map_structs(d), around_spawn=d.get("x") is None, noise=map_noise(d, win))
+    elif img is None:                       # made in the background, kept as a thumbnail
+        renderer().request(owner, s["id"], world_key(s), 0, 0, 16, 180, 96, structs=False, around_spawn=True)
+    return img
+
+
+def cover_received(s, token, img, info):
+    """(18/12) A cover asked by cover_request has come: a mini-map is saved as the cover (cover_saved
+    follows); the spawn's picture is kept as the thumbnail and given back (None: nothing to show)."""
+    if isinstance(token, tuple) and token[0] == "map":
+        mb = next((b for b in (s or {}).get("board", []) if b["id"] == token[1]), None)
+        if mb is not None and isinstance(img, QImage) and not img.isNull():
+            save_map_cover(s, mb, img, info)
+        return None
+    if isinstance(img, QImage) and not img.isNull():
+        try:
+            img.save(thumb_path(s["id"]))
+        except Exception:                    # noqa: BLE001
+            pass
+        return img
+    return None
+
+
+def find_world(seed, mc, large):
+    """(18/12) The kept seed of this world (seed, mc number, large biomes), None: not in the library."""
+    key = (int(seed), int(mc), bool(large))
+    return next((s for s in store().seeds if world_key(s) == key), None)
+
+
+def shot_as_cover(win, seed, mc, large, img, caption=""):
+    """(18/12) A picture (the 3D view's) added to the board of the seed's world and chosen as its cover;
+    the seed is kept in the library first when it is not there yet. Returns the kept seed (None: no image)."""
+    if img is None or img.isNull():
+        return None
+    import cubiomes_wrap as cw
+    from .seed_store import new_id
+    s = find_world(seed, mc, large)
+    if s is None:
+        w = getattr(win, "world", None)
+        ver = w.version_name if w is not None and cw.MC_VERSIONS.get(w.version_name) == int(mc) else \
+            next((n for n, v in reversed(list(cw.MC_VERSIONS.items())) if v == int(mc)), None)
+        s = store().add_seed(int(seed), ver, bool(large))
+    bid = new_id()
+    img.save(image_path(bid), "PNG")
+    bw = 360
+    bh = max(160, min(480, int(bw * img.height() / max(1, img.width()))))
+    board = s.setdefault("board", [])
+    y = max([b["y"] + b["h"] for b in board] + [0]) + 24        # under the blocks already there
+    board.append(dict(id=bid, kind="shot", x=24, y=round(y / GRID) * GRID, w=bw, h=round(bh / GRID) * GRID,
+                      z=max([b.get("z", 0) for b in board] + [0]) + 1, data=dict(caption=caption)))
+    s["cover_block"] = bid
+    store().touch(seed=s)
+    lib = getattr(win, "_seed_library", None)                    # its page open: the board again
+    try:
+        if lib is not None and lib.page.s is s:
+            lib.page.board.load(s)
+    except RuntimeError:
+        pass
+    renderer().cover_saved.emit(s["id"])
+    return s
+
+
+def cover_pixmap(img, w, radius):
+    """(18/12) img cropped as a cover w wide (the height follows COVER_W × COVER_H)."""
+    return _rounded(img, w, round(w * COVER_H / COVER_W), radius, top_only=True)
+
+
+def cover_fade(p, cr, bg):
+    """(18/12) The cover's foot melting into the card (cr: where the cover is drawn)."""
+    fh = cr.height() * COVER_FADE / COVER_H
+    fade = QLinearGradient(0, cr.bottom() - fh, 0, cr.bottom())
+    c0 = QColor(bg)
+    c0.setAlphaF(0.0)
+    fade.setColorAt(0, c0)
+    fade.setColorAt(1, bg)
+    p.fillRect(QRectF(cr.left(), cr.bottom() - fh, cr.width(), fh), fade)
+
+
 # ── the overview: shelves, cards ─────────────────────────────────────────────
 class SeedCard(QWidget):
     """A seed on its shelf: the cover (its world from above, or its first screenshot), its name,
     number, version and tags; a star for the favourites. Lifts a little under the mouse."""
     opened = Signal(str)
-    W, H, CH = 244, 214, 128
+    W, H, CH = COVER_W + 12, 214, COVER_H
 
     def __init__(self, s, parent=None):
         super().__init__(parent)
@@ -411,20 +529,9 @@ class SeedCard(QWidget):
         self._load_cover()
 
     def _load_cover(self):
-        img = _cover_image(self.s)
+        img = cover_request(self.s, ("card", self.s["id"]), getattr(self.window(), "win", None))
         if img is not None:
-            self._cover = _rounded(img, self.W - 12, self.CH, 14, top_only=True)
-        mb = cover_map(self.s)
-        if mb is not None and self.s.get("cover") != cover_key(mb):
-            # (20/11) the board's first mini-map, as it shows there (not the spawn at 1:16)
-            d = mb["data"]
-            sc, w, h = view_cells(map_bpp(d), mb["w"], mb["h"])
-            renderer().request(("card", self.s["id"]), ("map", mb["id"]), world_key(self.s), d.get("x") or 0,
-                               d.get("z") or 0, sc, w, h, structs=map_structs(d), around_spawn=d.get("x") is None,
-                               noise=map_noise(d, getattr(self.window(), "win", None)))
-        elif img is None:                       # made in the background, kept as a thumbnail
-            renderer().request(("card", self.s["id"]), self.s["id"], world_key(self.s), 0, 0, 16,
-                               180, 96, structs=False, around_spawn=True)
+            self._cover = cover_pixmap(img, self.W - 12, 14)
 
     def cover_in(self, img):
         if img is None:                         # no picture (a version gone…): the sigil's colours
@@ -440,7 +547,7 @@ class SeedCard(QWidget):
                 img.save(thumb_path(self.s["id"]))
             except Exception:
                 pass
-        self._cover = _rounded(img, self.W - 12, self.CH, 14, top_only=True)
+        self._cover = cover_pixmap(img, self.W - 12, 14)
         self.update()
 
     def _star_rect(self):
@@ -535,11 +642,7 @@ class SeedCard(QWidget):
             p.fillPath(path, gr)
             p.restore()
             QTimer.singleShot(40, self.update)
-        fade = QLinearGradient(0, cr.bottom() - 40, 0, cr.bottom())   # the cover melts into the card
-        c0 = QColor(bg); c0.setAlphaF(0.0)
-        fade.setColorAt(0, c0)
-        fade.setColorAt(1, bg)
-        p.fillRect(QRectF(cr.left(), cr.bottom() - 40, cr.width(), 40), fade)
+        cover_fade(p, cr, bg)                                         # the cover melts into the card
         sg = brand.sigil(int(self.s["seed"]), 34)                    # the sigil, half on the cover
         p.drawPixmap(QRectF(r.left() + 12, cr.bottom() - 22, 34, 34), sg, QRectF(sg.rect()))
         sr = self._star_rect().translated(0, -lift)                   # the favourite star
@@ -578,13 +681,23 @@ class SeedCard(QWidget):
             x += tw + 5
 
 
-class _ShelfButton(QPushButton):
-    """A library in the sidebar: its colour, its name, how many seeds; seeds can be dropped on it."""
-    dropped = Signal(str, str)                     # shelf id, seed id
+def shelf_icon(key, size, color):
+    """(18/12) The pixmap of a library's icon (a structure's, or one of SSA's in the library's colour)."""
+    from . import struct_icons
+    if struct_icons.known(key):
+        return struct_icons.pixmap(key, size)
+    return icons.pixmap(key, size, color)
 
-    def __init__(self, sid, text, color, count):
+
+class _ShelfButton(QPushButton):
+    """A library in the sidebar: its colour (or its icon), its name, how many seeds; seeds can be
+    dropped on it; (18/12) dragged, it goes to another place in the list."""
+    dropped = Signal(str, str)                     # shelf id, seed id
+    moved = Signal(str, str, bool)                 # (18/12) the library dragged, the one dropped on, after it
+
+    def __init__(self, sid, text, color, count, icon=None):
         super().__init__()
-        self.sid, self.color, self.count = sid, color, count
+        self.sid, self.color, self.count, self.icon = sid, color, count, icon
         self.setText(text)
         self.setObjectName("ShelfButton")
         self.setCheckable(True)
@@ -592,18 +705,75 @@ class _ShelfButton(QPushButton):
         self.setFixedHeight(36)
         self.setAcceptDrops(sid not in ("__all", "__fav"))
         self._flash = 0.0
+        self._press = None
+        self._ins = None                           # (18/12) where a dragged library would go: "above" / "below"
+
+    def _user(self):
+        return self.sid not in ("__all", "__fav")
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton and self._user():
+            self._press = e.position()
+        super().mousePressEvent(e)
+
+    def mouseMoveEvent(self, e):
+        if self._press is not None and (e.position() - self._press).manhattanLength() > 10:
+            self._press = None                     # (18/12) a drag: to another place in the list
+            self.setDown(False)
+            d = QDrag(self)
+            md = QMimeData()
+            md.setData(MIME_SHELF, self.sid.encode())
+            d.setMimeData(md)
+            pm = self.grab()
+            d.setPixmap(pm)
+            d.setHotSpot(QPoint(int(self._press_x(e)), pm.height() // 2))
+            d.exec(Qt.DropAction.MoveAction)
+            return
+        super().mouseMoveEvent(e)
+
+    def _press_x(self, e):
+        return max(0, min(self.width() - 1, e.position().x()))
+
+    def mouseReleaseEvent(self, e):
+        self._press = None
+        super().mouseReleaseEvent(e)
+
+    def _shelf_drag(self, e):
+        md = e.mimeData()
+        return md.hasFormat(MIME_SHELF) and bytes(md.data(MIME_SHELF)).decode() != self.sid
 
     def dragEnterEvent(self, e):
         if e.mimeData().hasFormat(MIME):
             e.acceptProposedAction()
             self._flash = 0.6
             self.update()
+        elif self._shelf_drag(e):
+            e.acceptProposedAction()
+            self._ins = "above" if e.position().y() < self.height() / 2 else "below"
+            self.update()
+
+    def dragMoveEvent(self, e):
+        if self._shelf_drag(e):
+            e.acceptProposedAction()
+            ins = "above" if e.position().y() < self.height() / 2 else "below"
+            if ins != self._ins:
+                self._ins = ins
+                self.update()
+        else:
+            super().dragMoveEvent(e)
 
     def dragLeaveEvent(self, e):
         self._flash = 0.0
+        self._ins = None
         self.update()
 
     def dropEvent(self, e):
+        if self._shelf_drag(e):
+            after = self._ins == "below"
+            self._ins = None
+            self.update()
+            self.moved.emit(bytes(e.mimeData().data(MIME_SHELF)).decode(), self.sid, after)
+            return
         sid = bytes(e.mimeData().data(MIME)).decode()
         self.dropped.emit(self.sid, sid)
 
@@ -630,10 +800,17 @@ class _ShelfButton(QPushButton):
         elif self.sid == "__all":
             st = icons.pixmap("seed_library", 15, theme.TEXT2)
             p.drawPixmap(QRectF(12, r.center().y() - 7.5, 15, 15), st, QRectF(st.rect()))
+        elif self.icon:                            # (18/12) the library's icon
+            st = shelf_icon(self.icon, 17, self.color)
+            p.drawPixmap(QRectF(11, r.center().y() - 8.5, 17, 17), st, QRectF(st.rect()))
         else:
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(c)
             p.drawEllipse(QPointF(19.5, r.center().y()), 5, 5)
+        if self._ins is not None:                  # (18/12) where the dragged library would go
+            y = r.top() + 0.5 if self._ins == "above" else r.bottom() - 0.5
+            p.setPen(QPen(QColor(theme.ACCENT), 2.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.drawLine(QPointF(r.left() + 8, y), QPointF(r.right() - 8, y))
         p.setPen(QColor(theme.TEXT if self.isChecked() else theme.TEXT2))
         p.setFont(theme.ui_font(9.4, QFont.Weight.DemiBold if self.isChecked() else QFont.Weight.Normal))
         p.drawText(QRectF(36, r.top(), r.width() - 80, r.height()), Qt.AlignmentFlag.AlignVCenter,
@@ -763,10 +940,7 @@ class Overview(QWidget):
         if isinstance(owner, tuple) and owner[0] == "card":
             c = self.cards.get(owner[1])
             if isinstance(token, tuple) and token[0] == "map":        # a mini-map cover
-                s = store().get(owner[1])
-                mb = next((b for b in (s or {}).get("board", []) if b["id"] == token[1]), None)
-                if mb is not None and isinstance(img, QImage) and not img.isNull():
-                    save_map_cover(s, mb, img, info)                  # (→ cover_saved → the card)
+                cover_received(store().get(owner[1]), token, img, info)   # (→ cover_saved → the card)
                 return
             if c is not None:
                 try:
@@ -792,10 +966,12 @@ class Overview(QWidget):
         rows += [(h["id"], h["name"], h["color"], sum(1 for s in st.seeds if h["id"] in s.get("shelves", [])))
                  for h in st.shelves]
         for sid, text, col, n in rows:
-            b = _ShelfButton(sid, text, col, n)
+            h = st.shelf(sid) if sid not in ("__all", "__fav") else None
+            b = _ShelfButton(sid, text, col, n, (h or {}).get("icon"))
             b.setChecked(sid == self.shelf)
             b.clicked.connect(lambda _c=False, k=sid: self.show_shelf(k))
             b.dropped.connect(self._drop_on_shelf)
+            b.moved.connect(self._move_shelf)
             if sid not in ("__all", "__fav"):
                 b.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
                 b.customContextMenuRequested.connect(lambda pos, k=sid, w=b: self._shelf_menu(k, w.mapToGlobal(pos)))
@@ -808,15 +984,105 @@ class Overview(QWidget):
             store().touch(seed=s)
             self._fill_shelves()
 
+    def _move_shelf(self, moving, target, after):
+        """(18/12) The library moving goes just before (after: just after) the library target."""
+        sh = store().shelves
+        a = next((h for h in sh if h["id"] == moving), None)
+        if a is None or moving == target or store().shelf(target) is None:
+            return
+        sh.remove(a)
+        i = next(i for i, h in enumerate(sh) if h["id"] == target)
+        sh.insert(i + 1 if after else i, a)
+        store().touch("shelves")
+
     def _shelf_menu(self, shid, at):
+        from PySide6.QtWidgets import QGridLayout, QWidgetAction
+        from .seed_store import SHELF_COLORS
+        h = store().shelf(shid)
+        if h is None:
+            return
         m = QMenu(self)
         a_ren = m.addAction("Rename…")
+        # (18/12) its colour: the 8 of the libraries, or any
+        cm = m.addMenu("Colour")
+        picks = {}
+        for c in SHELF_COLORS:
+            sw = QPixmap(28, 28)
+            sw.setDevicePixelRatio(2)
+            sw.fill(Qt.GlobalColor.transparent)
+            q = QPainter(sw)
+            q.setRenderHint(QPainter.RenderHint.Antialiasing)
+            q.setPen(QPen(QColor(theme.TEXT), 1.4) if c.lower() == str(h.get("color", "")).lower() else Qt.PenStyle.NoPen)
+            q.setBrush(QColor(c))
+            q.drawEllipse(QRectF(1.5, 1.5, 11, 11))
+            q.end()
+            picks[cm.addAction(QIcon(sw), c)] = c
+        cm.addSeparator()
+        a_col = cm.addAction("Custom…")
+        # (18/12) its icon: a grid of them (or none: the colour dot)
+        im = m.addMenu("Icon")
+        box = QWidget()
+        g = QGridLayout(box)
+        g.setContentsMargins(8, 8, 8, 8)
+        g.setSpacing(4)
+        chosen = {}
+
+        def pick(key):
+            chosen["icon"] = key
+            m.close()
+        for i, key in enumerate(SHELF_ICONS):
+            tb = QToolButton()
+            tb.setAutoRaise(True)
+            tb.setFixedSize(34, 34)
+            tb.setIconSize(QSize(22, 22))
+            tb.setIcon(QIcon(shelf_icon(key, 22, h["color"])))
+            tb.setCheckable(True)
+            tb.setChecked(h.get("icon") == key)
+            from . import struct_icons
+            tb.setToolTip(struct_icons.label(key) if struct_icons.known(key) else "")
+            tb.setCursor(Qt.CursorShape.PointingHandCursor)
+            tb.clicked.connect(lambda _c=False, k=key: pick(k))
+            g.addWidget(tb, i // 8, i % 8)
+        wa = QWidgetAction(im)
+        wa.setDefaultWidget(box)
+        im.addAction(wa)
+        im.addSeparator()
+        a_noic = im.addAction("No icon (the colour dot)")
+        a_noic.setEnabled(bool(h.get("icon")))
+        # (18/12) its place in the list (or drag it there)
+        sh = store().shelves
+        idx = next(i for i, x in enumerate(sh) if x["id"] == shid)
+        m.addSeparator()
+        a_up = m.addAction("Move up")
+        a_up.setEnabled(idx > 0)
+        a_dn = m.addAction("Move down")
+        a_dn.setEnabled(idx < len(sh) - 1)
+        m.addSeparator()
         a_del = m.addAction("Delete this library (the seeds stay)")
         got = m.exec(at)
         h = store().shelf(shid)
         if h is None:
             return
-        if got is a_ren:
+        if "icon" in chosen:
+            h["icon"] = chosen["icon"]
+            store().touch("shelves")
+        elif got in picks:
+            h["color"] = picks[got]
+            store().touch("shelves")
+        elif got is a_col:
+            from .color_picker import pick_color
+            c = pick_color(self, h["color"], "Library colour")
+            if c is not None:
+                h["color"] = c.name()
+                store().touch("shelves")
+        elif got is a_noic:
+            h.pop("icon", None)
+            store().touch("shelves")
+        elif got in (a_up, a_dn):
+            j = idx - 1 if got is a_up else idx + 1
+            sh[idx], sh[j] = sh[j], sh[idx]
+            store().touch("shelves")
+        elif got is a_ren:
             name, ok = QInputDialog.getText(self, "Library", "Name:", text=h["name"])
             if ok and name.strip():
                 h["name"] = name.strip()
@@ -1008,6 +1274,12 @@ class Block(QFrame):
         hh.addStretch(1)
         self.tools = hh
         self._tool_btns = []
+        self.cover_btn = None
+        self._is_cov = False
+        if b["kind"] in ("shot", "map"):           # (18/12) a screenshot or a mini-map can be the seed's cover
+            self.cover_btn = self._tool("star", "Use as the seed's cover", self._make_cover)
+            hh.addWidget(self.cover_btn)
+            self.sync_cover()
         x = self._tool("close", "Remove this block", self._remove)
         hh.addWidget(x)
         self.head.setFixedHeight(26)
@@ -1156,6 +1428,26 @@ class Block(QFrame):
     def _remove(self):
         self.board.remove_block(self)
 
+    # (18/12) the seed's cover
+    def is_cover(self):
+        b = _cover_block(self.s)
+        return b is not None and b["id"] == self.b["id"]
+
+    def sync_cover(self):
+        if self.cover_btn is None:
+            return
+        on = self._is_cov = self.is_cover()
+        icons.bind(self.cover_btn, "star_fill" if on else "star", 14, GOLD if on else "text2", GOLD if on else "text")
+        self.cover_btn.setToolTip("The seed's cover (Library and Home)" if on else "Use as the seed's cover")
+        self.update()
+
+    def _make_cover(self):
+        if self.is_cover():
+            return
+        self.s["cover_block"] = self.b["id"]
+        store().touch(seed=self.s)
+        self.board.cover_changed(None)
+
     def paintEvent(self, e):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -1166,6 +1458,21 @@ class Block(QFrame):
         p.setBrush(bg)
         p.drawRoundedRect(r, 14, 14)
         self.paint_content(p, r)
+        if self._is_cov and self._hov < 0.98:
+            # (18/12) « Cover »: a small gold chip in the corner (under the mouse the star of the head says it)
+            p.save()
+            p.setOpacity(1.0 - self._hov)
+            cp = QRectF(r.left() + 10, r.top() + 10, 66, 20)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(10, 14, 22, 170))
+            p.drawRoundedRect(cp, 10, 10)
+            st = icons.pixmap("star_fill", 12, GOLD)
+            p.drawPixmap(QRectF(cp.left() + 7, cp.top() + 4, 12, 12), st, QRectF(st.rect()))
+            p.setPen(QColor(GOLD))
+            p.setFont(theme.ui_font(7.8, QFont.Weight.DemiBold))
+            p.drawText(QRectF(cp.left() + 23, cp.top(), cp.width() - 27, cp.height()),
+                       Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, "Cover")
+            p.restore()
         if self._hov > 0.02:                                  # the head band, the corner
             hb = QColor(10, 14, 22)
             hb.setAlphaF(0.55 * self._hov)
@@ -1597,10 +1904,10 @@ class MapBlock(Block):
 
 
 def cover_map(s):
-    """The mini-map that is the seed's cover: the first of its board (None: a screenshot leads)."""
-    if any(b["kind"] == "shot" and os.path.isfile(image_path(b["id"])) for b in s.get("board", [])):
-        return None
-    return next((b for b in s.get("board", []) if b["kind"] == "map"), None)
+    """The mini-map that is the seed's cover: the one chosen, else the first of its board (None: a
+    screenshot is the cover)."""
+    b = _cover_block(s)
+    return b if b is not None and b["kind"] == "map" else None
 
 
 def cover_key(b):
@@ -1973,6 +2280,21 @@ class Board(QWidget):
         self.cover_changed(None)
 
     def cover_changed(self, w):
+        """w None: a block came, went or was chosen as the cover — the cover may be another one now:
+        the blocks' stars, the cover mini-map saved again when behind, and the cards, the seed's
+        header and Home told (cover_saved). w a mini-map: it was drawn again (it saved itself)."""
+        if w is None and self.s is not None:
+            for blk in list(self.blocks):
+                try:
+                    blk.sync_cover()
+                except RuntimeError:
+                    pass
+            cm = cover_map(self.s)
+            mb = next((blk for blk in self.blocks if cm is not None and blk.b is cm), None)
+            if mb is not None and getattr(mb, "img", None) is not None and self.s.get("cover") != cover_key(cm):
+                mb._save_cover()                                    # (→ cover_saved)
+            else:
+                renderer().cover_saved.emit(self.s["id"])
         self.changed_cover.emit()
 
     def dragEnterEvent(self, e):
@@ -2515,20 +2837,30 @@ class _MapCanvas(QWidget):
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawRoundedRect(fr, 12, 12)
         if getattr(self.ed, "is_cover", False):
-            # (12/12) the seed's card in the library shows the middle of the mini-map at its own
-            # format, and its foot (sigil, name) covers the bottom: the part really seen, in gold
-            cw_, ch_, foot = SeedCard.W - 12, SeedCard.CH, 40
-            k = max(cw_ / bw, ch_ / bh)
-            vw, vh = cw_ / k, ch_ / k
-            cr = QRectF(c.x() - vw / 2, c.y() - vh / 2, vw, vh * (ch_ - foot) / ch_)
+            # (18/12) the seed's cover, the same on its library card and on Home: the middle of the
+            # mini-map at the cover's format; its foot melts into the card (shaded here, as it fades)
+            k = max(COVER_W / bw, COVER_H / bh)
+            vw, vh = COVER_W / k, COVER_H / k
+            cr = QRectF(c.x() - vw / 2, c.y() - vh / 2, vw, vh)
+            fh = vh * COVER_FADE / COVER_H
+            shade = QLinearGradient(0, cr.bottom() - fh, 0, cr.bottom())
+            shade.setColorAt(0, QColor(10, 14, 22, 0))
+            shade.setColorAt(1, QColor(10, 14, 22, 150))
+            p.save()
+            clip = QPainterPath()
+            clip.addRoundedRect(cr, 10, 10)
+            p.setClipPath(clip)
+            p.fillRect(QRectF(cr.left(), cr.bottom() - fh, cr.width(), fh), shade)
+            p.restore()
             gq = QColor(GOLD)
             gq.setAlpha(200)
             p.setPen(QPen(gq, 1.4, Qt.PenStyle.DashLine))
+            p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawRoundedRect(cr, 10, 10)
             p.setFont(theme.ui_font(7.6, QFont.Weight.DemiBold))
             p.setPen(gq)
             p.drawText(QRectF(cr.left() + 8, cr.top() + 4, cr.width() - 16, 16),
-                       Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "Library card")
+                       Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "Cover (Library + Home)")
         # labels
         if self._hot:
             from . import struct_icons
@@ -2588,9 +2920,8 @@ class MapEditor(QDialog):
                     blk = b
                     break
         # (12/12) this mini-map is (or will be) the seed's cover: the editor also frames what its card shows
-        shot = any(b["kind"] == "shot" and os.path.isfile(image_path(b["id"])) for b in s.get("board", []))
-        first = next((b for b in s.get("board", []) if b["kind"] == "map"), None)
-        self.is_cover = not shot and (first is None if self.new else first is blk)
+        cb = _cover_block(s)                                  # (18/12) the cover chosen counts too
+        self.is_cover = cb is None if self.new else (cb is not None and cb is blk)
         self.setObjectName("MapEditor")
         self.setWindowTitle("Mini-map")
         self.resize(1100, 720)
@@ -2815,7 +3146,7 @@ class MapEditor(QDialog):
             for pt in b["data"].get("points", []):
                 try:
                     px, pz = int(float(pt.get("x"))), int(float(pt.get("z")))
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     continue
                 out.append((pt.get("name") or f"{px}, {pz}", lambda px=px, pz=pz: (px, pz)))
         return out
@@ -2832,7 +3163,7 @@ class MapEditor(QDialog):
     def _typed(self):
         try:
             self._go(int(float(self.ex.text().replace(" ", ""))), int(float(self.ez.text().replace(" ", ""))))
-        except ValueError:
+        except (ValueError, OverflowError):
             self._fill_xz()
 
     def _go_to(self, pt):

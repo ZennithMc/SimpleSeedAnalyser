@@ -22,6 +22,12 @@
 #include "terrainnoise.h"
 #include "rng.h"
 
+/* (23/12) fmin / fmax without a call (never a NaN here: the same values) */
+static inline double min2(double a, double b) { return a < b ? a : b; }
+static inline double max2(double a, double b) { return a > b ? a : b; }
+#define fmin min2
+#define fmax max2
+
 #if defined(_WIN32)
   #define CV_EXPORT __declspec(dllexport)
 #else
@@ -47,6 +53,7 @@ typedef struct {
     uint64_t aqLo, aqHi;            /* aquifer positional random factory */
     void *work;                     /* per-context buffers (one context per thread) */
     void *ccache;                   /* (31/10) cv_top's corner columns (kept across seeds) */
+    void *csrc;                     /* (22/12) what the carvers of each chunk around dig (cv_source) */
     void *pscache;                  /* (31/10) preliminary surfaces (aquifers), per position */
     int large;                      /* (09/12) Large Biomes: the climate's _large noises (the terrain's shape) */
 } CaveCtx;
@@ -106,12 +113,12 @@ CV_EXPORT int cv_init_large(void *p, int mc, uint64_t seed, int large)
 {
     CaveCtx *c = (CaveCtx *)p;
     sin_init();
-    void *work = c->work, *cc = c->ccache, *ps = c->pscache;
+    void *work = c->work, *cc = c->ccache, *ps = c->pscache, *cs = c->csrc;
     if (c->large != (large != 0)) {                 /* the caches are keyed by seed and version only */
         free(cc); free(ps); cc = ps = NULL;
     }
     memset(c, 0, sizeof(*c));
-    c->work = work; c->ccache = cc; c->pscache = ps;
+    c->work = work; c->ccache = cc; c->pscache = ps; c->csrc = cs;
     c->large = large != 0;
     if (!setupTerrainNoise(&c->tn, mc < MC_1_18 ? MC_1_18 : mc, large ? LARGE_BIOMES : 0)) return 0;   /* 1.18 → 26.2 */
     if (!initTerrainNoise(&c->tn, seed, DIM_OVERWORLD)) return 0;
@@ -220,6 +227,7 @@ typedef struct {
     int slQX, slQZ; int sl[SL_N * SL_N]; int slOk[SL_N * SL_N];
     int deepDark;                      /* 1.19+: no fluid in the deep dark region */
     int skipAbove;                     /* 26.x: above it, the global fluid directly */
+    int nOk, nx, ny, nz, nX[12], nY[12], nZ[12];     /* (23/12) the centres around the last cell */
 } Aquifer;
 
 static int aq_surface(Aquifer *a, int x, int z);
@@ -396,43 +404,48 @@ static int aq_substance(Aquifer *a, int x, int y, int z, double density)
     if (y > a->skipAbove) return fluid_at(g, y);
     if (fluid_at(g, y) == B_LAVA) return B_LAVA;
     int ax = (x - 5) >> 4, ay = cvFloorDiv(y + 1, 12), az = (z - 5) >> 4;
-    int d1 = 0x7fffffff, d2 = 0x7fffffff, d3 = 0x7fffffff;
-    int g1[3] = {0}, g2[3] = {0}, g3[3] = {0};
-    for (int i = 0; i <= 1; i++)
-        for (int j = -1; j <= 1; j++)
-            for (int k = 0; k <= 1; k++) {
-                int gx = ax + i, gy = ay + j, gz = az + k;
-                int id = aq_index(a, gx, gy, gz);
-                int lx, ly, lz;
-                if (id >= 0 && a->locOk[id]) { lx = a->locX[id]; ly = a->locY[id]; lz = a->locZ[id]; }
-                else {
-                    aq_location(a, gx, gy, gz, &lx, &ly, &lz);
-                    if (id >= 0) { a->locX[id] = lx; a->locY[id] = ly; a->locZ[id] = lz; a->locOk[id] = 1; }
-                }
-                int dx = lx - x, dy = ly - y, dz = lz - z;
-                int nd = dx * dx + dy * dy + dz * dz;
-                if (d1 >= nd) {
-                    memcpy(g3, g2, sizeof g3); memcpy(g2, g1, sizeof g2);
-                    g1[0] = gx; g1[1] = gy; g1[2] = gz;
-                    d3 = d2; d2 = d1; d1 = nd;
-                } else if (d2 >= nd) {
-                    memcpy(g3, g2, sizeof g3);
-                    g2[0] = gx; g2[1] = gy; g2[2] = gz;
-                    d3 = d2; d2 = nd;
-                } else if (d3 >= nd) {
-                    g3[0] = gx; g3[1] = gy; g3[2] = gz;
-                    d3 = nd;
-                }
+    /* (23/12) the 12 centres around are the same for all the blocks of a cell (16 x 12 x 16): kept; the three
+     * nearest by one sort key: the distance, then the last met first (the game's >=) */
+    if (!a->nOk || ax != a->nx || ay != a->ny || az != a->nz) {
+        a->nOk = 1; a->nx = ax; a->ny = ay; a->nz = az;
+        for (int q = 0; q < 12; q++) {
+            int gx = ax + q / 6, gy = ay + q / 2 % 3 - 1, gz = az + q % 2;
+            int id = aq_index(a, gx, gy, gz);
+            int lx, ly, lz;
+            if (id >= 0 && a->locOk[id]) { lx = a->locX[id]; ly = a->locY[id]; lz = a->locZ[id]; }
+            else {
+                aq_location(a, gx, gy, gz, &lx, &ly, &lz);
+                if (id >= 0) { a->locX[id] = lx; a->locY[id] = ly; a->locZ[id] = lz; a->locOk[id] = 1; }
             }
+            a->nX[q] = lx; a->nY[q] = ly; a->nZ[q] = lz;
+        }
+    }
+    int key[12];
+    for (int q = 0; q < 12; q++) {
+        int dx = a->nX[q] - x, dy = a->nY[q] - y, dz = a->nZ[q] - z;
+        key[q] = (dx * dx + dy * dy + dz * dz) * 16 + 15 - q;
+    }
+    int k1 = 0x7fffffff, k2 = 0x7fffffff, k3 = 0x7fffffff;
+    for (int q = 0; q < 12; q++) {
+        const int k = key[q];
+        const int m1 = k < k1 ? k : k1, r1 = k < k1 ? k1 : k;
+        const int m2 = r1 < k2 ? r1 : k2, r2 = r1 < k2 ? k2 : r1;
+        k1 = m1; k2 = m2; k3 = r2 < k3 ? r2 : k3;
+    }
+    const int d1 = k1 >> 4, d2 = k2 >> 4, d3 = k3 >> 4;
+#define AQ_CELL(g, k) const int g[3] = { ax + (15 - (k & 15)) / 6, ay + (15 - (k & 15)) / 2 % 3 - 1, az + (15 - (k & 15)) % 2 }
+    AQ_CELL(g1, k1);
     Fluid s1 = aq_status(a, g1[0], g1[1], g1[2]);
     double sim12 = similarity(d1, d2);
     int state = fluid_at(s1, y);
     if (sim12 <= 0.0) return state;
     if (state == B_WATER && fluid_at(globalFluid(y - 1), y - 1) == B_LAVA) return state;
     double barrier = NAN;
+    AQ_CELL(g2, k2);
     Fluid s2 = aq_status(a, g2[0], g2[1], g2[2]);
     double b12 = sim12 * pressure(a, x, y, z, &barrier, s1, s2);
     if (density + b12 > 0.0) return B_SOLID;
+    AQ_CELL(g3, k3);
     Fluid s3 = aq_status(a, g3[0], g3[1], g3[2]);
     double sim13 = similarity(d1, d3);
     if (sim13 > 0.0) {
@@ -545,6 +558,7 @@ typedef struct {
     uint8_t *cset;             /* (27/11) optional: each cell a carver reached → its carve state + 1 (whatever the
                                   block: the surface extensions — eroded badlands pillars, frozen-ocean icebergs —
                                   are carved in the game too) */
+    int cx0, cx1, cy0, cy1, cz0, cz1;   /* (22/12) only this part (in the chunk: 0..15, y, 0..15; both ends in) */
 } Carve;
 
 static void carve_cell(Carve *cv, int lx, int y, int lz)
@@ -567,6 +581,53 @@ static void carve_cell(Carve *cv, int lx, int y, int lz)
 
 typedef int (*SkipFn)(void *ud, double xd, double yd, double zd, int y);
 
+/* (22/12) What the carvers that start in one chunk dig, whatever the chunk being carved: each ellipsoid in the
+ * game's order. A tunnel is given up for a chunk it can no longer reach (canReach, which depends on that chunk):
+ * `end` is then the next ellipsoid to look at (after the tunnel and those it splits into). Kept per context for
+ * the 17 x 17 chunks around: a neighbour chunk, or another 8-block layer of the same one, does not run the
+ * tunnels again. */
+typedef struct {
+    double x, y, z, hr, vr, fl;      /* fl: the floor level (caves) */
+    float th; int left, end;         /* canReach: thickness, steps left (-1: always there) */
+    float x0, x1, z0, z1;            /* what the tunnel from here on covers (its `end` range) */
+} CvEl;
+typedef struct { uint64_t seed; int mc, cx, cz, ok, n[3], cap; CvEl *e; float *wf; } CvSrc;
+#define CS_W 24                      /* (> 17: the chunks around stay when the next one is asked) */
+#define CS_N (CS_W * CS_W)
+
+typedef struct { CvSrc *s; int n, oom; } Rec;
+
+static int rec_add(Rec *q, double x, double y, double z, double hr, double vr, double fl, float th, int left)
+{
+    CvSrc *s = q->s;
+    if (q->n == s->cap) {
+        int c = s->cap ? 2 * s->cap : 64;
+        CvEl *e = (CvEl *)realloc(s->e, (size_t)c * sizeof(CvEl));
+        if (!e) { q->oom = 1; return -1; }
+        s->e = e; s->cap = c;
+    }
+    CvEl *e = &s->e[q->n];
+    e->x = x; e->y = y; e->z = z; e->hr = hr; e->vr = vr; e->fl = fl; e->th = th; e->left = left; e->end = -1;
+    return q->n++;
+}
+/* ellipsoids a .. n - 1 are one tunnel (and those it splits into): where each may stop, what is left covers */
+static void rec_close(Rec *q, int a)
+{
+    CvEl *e = q->s->e;
+    float x0 = 1e30f, x1 = -1e30f, z0 = 1e30f, z1 = -1e30f;
+    for (int i = q->n - 1; i >= a; i--) {
+        float r = (float)(fabs(e[i].hr) + 2.0);
+        const float ex = (float)e[i].x, ez = (float)e[i].z;      /* (23/12: no call to fminf / fmaxf) */
+        if (ex - r < x0) x0 = ex - r;
+        if (ex + r > x1) x1 = ex + r;
+        if (ez - r < z0) z0 = ez - r;
+        if (ez + r > z1) z1 = ez + r;
+        if (e[i].end < 0) {                      /* (not one of a split, closed before) */
+            e[i].end = q->n; e[i].x0 = x0; e[i].x1 = x1; e[i].z0 = z0; e[i].z1 = z1;
+        }
+    }
+}
+
 static void carveEllipsoid(Carve *cv, double x, double y, double z, double hr, double vr, SkipFn skip, void *ud)
 {
     double mx = (cv->cx << 4) + 8, mz = (cv->cz << 4) + 8;
@@ -579,12 +640,24 @@ static void carveEllipsoid(Carve *cv, double x, double y, double z, double hr, d
     int y1 = mfloor(y + vr) + 1;        if (y1 > 312) y1 = 312;
     int z0 = mfloor(z - hr) - minZ - 1; if (z0 < 0) z0 = 0;
     int z1 = mfloor(z + hr) - minZ;     if (z1 > 15) z1 = 15;
+    if (x0 < cv->cx0) x0 = cv->cx0;             /* (22/12) the part asked */
+    if (x1 > cv->cx1) x1 = cv->cx1;
+    if (z0 < cv->cz0) z0 = cv->cz0;
+    if (z1 > cv->cz1) z1 = cv->cz1;
+    if (y0 < cv->cy0 - 1) y0 = cv->cy0 - 1;
+    if (y1 > cv->cy1) y1 = cv->cy1;
+    if (y1 <= y0) return;
+    {   /* (22/12) none of the layers asked: nothing to do */
+        int b0 = (y0 + 1 + 64) >> 3, b1 = (y1 + 64) >> 3;
+        if (!((cv->bands >> b0) & ((2ULL << (b1 - b0)) - 1))) return;
+    }
     for (int ix = x0; ix <= x1; ix++) {
         double xd = ((double)(minX + ix) + 0.5 - x) / hr;
         for (int iz = z0; iz <= z1; iz++) {
             double zd = ((double)(minZ + iz) + 0.5 - z) / hr;
             if (xd * xd + zd * zd >= 1.0) continue;
             for (int wy = y1; wy > y0; wy--) {
+                if (!((cv->bands >> ((wy + 64) >> 3)) & 1)) continue;
                 double yd = ((double)wy - 0.5 - y) / vr;
                 if (skip(ud, xd, yd, zd, wy)) continue;
                 carve_cell(cv, ix, wy, iz);
@@ -593,10 +666,10 @@ static void carveEllipsoid(Carve *cv, double x, double y, double z, double hr, d
     }
 }
 
-static int canReach(Carve *cv, double x, double z, int step, int total, float th)
+static int canReach(Carve *cv, double x, double z, int left, float th)
 {
     double xd = x - ((cv->cx << 4) + 8), zd = z - ((cv->cz << 4) + 8);
-    double rem = (double)(total - step);
+    double rem = (double)left;
     double rr = (double)(th + 2.0f + 16.0f);
     return xd * xd + zd * zd - rem * rem <= rr * rr;
 }
@@ -608,9 +681,10 @@ static int caveSkip(void *ud, double xd, double yd, double zd, int y)
     return xd * xd + yd * yd + zd * zd >= 1.0;
 }
 
-static void caveTunnel(Carve *cv, int64_t seed, double x, double y, double z, double hm, double vm,
+static void caveTunnel(Rec *q, int64_t seed, double x, double y, double z, double hm, double vm,
                        float th, float yaw, float pitch, int step, int dist, double ys, double *floorLv)
 {
+    int first = q->n;
     JR r; jr_set(&r, (uint64_t)seed);
     int split = jr_int(&r, dist / 2) + dist / 4;
     int steep = jr_int(&r, 6) == 0;
@@ -631,18 +705,19 @@ static void caveTunnel(Carve *cv, int64_t seed, double x, double y, double z, do
         { float a1 = jr_float(&r), a2 = jr_float(&r), a3 = jr_float(&r); yr += (a1 - a2) * a3 * 4.0f; }
         if (s == split && th > 1.0f) {
             int64_t sa = jr_long(&r); float ta = jr_float(&r) * 0.5f + 0.5f;
-            caveTunnel(cv, sa, x, y, z, hm, vm, ta, yaw - 1.5707964f, pitch / 3.0f, s, dist, 1.0, floorLv);
+            caveTunnel(q, sa, x, y, z, hm, vm, ta, yaw - 1.5707964f, pitch / 3.0f, s, dist, 1.0, floorLv);
             int64_t sb = jr_long(&r); float tb = jr_float(&r) * 0.5f + 0.5f;
-            caveTunnel(cv, sb, x, y, z, hm, vm, tb, yaw + 1.5707964f, pitch / 3.0f, s, dist, 1.0, floorLv);
+            caveTunnel(q, sb, x, y, z, hm, vm, tb, yaw + 1.5707964f, pitch / 3.0f, s, dist, 1.0, floorLv);
+            rec_close(q, first);
             return;
         }
         if (jr_int(&r, 4) == 0) continue;
-        if (!canReach(cv, x, z, s, dist, th)) return;
-        carveEllipsoid(cv, x, y, z, hr * hm, vr * vm, caveSkip, floorLv);
+        rec_add(q, x, y, z, hr * hm, vr * vm, *floorLv, th, dist - s);
     }
+    rec_close(q, first);
 }
 
-static void caveCarve(Carve *cv, JR *r, int scx, int scz, int yMin, int yMax)
+static void caveCarve(Rec *q, JR *r, int scx, int scz, int yMin, int yMax)
 {
     int maxDist = (4 * 2 - 1) << 4;
     int a = jr_int(r, 15);
@@ -661,7 +736,7 @@ static void caveCarve(Carve *cv, JR *r, int scx, int scz, int yMin, int yMax)
             float rad = 1.0f + jr_float(r) * 6.0f;
             double hr = 1.5 + (double)(msin(1.5707964f) * rad);
             double vr = hr * yscale;
-            carveEllipsoid(cv, x + 1.0, y, z, hr, vr, caveSkip, &fl);
+            { int f0 = q->n; rec_add(q, x + 1.0, y, z, hr, vr, fl, 0.0f, -1); rec_close(q, f0); }
             tunnels += jr_int(r, 4);
         }
         for (int i = 0; i < tunnels; i++) {
@@ -671,7 +746,7 @@ static void caveCarve(Carve *cv, JR *r, int scx, int scz, int yMin, int yMax)
             if (jr_int(r, 10) == 0) { float a1 = jr_float(r), a2 = jr_float(r); th *= a1 * a2 * 3.0f + 1.0f; }
             int dist = maxDist - jr_int(r, maxDist / 4);
             int64_t ts = jr_long(r);
-            caveTunnel(cv, ts, x, y, z, hm, vm, th, yaw, pitch, 0, dist, 1.0, &fl);
+            caveTunnel(q, ts, x, y, z, hm, vm, th, yaw, pitch, 0, dist, 1.0, &fl);
         }
     }
 }
@@ -684,8 +759,9 @@ static int canyonSkip(void *ud, double xd, double yd, double zd, int y)
     return (xd * xd + zd * zd) * (double)u->wf[yi - 1] + yd * yd / 6.0 >= 1.0;
 }
 
-static void canyonCarve(Carve *cv, JR *r, int scx, int scz)
+static void canyonCarve(Rec *rec, JR *r, int scx, int scz, float *wf)
 {
+    int first = rec->n;
     int maxDist = (4 * 2 - 1) * 16;
     double x = (scx << 4) + jr_int(r, 16);
     int y = jr_int(r, 67 - 10 + 1) + 10;
@@ -704,6 +780,7 @@ static void canyonCarve(Carve *cv, JR *r, int scx, int scz)
         if (j == 0 || jr_int(&q, 3) == 0) { float a1 = jr_float(&q), a2 = jr_float(&q); f = 1.0f + a1 * a2; }
         u.wf[j] = f * f;
     }
+    memcpy(wf, u.wf, sizeof u.wf);
     float yr = 0.0f, xr = 0.0f;
     double px = x, py = y, pz = z;
     for (int s = 0; s < dist; s++) {
@@ -727,9 +804,9 @@ static void canyonCarve(Carve *cv, JR *r, int scx, int scz)
         { float a1 = jr_float(&q), a2 = jr_float(&q), a3 = jr_float(&q); xr += (a1 - a2) * a3 * 2.0f; }
         { float a1 = jr_float(&q), a2 = jr_float(&q), a3 = jr_float(&q); yr += (a1 - a2) * a3 * 4.0f; }
         if (jr_int(&q, 4) == 0) continue;
-        if (!canReach(cv, px, pz, s, dist, th)) return;
-        carveEllipsoid(cv, px, py, pz, hr, vr, canyonSkip, &u);
+        rec_add(rec, px, py, pz, hr, vr, 0.0, th, dist - s);
     }
+    rec_close(rec, first);
 }
 
 static void largeFeatureSeed(JR *r, uint64_t seed, int cx, int cz)
@@ -740,16 +817,55 @@ static void largeFeatureSeed(JR *r, uint64_t seed, int cx, int cz)
     jr_set(r, (uint64_t)k);
 }
 
+/* what the carvers of chunk (scx, scz) dig (NULL: no memory) */
+static const CvSrc *cv_source(CaveCtx *c, int scx, int scz)
+{
+    if (!c->csrc && !(c->csrc = calloc(CS_N, sizeof(CvSrc)))) return NULL;
+    CvSrc *s = &((CvSrc *)c->csrc)[((scx % CS_W + CS_W) % CS_W) * CS_W + (scz % CS_W + CS_W) % CS_W];
+    if (s->ok && s->seed == c->seed && s->mc == c->mc && s->cx == scx && s->cz == scz) return s;
+    Rec q = {s, 0, 0};
+    s->ok = 0; s->seed = c->seed; s->mc = c->mc; s->cx = scx; s->cz = scz;
+    for (int l = 0; l < 3; l++) {
+        JR r;
+        largeFeatureSeed(&r, c->seed + (uint64_t)l, scx, scz);
+        if (jr_float(&r) <= (l == 0 ? 0.15f : l == 1 ? 0.07f : 0.01f)) {
+            if (l == 0) caveCarve(&q, &r, scx, scz, -56, 180);
+            else if (l == 1) caveCarve(&q, &r, scx, scz, -56, 47);
+            else {
+                if (!s->wf && !(s->wf = (float *)malloc(384 * sizeof(float)))) return NULL;
+                canyonCarve(&q, &r, scx, scz, s->wf);
+            }
+        }
+        s->n[l] = q.n;
+    }
+    if (q.oom) return NULL;
+    if (!q.n) { free(s->e); s->e = NULL; s->cap = 0; }          /* (most chunks: nothing is kept) */
+    else if (s->cap > 2 * q.n) {
+        CvEl *e = (CvEl *)realloc(s->e, (size_t)q.n * sizeof(CvEl));
+        if (e) { s->e = e; s->cap = q.n; }
+    }
+    s->ok = 1;
+    return s;
+}
+static void cv_sources_free(CaveCtx *c)
+{
+    CvSrc *s = (CvSrc *)c->csrc;
+    if (!s) return;
+    for (int i = 0; i < CS_N; i++) { free(s[i].e); free(s[i].wf); }
+    free(s); c->csrc = NULL;
+}
+
 /* ----------------------------------------------------------------- export --- */
 typedef struct {
     double cor[5][5][49][5]; Aquifer aq; Carve cv;
     Aquifer taq; int ta_ok, ta_cx, ta_cz, ta_mc; uint64_t ta_seed;   /* (31/10) cv_top's, per chunk */
+    void *bx;                        /* (22/12) cv_box's buffers (BoxW) */
     void *priv;                      /* (31/10) 25 private corner columns (cc_pin) */
     uint8_t *rawcopy;                /* (22/11) the 3D view: the noise before the carvers, copied here */
     uint8_t *csetcopy;               /* (27/11) the 3D view: the carvers' cells (Carve.cset) */
 } Work;
 
-CV_EXPORT void cv_free(void *p) { if (p) { if (((CaveCtx *)p)->work) free(((Work *)((CaveCtx *)p)->work)->priv); free(((CaveCtx *)p)->work); free(((CaveCtx *)p)->ccache); free(((CaveCtx *)p)->pscache); free(p); } }
+CV_EXPORT void cv_free(void *p) { if (p) { cv_sources_free((CaveCtx *)p); if (((CaveCtx *)p)->work) { free(((Work *)((CaveCtx *)p)->work)->priv); free(((Work *)((CaveCtx *)p)->work)->bx); } free(((CaveCtx *)p)->work); free(((CaveCtx *)p)->ccache); free(((CaveCtx *)p)->pscache); free(p); } }
 
 /* out[(y+64)*256 + z*16 + x] for the chunk (cx,cz): 0 solid, 1 air, 2 water, 3 lava.
  * boxes: nbox BURY boxes (minX minY minZ maxX maxY maxZ). flags: bit0 = ignore the
@@ -757,7 +873,8 @@ CV_EXPORT void cv_free(void *p) { if (p) { if (((CaveCtx *)p)->work) free(((Work
 /* (31/10) the corner columns of cv_top, computed lazily from the top down and kept
  * (a jigsaw village asks for hundreds of nearby columns: 4 × 4 share their corners) */
 typedef struct {
-    uint64_t seed; int mc, bx, bz, low;      /* low: lowest row with its bound (49: none) */
+    uint64_t seed; int mc, bx, bz, low;      /* low >= 0: the entry is valid */
+    uint64_t hub;                            /* (SSA spawn) bit r: ub[r] / sl[r] computed */
     double dep, fac, jag;
     uint64_t full;                           /* bit r: v[r] computed */
     double ub[49];                           /* an upper bound of v[r][0] (cornerUpperBound) */
@@ -805,7 +922,7 @@ static int cc_pin(CaveCtx *c, const int *bx, const int *bz, int n, CornerCol **o
 
 static void cc_init(CaveCtx *c, CornerCol *e, int bx, int bz)
 {
-    e->seed = c->seed; e->mc = c->mc; e->bx = bx; e->bz = bz; e->low = 49; e->full = 0;
+    e->seed = c->seed; e->mc = c->mc; e->bx = bx; e->bz = bz; e->low = 49; e->hub = 0; e->full = 0;
     float np[4]; climateAt(c, bx, bz, np, NULL);
     e->dep = offsetAt(c, np);
     e->fac = getSpline(c->tn.factorSpline, np);
@@ -816,10 +933,11 @@ static void cc_init(CaveCtx *c, CornerCol *e, int bx, int bz)
 
 static double cc_ub(CaveCtx *c, CornerCol *e, int cy)
 {
-    while (e->low > cy) {
-        int r = e->low - 1;
-        e->ub[r] = cornerUpperBound(&c->tn, e->bx, -64 + r * 8, e->bz, e->dep, e->fac, e->jag, &e->sl[r]);
-        e->low = r;
+    /* (SSA spawn) each row on its own (they do not depend on each other): a lone
+       layer (cv_chunk_bands) no longer computes every row above it */
+    if (!((e->hub >> cy) & 1)) {
+        e->ub[cy] = cornerUpperBound(&c->tn, e->bx, -64 + cy * 8, e->bz, e->dep, e->fac, e->jag, &e->sl[cy]);
+        e->hub |= 1ULL << cy;
     }
     return e->ub[cy];
 }
@@ -914,19 +1032,17 @@ static int cv_chunk_impl(void *p, int cx, int cz, const int *boxes, int nbox,
         for (int ry = 0; ry < 8; ry++) {
             int y = y0 + ry;
             double ty = ry / 8.0;
+            double ay[5][5][5], ax[5][5];        /* (22/12) y, then x, then z: each only when it changes */
+            for (int i = 0; i < 5; i++) for (int k = 0; k < 5; k++) for (int n = 0; n < 5; n++)
+                ay[i][k][n] = mlerp(ty, cor[i][k][cy][n], cor[i][k][cy + 1][n]);
             for (int lx = 0; lx < 16; lx++) {
                 int ix = lx >> 2; double tx = (lx & 3) / 4.0;
+                for (int k = 0; k < 5; k++) for (int n = 0; n < 5; n++)
+                    ax[k][n] = mlerp(tx, ay[ix][k][n], ay[ix + 1][k][n]);
                 for (int lz = 0; lz < 16; lz++) {
                     int iz = lz >> 2; double tz = (lz & 3) / 4.0;
                     double v[5];
-                    for (int n = 0; n < 5; n++) {
-                        double a00 = mlerp(ty, cor[ix][iz][cy][n],     cor[ix][iz][cy + 1][n]);
-                        double a10 = mlerp(ty, cor[ix + 1][iz][cy][n], cor[ix + 1][iz][cy + 1][n]);
-                        double a01 = mlerp(ty, cor[ix][iz + 1][cy][n], cor[ix][iz + 1][cy + 1][n]);
-                        double a11 = mlerp(ty, cor[ix + 1][iz + 1][cy][n], cor[ix + 1][iz + 1][cy + 1][n]);
-                        double z0 = mlerp(tx, a00, a10), z1 = mlerp(tx, a01, a11);
-                        v[n] = mlerp(tz, z0, z1);
-                    }
+                    for (int n = 0; n < 5; n++) v[n] = mlerp(tz, ax[iz][n], ax[iz + 1][n]);
                     double s = mclamp(v[0], -1.0, 1.0);
                     s = s / 2.0 - s * s * s / 24.0;
                     double nd = (v[1] >= -1000000.0 && v[1] < 0.0) ? 64.0
@@ -943,24 +1059,197 @@ static int cv_chunk_impl(void *p, int cx, int cz, const int *boxes, int nbox,
     if (flags & 2) return 0;
     if (w->rawcopy) { memcpy(w->rawcopy, out, 384 * 256); w->rawcopy = NULL; }
     Carve *cvp = &w->cv;
-    memset(cvp->mask, 0, sizeof cvp->mask);
+    for (int cy = 0; cy < 48; cy++) if ((bands >> cy) & 1) memset(cvp->mask + cy * 2048, 0, 2048);
     cvp->cset = w->csetcopy; w->csetcopy = NULL;
     if (cvp->cset) memset(cvp->cset, 0, 384 * 256);
     cvp->out = out; cvp->aq = aqp; cvp->cx = cx; cvp->cz = cz; cvp->nCarved = 0; cvp->bands = bands;
-    JR r;
+    cvp->cx0 = cvp->cz0 = 0; cvp->cx1 = cvp->cz1 = 15; cvp->cy0 = -64; cvp->cy1 = 319;
+    const float bx0 = (float)(cx << 4), bx1 = bx0 + 16.0f, bz0 = (float)(cz << 4), bz1 = bz0 + 16.0f;
     for (int dx = -8; dx <= 8; dx++)
         for (int dz = -8; dz <= 8; dz++) {
-            int scx = cx + dx, scz = cz + dz;
-            for (int l = 0; l < 3; l++) {
-                largeFeatureSeed(&r, c->seed + (uint64_t)l, scx, scz);
-                float pr = l == 0 ? 0.15f : (l == 1 ? 0.07f : 0.01f);
-                if (!(jr_float(&r) <= pr)) continue;
-                if (l == 0) caveCarve(cvp, &r, scx, scz, -56, 180);
-                else if (l == 1) caveCarve(cvp, &r, scx, scz, -56, 47);
-                else canyonCarve(cvp, &r, scx, scz);
+            const CvSrc *s = cv_source(c, cx + dx, cz + dz);
+            if (!s) return -1;
+            for (int i = 0; i < s->n[2];) {
+                CvEl *e = &s->e[i];
+                if (e->x0 > bx1 || e->x1 < bx0 || e->z0 > bz1 || e->z1 < bz0) { i = e->end; continue; }
+                if (e->left >= 0 && !canReach(cvp, e->x, e->z, e->left, e->th)) { i = e->end; continue; }
+                carveEllipsoid(cvp, e->x, e->y, e->z, e->hr, e->vr, i < s->n[1] ? caveSkip : canyonSkip,
+                               i < s->n[1] ? (void *)&e->fl : (void *)s->wf);
+                i++;
             }
         }
     return cvp->nCarved;
+}
+
+/* (22/12) A small box of blocks (at most 2 × 2 chunks), as cv_chunk makes them: only its own cells are computed —
+ * 4 to 10 times less than the layers of its chunks. out[((y - y0) * nz + (z - z0)) * nx + x - x0]. 1, or 0. */
+enum { BX_N = 9 };
+typedef struct {
+    Aquifer aq[BX_N]; struct { int ok, cx, cz, mc; uint64_t seed; uint32_t used; } k[BX_N]; uint32_t tick;
+    Carve cv; uint8_t out[384 * 256];
+} BoxW;
+static BoxW *bx_get(CaveCtx *c)
+{
+    if (!c->work) c->work = calloc(1, sizeof(Work));
+    if (!c->work) return NULL;
+    Work *w = (Work *)c->work;
+    if (!w->bx) w->bx = calloc(1, sizeof(BoxW));
+    return (BoxW *)w->bx;
+}
+static Aquifer *bx_aq(CaveCtx *c, BoxW *b, int cx, int cz)
+{
+    int o = 0;
+    for (int i = 0; i < BX_N; i++) {
+        if (b->k[i].ok && b->k[i].cx == cx && b->k[i].cz == cz && b->k[i].seed == c->seed && b->k[i].mc == c->mc) {
+            b->k[i].used = ++b->tick;
+            b->aq[i].c = c;
+            return &b->aq[i];
+        }
+        if (b->k[i].used < b->k[o].used) o = i;
+    }
+    aq_init(&b->aq[o], c, cx, cz);
+    b->k[o].ok = 1; b->k[o].cx = cx; b->k[o].cz = cz; b->k[o].seed = c->seed; b->k[o].mc = c->mc; b->k[o].used = ++b->tick;
+    return &b->aq[o];
+}
+CV_EXPORT int cv_box(void *p, int x0, int y0, int z0, int x1, int y1, int z1, uint8_t *out)
+{
+    CaveCtx *c = (CaveCtx *)p;
+    BoxW *w = bx_get(c);
+    if (!w || y0 < -64 || y1 > 319) return 0;
+    beard_init();
+    g_dbl_trig = c->mc >= MC_1_21_3;
+    const int nx = x1 - x0 + 1, nz = z1 - z0 + 1;
+    for (int cx = x0 >> 4; cx <= x1 >> 4; cx++) for (int cz = z0 >> 4; cz <= z1 >> 4; cz++) {
+        const int wx = cx << 4, wz = cz << 4;
+        const int lx0 = x0 > wx ? x0 - wx : 0, lx1 = x1 < wx + 15 ? x1 - wx : 15;
+        const int lz0 = z0 > wz ? z0 - wz : 0, lz1 = z1 < wz + 15 ? z1 - wz : 15;
+        Aquifer *aq = NULL;
+        for (int cy = (y0 + 64) >> 3; cy <= (y1 + 64) >> 3; cy++)
+            for (int ix = lx0 >> 2; ix <= lx1 >> 2; ix++) for (int iz = lz0 >> 2; iz <= lz1 >> 2; iz++) {
+                double co[2][2][2][5];
+                for (int i = 0; i < 2; i++) for (int k = 0; k < 2; k++) {
+                    CornerCol *e = cc_get(c, wx + (ix + i) * 4, wz + (iz + k) * 4);
+                    if (!e) return 0;
+                    memcpy(co[i][k][0], cc_row(c, e, cy), sizeof co[0][0][0]);
+                    memcpy(co[i][k][1], cc_row(c, e, cy + 1), sizeof co[0][0][0]);
+                }
+                for (int ry = 0; ry < 8; ry++) {
+                    int y = -64 + cy * 8 + ry;
+                    if (y < y0 || y > y1) continue;
+                    double ty = ry / 8.0;
+                    for (int rx = 0; rx < 4; rx++) {
+                        int lx = ix * 4 + rx;
+                        if (lx < lx0 || lx > lx1) continue;
+                        double tx = rx / 4.0;
+                        for (int rz = 0; rz < 4; rz++) {
+                            int lz = iz * 4 + rz;
+                            if (lz < lz0 || lz > lz1) continue;
+                            double tz = rz / 4.0, v[5];
+                            for (int n = 0; n < 5; n++) {
+                                double a = mlerp(tx, mlerp(ty, co[0][0][0][n], co[0][0][1][n]), mlerp(ty, co[1][0][0][n], co[1][0][1][n]));
+                                double b = mlerp(tx, mlerp(ty, co[0][1][0][n], co[0][1][1][n]), mlerp(ty, co[1][1][0][n], co[1][1][1][n]));
+                                v[n] = mlerp(tz, a, b);
+                            }
+                            double s = mclamp(v[0], -1.0, 1.0);
+                            s = s / 2.0 - s * s * s / 24.0;
+                            double nd = (v[1] >= -1000000.0 && v[1] < 0.0) ? 64.0 : v[2] + 1.5 * fmax(fabs(v[3]), fabs(v[4]));
+                            double d = fmin(s, nd);
+                            int id = (y + 64) * 256 + lz * 16 + lx;
+                            w->cv.mask[id] = 0;
+                            if (d > 0.0) w->out[id] = B_SOLID;
+                            else {
+                                if (!aq) aq = bx_aq(c, w, cx, cz);
+                                w->out[id] = (uint8_t)aq_substance(aq, wx + lx, y, wz + lz, d);
+                            }
+                        }
+                    }
+                }
+            }
+        Carve *cv = &w->cv;
+        cv->out = w->out; cv->cx = cx; cv->cz = cz; cv->nCarved = 0; cv->bands = ~0ULL; cv->cset = NULL; cv->aq = NULL;
+        cv->cx0 = lx0; cv->cx1 = lx1; cv->cz0 = lz0; cv->cz1 = lz1; cv->cy0 = y0; cv->cy1 = y1;
+        const float X0 = (float)(wx + lx0), X1 = (float)(wx + lx1 + 1), Z0 = (float)(wz + lz0), Z1 = (float)(wz + lz1 + 1);
+        for (int dx = -8; dx <= 8; dx++) for (int dz = -8; dz <= 8; dz++) {
+            const CvSrc *s = cv_source(c, cx + dx, cz + dz);
+            if (!s) return 0;
+            for (int i = 0; i < s->n[2];) {
+                CvEl *e = &s->e[i];
+                if (e->x0 > X1 || e->x1 < X0 || e->z0 > Z1 || e->z1 < Z0) { i = e->end; continue; }
+                if (e->left >= 0 && !canReach(cv, e->x, e->z, e->left, e->th)) { i = e->end; continue; }
+                if (!cv->aq && fabs(e->x - (X0 + X1) * 0.5) < fabs(e->hr) + 20.0) cv->aq = aq ? aq : bx_aq(c, w, cx, cz);
+                if (cv->aq)
+                    carveEllipsoid(cv, e->x, e->y, e->z, e->hr, e->vr, i < s->n[1] ? caveSkip : canyonSkip,
+                                   i < s->n[1] ? (void *)&e->fl : (void *)s->wf);
+                i++;
+            }
+        }
+        for (int y = y0; y <= y1; y++) for (int lz = lz0; lz <= lz1; lz++)
+            memcpy(out + ((y - y0) * nz + (wz + lz - z0)) * nx + (wx + lx0 - x0), w->out + (y + 64) * 256 + lz * 16 + lx0,
+                   (size_t)(lx1 - lx0 + 1));
+    }
+    return 1;
+}
+/* 1: block (x, y, z) is air for sure (above the sea and the aquifers, the noise's upper bound below 0) */
+CV_EXPORT int cv_high_air(void *p, int x, int y, int z)
+{
+    CaveCtx *c = (CaveCtx *)p;
+    int cy = (y + 64) >> 3, y0 = -64 + cy * 8;
+    if (y0 <= SEA_LEVEL || y > 319) return 0;
+    BoxW *w = bx_get(c);
+    if (!w || y0 <= bx_aq(c, w, x >> 4, z >> 4)->skipAbove) return 0;
+    for (int i = 0; i < 2; i++) for (int k = 0; k < 2; k++) {
+        CornerCol *e = cc_get(c, ((x >> 2) + i) * 4, ((z >> 2) + k) * 4);
+        if (!e || cc_ub(c, e, cy + 1) > 0.0 || cc_ub(c, e, cy) > 0.0) return 0;
+    }
+    return 1;
+}
+
+/* (22/12) 1: no air and no fluid at all in the box, carvers included — told from the noise at the corners of its
+ * cells (all above 0) and from the carvers' ellipsoids, without computing a block. 0: unknown. */
+CV_EXPORT int cv_box_solid(void *p, int x0, int y0, int z0, int x1, int y1, int z1)
+{
+    CaveCtx *c = (CaveCtx *)p;
+    if (y0 < -64 || y1 > 319) return 0;
+    for (int bx = x0 >> 2; bx <= (x1 >> 2) + 1; bx++)
+        for (int bz = z0 >> 2; bz <= (z1 >> 2) + 1; bz++) {
+            CornerCol *e = cc_get(c, bx * 4, bz * 4);
+            if (!e) return 0;
+            for (int cy = (y0 + 64) >> 3; cy <= ((y1 + 64) >> 3) + 1; cy++) {
+                const double *v = cc_row(c, e, cy);
+                if (!(v[0] > 1e-9)) return 0;
+                if (!(v[1] >= -1000000.0 && v[1] < 0.0) && !(v[2] > 0.0)) return 0;   /* the noodle caves */
+            }
+            /* v[1] below 0 at some corners and v[2] above 0 at the others: v[2] is read where v[1] is 0 or more */
+        }
+    int mixed = 0, all = 1;
+    for (int bx = x0 >> 2; bx <= (x1 >> 2) + 1; bx++)
+        for (int bz = z0 >> 2; bz <= (z1 >> 2) + 1; bz++)
+            for (int cy = (y0 + 64) >> 3; cy <= ((y1 + 64) >> 3) + 1; cy++) {
+                const double *v = cc_row(c, cc_get(c, bx * 4, bz * 4), cy);
+                if (v[1] >= -1000000.0 && v[1] < 0.0) mixed = 1; else all = 0;
+            }
+    if (mixed && !all) {
+        for (int bx = x0 >> 2; bx <= (x1 >> 2) + 1; bx++)
+            for (int bz = z0 >> 2; bz <= (z1 >> 2) + 1; bz++)
+                for (int cy = (y0 + 64) >> 3; cy <= ((y1 + 64) >> 3) + 1; cy++)
+                    if (!(cc_row(c, cc_get(c, bx * 4, bz * 4), cy)[2] > 0.0)) return 0;
+    }
+    g_dbl_trig = c->mc >= MC_1_21_3;
+    const float X0 = (float)x0, X1 = (float)(x1 + 1), Z0 = (float)z0, Z1 = (float)(z1 + 1);
+    for (int cx = (x0 >> 4) - 8; cx <= (x1 >> 4) + 8; cx++)
+        for (int cz = (z0 >> 4) - 8; cz <= (z1 >> 4) + 8; cz++) {
+            const CvSrc *s = cv_source(c, cx, cz);
+            if (!s) return 0;
+            for (int i = 0; i < s->n[2];) {
+                const CvEl *e = &s->e[i];
+                if (e->x0 > X1 || e->x1 < X0 || e->z0 > Z1 || e->z1 < Z0) { i = e->end; continue; }
+                i++;
+                double hr = fabs(e->hr) + 1.0, vr = fabs(e->vr) * (i > s->n[1] ? 2.5 : 1.0) + 2.0;   /* a canyon: up to sqrt(6) */
+                if (e->x + hr >= x0 && e->x - hr <= x1 + 1 && e->z + hr >= z0 && e->z - hr <= z1 + 1 &&
+                    e->y + vr >= y0 && e->y - vr <= y1 + 1) return 0;
+            }
+        }
+    return 1;
 }
 
 /* (24/10) highest non-air block of a column straight after the NOISE status
@@ -1352,6 +1641,18 @@ CV_EXPORT int cv_dungeons118b(uint64_t seed, int cx, int cz, uint8_t **ch, const
     }
     state[0] = 2; state[1] = 0; state[2] = state[3] = 0;
     return n;
+}
+/* (22/12) one attempt at (x, y, z), its half sizes drawn from rng (lo, hi: in / out), on the 3 × 3 buffers
+ * (libcubiomes features118.inc.c: the search and the map). rec: as above. 1 placed */
+CV_EXPORT int cv_dungeon_place(uint8_t **ch, int cx, int cz, uint32_t solid, uint32_t cannot, uint64_t *rng,
+                               int x, int y, int z, int64_t *rec)
+{
+    DgW w = {ch, cx - 1, cz - 1, solid, cannot};
+    Xoroshiro r = {rng[0], rng[1]};
+    memset(rec, 0, 15 * sizeof(int64_t));
+    int ok = dg_place(&w, &r, x, y, z, rec);
+    rng[0] = r.lo; rng[1] = r.hi;
+    return ok;
 }
 CV_EXPORT int cv_dungeons118(uint64_t seed, int cx, int cz, uint8_t **ch, uint32_t solid, uint32_t cannot,
                              int64_t *out, int cap)

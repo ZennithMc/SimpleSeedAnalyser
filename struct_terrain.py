@@ -21,7 +21,7 @@ SEA_LEVEL = 63
 def exists(key, seed, mc, cx, cz):
     """True / False, or None when it cannot be told (version, terrain lib)."""
     wd = SINGLE_PIECE.get(key)
-    if wd is None or not (22 <= int(mc) <= 35):
+    if wd is None or not (22 <= int(mc) <= 36):
         return None
     try:
         import terrain
@@ -52,7 +52,7 @@ _TRAIL_BIOMES = {"taiga", "snowy_taiga", "old_growth_pine_taiga", "old_growth_sp
 
 @lru_cache(maxsize=65536)
 def trail_ruins_exists(seed, mc, cx, cz):
-    if not (25 <= int(mc) <= 35):
+    if not (25 <= int(mc) <= 36):
         return None
     try:
         import terrain

@@ -217,7 +217,7 @@ T116_NB_MASK = 0x1EF
 def _air_test(seed, mc, cx, cz, dy, pieces=()):
     """(wx, wy, wz) -> air before the stronghold, in chunk (cx, cz); wy is the
     piece's Y before moveBelowSeaLevel (+ dy). None: no terrain for this version."""
-    if 22 <= mc <= 35:                           # 1.18 → 26.3 (26.3: same terrain, checked)
+    if 22 <= mc <= 36:                           # 1.18 → 26.4 (26.3, 26.4: same terrain, checked)
         return _air_test_118(seed, mc, cx, cz, dy, pieces)
     if mc not in (19, 20, 21):                   # the exact terrain: 1.16
         return None

@@ -50,6 +50,15 @@ CONDITION_TYPES = [
                             "« On the reference » tests its very position first, then steps "
                             "from it; « World grid » snaps to multiples of the step, like "
                             "cubiomes-viewer. At the top level both are the same."},
+            # (q522) more than one place
+            "places": {"type": "int", "label": "Places that must pass, at least", "default": 1, "min": 1, "max": 64,
+                       "tip": "1: the first place where the conditions under it pass (as before). 3: they must "
+                              "pass at 3 places of the area. The conditions linked to it are placed around the "
+                              "first one."},
+            "apart": {"type": "int", "label": "Blocks between two of them, at least", "default": 0, "min": 0,
+                      "max": 60000000,
+                      "tip": "Places closer than this to one already counted are not counted: without it, the "
+                             "same large biome seen from two steps counts twice."},
             # (19/10) ring_gpu: the positions scanned on the GPU (top-level spiral,
             # with a crunchiness ticked GPU; climate tests under it)
             "use_gpu": {"type": "bool", "label": "GPU CUDA: scan the positions on the GPU",
@@ -61,6 +70,26 @@ CONDITION_TYPES = [
                                "positions it keeps only. Same results, much faster."},
         },
     },
+
+    # (q520) N points of a circle in one condition (was: N conditions under an OR « at least K »)
+    {"key": "ring", "name": "Ring iterator", "category": "Iterators", "icon": "◯",
+     "desc": "Points at equal distances on a circle. The conditions placed under it are tested "
+             "at each point; it passes when enough points pass (e.g. cherry at 15 points of 16).",
+     "params": {"radius": {"type": "int", "label": "Radius (blocks)", "default": 100, "min": 1, "max": 30000000},
+                # (q532) a ring of any size
+                "radius_max": {"type": "int", "label": "Up to … blocks (0 = this size only)", "default": 0, "min": 0,
+                               "max": 30000000,
+                               "tip": "Any size: every radius from « Radius » to this one is tried, the smallest first. "
+                                      "The first that passes is the ring; its size is shown with the result."},
+                "radius_step": {"type": "int", "label": "Try a size every … blocks", "default": 16, "min": 1,
+                                "max": 1000000,
+                                "tip": "Fewer sizes are faster. 256 sizes at most: a smaller step is then widened."},
+                "points": {"type": "int", "label": "Points on the circle", "default": 16, "min": 2, "max": 64},
+                "min_pass": {"type": "int", "label": "At least … points must pass", "default": 15,
+                             "min": 1, "max": 64},
+                "half": {"type": "bool", "label": "Turn the points by half a step", "default": False,
+                         "tip": "Unticked: the first point is due east (0°). Ticked: the points are half-way "
+                                "between those places, e.g. between the points of another ring."}}},
 
     # ── Structures ──
     {"key": "first_stronghold", "name": "Stronghold",  "category": "Structures", "icon": "🏰", "desc": "", "no_area": True, "params": dict(_STRONGHOLD_PARAMS)},
@@ -95,22 +124,16 @@ CONDITION_TYPES = [
     # (10/10) 1.16 features placed per chunk, from the 48 low bits (checked in
     # Minecraft 1.16.1): Y range on the spawner / top lava layer. A dungeon
     # attempt only becomes a dungeon next to a cave; a lake needs rock around.
-    {"key": "dungeon", "name": "Dungeon (1.16)", "category": "Structures", "icon": "💀",
-     "versions": (19, 20),
-     "desc": "Java 1.16 only. The dungeons that really generate: SSA rebuilds the exact "
-             "1.16.1 terrain (caves, ravines, lakes, mineshafts) and runs the game's 8 "
-             "attempts per chunk. Y range: the spawner's height. Near a village / outpost "
-             "(not modelled) they are checked with Minecraft.",
+    # (22/12) 1.17 and later: features118.inc.c; y_range « world »: 0 … 255, -64 … 320 from 1.18
+    {"key": "dungeon", "name": "Dungeon", "category": "Structures", "icon": "💀",
+     "desc": "The dungeons the terrain allows: SSA rebuilds the caves and runs the game's own attempts. "
+             "A few can differ in the game (about 1 in 20; more in the deep dark, near an ancient city).",
      "params": {
          "y_range": {"type": "dual_height_slider", "label": "Spawner Y", "default": (0, 255),
-                     "min": 0, "max": 255},
-         "use_gpu": {"type": "bool", "label": "GPU CUDA (48-bit only)", "default": False}}},
-    {"key": "lava_lake", "name": "Lava lake (1.16)", "category": "Structures", "icon": "🔥",
-     "versions": (19, 20),
-     "desc": "Java 1.16 only. The lava lakes that really generate (exact 1.16.1 terrain: "
-             "a lake needs rock around it): position = centre of the lake's 16×16 box, "
-             "Y = its real top lava layer (surface lakes dropped to the ground). Near a "
-             "village / outpost (not modelled) they are checked with Minecraft.",
+                     "min": 0, "max": 255, "world": True}}},
+    {"key": "lava_lake", "name": "Lava lake", "category": "Structures", "icon": "🔥",
+     "desc": "The lava lakes the terrain allows (a lake needs rock around it). Position: the centre of its "
+             "16×16 box; Y: its top lava layer.",
      "params": {
          "variant": {"type": "choice", "label": "Lakes",
                      "options": ["any", "underground", "surface"],
@@ -118,7 +141,7 @@ CONDITION_TYPES = [
                                 "surface": "Surface"},
                      "segmented": True, "default": "any"},
          "y_range": {"type": "dual_height_slider", "label": "Lava Y", "default": (0, 255),
-                     "min": 0, "max": 255},
+                     "min": 0, "max": 255, "world": True},
          "use_gpu": {"type": "bool", "label": "GPU CUDA (48-bit only)", "default": False}}},
     # (08/12) ravines, every version (1.16.1+): where one starts and its path come from the seed (the
     # game's canyon carver); « open to the sky » builds the exact terrain along it (cubiomes_src/ravine.inc.c)
@@ -290,6 +313,8 @@ CONDITION_TYPES = [
                              "options": [("1:1 (block)", 1), ("1:4", 4), ("1:16 (chunk)", 16),
                                          ("1:64", 64), ("1:256", 256)],
                              "default": 4},
+            # (q504) the height the biomes are read at (the form also sets "y")
+            "y_mode":      {"type": "biome_y", "label": "Biomes at", "default": "top"},
             "use_gpu":     {"type": "bool",
                              "label": "GPU CUDA (1.18+, full grid, required-present)",
                              "default": False},
@@ -322,6 +347,8 @@ CONDITION_TYPES = [
             "yield_samples":  {"type": "bool",
                                 "label": "Yield individual samples (children tested around each sample)",
                                 "default": False},
+            # (q504) the height the biomes are read at (the form also sets "y")
+            "y_mode":      {"type": "biome_y", "label": "Biomes at", "default": "top"},
             "use_gpu":        {"type": "bool",
                                 "label": "GPU CUDA (1.18+, noise biomes)",
                                 "default": False},
@@ -344,6 +371,8 @@ CONDITION_TYPES = [
                            "default": 4, "min": 0, "max": 32},
             "count":     {"type": "int", "label": "Min centers",
                            "default": 1, "min": -1, "max": 16},
+            # (q504) the height the biomes are read at (the form also sets "y")
+            "y_mode":      {"type": "biome_y", "label": "Biomes at", "default": "top"},
             "use_gpu":   {"type": "bool",
                            "label": "GPU CUDA (1.18+, full grid, biome present)",
                            "default": False},
@@ -391,7 +420,8 @@ CONDITION_TYPES = [
                 "the range, starting from the reference position (coarse flood "
                 "fill, like biome size checks but for one climate noise). Passes "
                 "when the region is big enough; dependent conditions are tested "
-                "at its centre. Explored within the area (area 0 = ±128 cells).",
+                "at its centre. Explored within the area: only the part inside it is "
+                "measured (area 0 = no border, explored within ±128 cells).",
         "params": {
             "para":     {"type": "choice", "label": "Climate parameter",
                           "options": ["Temperature", "Humidity",
@@ -407,10 +437,40 @@ CONDITION_TYPES = [
                           "options": [("1:4 (fine, slow)", 4), ("1:16 (chunk)", 16),
                                       ("1:64", 64), ("1:256 (coarse, fast)", 256)],
                           "default": 16},
+            # (18/12, ShowMe7) up to 10 M cells (the engine's window: 4096 × 4096 cells)
             "min_size": {"type": "int", "label": "Minimum region size (cells)",
-                          "default": 64, "min": 1, "max": 1_000_000},
+                          "default": 64, "min": 1, "max": 10_000_000,
+                          "warn_above": (1_000_000, "Above 1 M cells: slow, and up to ~70 MB of memory "
+                                                    "per search thread.")},
             "max_size": {"type": "int", "label": "Maximum region size (cells, 0 = none)",
-                          "default": 0, "min": 0, "max": 1_000_000},
+                          "default": 0, "min": 0, "max": 10_000_000,
+                          "warn_above": (1_000_000, "Above 1 M cells: slow, and up to ~70 MB of memory "
+                                                    "per search thread.")},
+            # (18/12, ShowMe7) with a maximum: a region cut by the border is measured inside the area
+            "clip":     {"type": "bool", "label": "Count only inside the area",
+                          "default": False,
+                          "tip": "With a maximum size: a region that goes past the area's border is\n"
+                                 "measured on its part inside the area (and can pass). Unticked, it\n"
+                                 "fails, its real size being unknown."},
+            # (18/12, ShowMe7) other climates every counted cell must also be in (T2 AND H2…)
+            "extra":    {"type": "climate_ranges", "mode": "multi",
+                          "label": "Also require, in every counted cell"},
+        },
+    },
+    {
+        # (18/12, ShowMe7) cubiomes-viewer « Climate parameters » (F_CLIMATE_NOISE): the engine
+        # and the import had it, the editor did not. Exact min / max of each climate over the
+        # area, every octave (as cubiomes-viewer).
+        "key": "climate_noise",
+        "name": "Climate parameters",
+        "category": "Biomes",
+        "icon": "🌡",
+        "section_title": "Climate parameters",
+        "desc": "For each climate you set: « reach » — somewhere in the area its value falls in the "
+                "range; « stay within » — everywhere in the area it stays inside the range. All of "
+                "them at once. Exact over the area, every octave (as cubiomes-viewer).",
+        "params": {
+            "climates": {"type": "climate_ranges", "mode": "noise", "label": "Climates"},
         },
     },
     {
@@ -436,7 +496,11 @@ CONDITION_TYPES = [
                                        "2A": False, "2B": False,
                                        "3A": False, "3B": False,
                                        "4A": False, "4B": False,
-                                       "5A": False, "5B": False}},
+                                       "5A": False, "5B": False,
+                                       # (18/12) continentalness: 9 octave pairs
+                                       "6A": False, "6B": False,
+                                       "7A": False, "7B": False,
+                                       "8A": False, "8B": False}},
             "weighting": {"type": "choice", "label": "Weighting",
                            "options": ["Equal",
                                         "Commission (35/35/11/11/4/4)",
@@ -527,6 +591,9 @@ CONDITION_TYPES = [
             "use_gpu":        {"type": "bool",
                                 "label": "GPU CUDA (1.18+, full octaves)",
                                 "default": False},
+            # (18/12, ShowMe7) other climates every counted sample must also be in
+            "extra":          {"type": "climate_ranges", "mode": "multi",
+                                "label": "Also require, at every counted sample"},
         },
     },
 
@@ -589,12 +656,48 @@ CONDITION_TYPES = [
      "params": {}},
 
     # ── Helpers ──
-    {"key": "logic_or",           "name": "OR logic gate",      "category": "Helpers", "icon": "∨",
-     "desc": "Passes when one of its conditions passes — or, with « At least » above 1, "
-             "when that many of them pass (e.g. cherry in 6 of 8 directions). "
-             "cubiomes-viewer reads it as a plain OR.",
-     "params": {"min_pass": {"type": "int", "label": "At least … of its conditions", "default": 1,
-                             "min": 1, "max": 64}}},
+    {"key": "logic_or",           "name": "OR / AND logic gate", "category": "Helpers", "icon": "∨",
+     "desc": "Counts how many of its conditions pass: any of them (OR), all of them (AND), at least, at most or "
+             "exactly a number, or none. E.g. cherry in at least 6 of 8 directions. "
+             "cubiomes-viewer reads it as a plain OR (None: as a NOT).",
+     "params": {"mode": {"type": "choice", "label": "Passes when", "default": "any",      # (q532)
+                         "options": [("Any of its conditions passes (OR)", "any"),
+                                     ("All of them pass (AND)", "all"),
+                                     ("At least … pass", "at_least"), ("At most … pass", "at_most"),
+                                     ("Exactly … pass", "exactly"), ("None passes", "none")]},
+                "min_pass": {"type": "int", "label": "How many", "default": 1, "min": 1, "max": 256}}},
+    # (q522)
+    {"key": "distance", "name": "Distance / Middle gate", "category": "Helpers", "icon": "↔",
+     "desc": "Put two conditions (or more) under it: they must all pass, and the places they are found at must be "
+             "this far apart, two by two. For a structure, every one of its area is tried; for anything else, the "
+             "place it is found at. "
+             # (23/12)
+             "With three conditions or more, the others can be tested in the middle of the first two instead: « two "
+             "villages, and a cherry grove halfway between them ».",
+     "params": {"min_dist": {"type": "int", "label": "At least … blocks apart", "default": 0, "min": 0, "max": 60000000},
+                "max_dist": {"type": "int", "label": "At most … blocks apart (0 = no limit)", "default": 500, "min": 0,
+                             "max": 60000000},
+                "others": {"type": "choice", "label": "The others", "default": "compare",
+                           "options": [("Must be as far apart too", "compare"),
+                                       ("Tested in the middle of the first two", "middle")],
+                           "tip": "Middle: the first two conditions of the list (every structure of their area is tried) "
+                                  "give two places; the conditions after them are tested halfway between."}}},
+    # (q532)
+    {"key": "difference", "name": "Difference", "category": "Helpers", "icon": "Δ",
+     "desc": "Compares two places: the height (or a climate) here, minus the same at the reference. Under a ring, the "
+             "reference is its centre: « at least 50 » = the edge is 50 blocks above the middle, at any altitude. "
+             "Elsewhere it is the place of its parent (0, 0 without one).",
+     "params": {"what": {"type": "choice", "label": "Compare", "default": "height",
+                         "options": [("Surface height (Approx Y)", "height"), ("Temperature", "Temperature"),
+                                     ("Humidity", "Humidity"), ("Continentalness", "Continentalness"),
+                                     ("Erosion", "Erosion"), ("Weirdness", "Weirdness")]},
+                "range": {"type": "range", "label": "Here minus the reference", "default": ("50", None), "signed": True,
+                          "tip": "Blocks for a height, values × 10000 for a climate. Above 0: higher here; below 0: "
+                                 "lower here. Empty = no bound."},
+                "stat": {"type": "choice", "label": "Over the area", "default": "mean",
+                         "options": [("Its average", "mean"), ("Its lowest value", "min"), ("Its highest value", "max")],
+                         "tip": "The area is read every 16 blocks (9 × 9 places at most), and one of the same size "
+                                "around the reference."}}},
     {"key": "logic_not",          "name": "NOT logic gate",     "category": "Helpers", "icon": "¬", "desc": "", "params": {}},
     {"key": "scale_to_nether",    "name": "Scale to Nether",    "category": "Helpers", "icon": "↘", "desc": "", "params": {}},
     {"key": "scale_to_overworld", "name": "Scale to Overworld", "category": "Helpers", "icon": "↗", "desc": "", "params": {}},
@@ -616,6 +719,9 @@ CATEGORY_COLORS = {
 # Couleurs par type (correspond aux toggles structures dans le panel)
 TYPE_COLORS = {
     "spiral":            "#5fb3ff",
+    "ring":              "#5fb3ff",
+    "distance":          "#cccccc",
+    "difference":        "#a0c070",
     "stronghold":        "#9c5dff",
     "first_stronghold":  "#9c5dff",
     "village":           "#d4ad6a",
@@ -886,6 +992,98 @@ def octave_tile(climate_name: str, a_idx, b_idx, large: bool = False):
 
 
 # types hidden for now (kept in the code, see « disabled » above)
+# (q524) the game versions a condition can be used in: key -> (first cubiomes version, why not before).
+# Structures: since when they are in the game; the rest: what SSA (or the noises it reads) starts at.
+_CLIM = (22, "the climate noises exist from Java 1.18 on.")
+_S116 = (19, "SSA does this one from Java 1.16 on.")
+_Y118 = (22, "SSA searches the surface height from Java 1.18 on.")      # (q532: it found nothing before, silently)
+FIRST_MC = {
+    "desert_pyramid": (6, "not in the game before Java 1.3."), "jungle_temple": (6, "not in the game before Java 1.3."),
+    "hut": (7, "not in the game before Java 1.4."), "monument": (11, "not in the game before Java 1.8."),
+    "igloo": (12, "not in the game before Java 1.9."), "end_city": (12, "not in the game before Java 1.9."),
+    "mansion": (14, "not in the game before Java 1.11."), "shipwreck": (16, "not in the game before Java 1.13."),
+    "treasure": (16, "not in the game before Java 1.13."), "ocean_ruin": (16, "not in the game before Java 1.13."),
+    "end_gateway": (16, "the outer islands' gateways can be placed from Java 1.13 on."),
+    "end_biomes": (16, "the End has only one biome before Java 1.13."),
+    "outpost": (17, "not in the game before Java 1.14."), "ruined_portal": (19, "not in the game before Java 1.16."),
+    "ruined_portal_nether": (19, "not in the game before Java 1.16."),
+    "bastion": (19, "not in the game before Java 1.16."),
+    "nether_biomes": (19, "the Nether has only one biome before Java 1.16."),
+    "ancient_city": (23, "not in the game before Java 1.19."), "trail_ruins": (25, "not in the game before Java 1.20."),
+    "trial_chambers": (26, "not in the game before Java 1.21."),
+    "abandoned_camp": (35, "not in the game before Java 26.3."),
+    "climate_minmax": _CLIM, "climate_center": _CLIM, "climate_noise": _CLIM, "noise_sample": _CLIM,
+    "crunchiness": _CLIM, "difference": _CLIM, "elytra_spawn": (22, "it works from Java 1.18 on."),
+    "elytra_spawn_preset": (22, "it works from Java 1.18 on."),
+    "desert_well": _S116, "ravine": _S116, "precise_y": _Y118, "height": _Y118,
+    "dungeon": _S116, "lava_lake": _S116, "spawn_feature116": _S116, "spawn116_preset": _S116,
+    "mansion_spawn116_preset": _S116, "dungeon_spawn116_preset": _S116, "lavalake_spawn116_preset": _S116,
+}
+
+
+def version_reason(key, mc):
+    """(q524) '' when the condition can be used in cubiomes version mc, else why not."""
+    first, why = FIRST_MC.get(key, (0, ""))
+    if int(mc) < first:
+        return why
+    for t in CONDITION_TYPES:
+        if t["key"] == key and t.get("versions") and int(mc) not in t["versions"]:
+            return "it exists in Java 1.16 only."
+    return ""
+
+
+# (q526) … and the options of a condition: option -> (first version, last version, why not outside them).
+# The form greys them, Start refuses a condition that uses one (custom_search.version_biome_problem).
+_GPU118 = (22, 999, "the GPU does this one from Java 1.18 on (before, the search runs on the CPU).")
+OPTION_MC = {
+    "first_stronghold": {
+        "eyes": (19, 999, "the eyes of the portal are known from Java 1.16 on."),
+        "maxy": (19, 999, "the height of the stronghold is known from Java 1.16 on."),
+        "corrupt": (19, 21, "a portal can be broken in Java 1.16 and 1.17 only (from 1.18 its frames are protected)."),
+        "scope": (19, 999, "only the first stronghold is searched before Java 1.16."),
+        "anchor": (19, 999, "the place of the end portal is known from Java 1.16 on.")},
+    "village": {
+        "types": (19, 999, "the type of a village is known from Java 1.16 on."),
+        "houses": (19, 999, "the houses are known from Java 1.16 on."),
+        "smiths": (19, 999, "the forges are known from Java 1.16 on."),
+        "starts": (19, 999, "the start pieces are known from Java 1.16 on."),
+        "variant": (13, 999, "abandoned villages are in the game from Java 1.10 on.")},
+    "igloo": {"variant": (19, 999, "the basement is known from Java 1.16 on.")},
+    "fortress": {"variant": (11, 999, "the layout is known from Java 1.8 on."),
+                 "use_gpu": (19, 999, "the GPU does this one from Java 1.16 on (before, the search runs on the CPU).")},
+    "lava_lake": {"use_gpu": (19, 21, "the GPU does this one in Java 1.16 and 1.17 only (else the CPU).")},
+    "desert_well": {"use_gpu": (19, 21, "the GPU does this one in Java 1.16 and 1.17 only (else the CPU).")},
+    "biome_filter": {"use_gpu": _GPU118}, "biome_sample": {"use_gpu": _GPU118},
+    "biome_center": {"use_gpu": _GPU118}, "spiral": {"use_gpu": _GPU118},
+}
+
+
+def option_reason(key, option, mc):
+    """(q526) '' when the option of this condition can be used in cubiomes version mc, else why not."""
+    first, last, why = OPTION_MC.get(key, {}).get(option, (0, 999, ""))
+    return "" if first <= int(mc) <= last else why
+
+
+def options_in_use(cond):
+    """(q526) The options of OPTION_MC that filter this condition (its GPU boxes are not filters)."""
+    p, t = cond.get("params") or {}, cond.get("type")
+    some = (lambda k: any(x not in (None, "") for x in (p.get(k) or ())))
+    if t == "first_stronghold":
+        sc = p.get("sh_scope")
+        on = {"eyes": bool(p.get("eye_enabled")) or str(p.get("min_eyes") or 0) not in ("0", "0.0"),
+              "maxy": p.get("maxy_enabled"), "corrupt": p.get("corrupt_enabled"),
+              "scope": str(sc) in ("All 128", "Ring 3") if sc is not None else p.get("scan_128"),
+              "anchor": p.get("sh_anchor") == "portal"}
+    elif t == "village":
+        on = {k: some(k) for k in ("types", "houses", "smiths", "starts")}
+        on["variant"] = (p.get("variant") or "any") != "any"
+    elif t in ("igloo", "fortress"):
+        on = {"variant": (p.get("variant") or "any") != "any"}
+    else:
+        on = {}
+    return [k for k, v in on.items() if v]
+
+
 DISABLED_TYPES = {t["key"]: t["disabled"] for t in CONDITION_TYPES if t.get("disabled")}
 
 
@@ -916,7 +1114,7 @@ def cond_dim(cond_or_type) -> int:
 
 # (19/10) conditions without a place of their own: they work at their parent's
 # spot (a gate, a spiral), so they are in their parent's dimension
-DIM_NEUTRAL = {"logic_or", "logic_not", "spiral"}
+DIM_NEUTRAL = {"logic_or", "logic_not", "spiral", "ring", "distance"}
 
 
 def eff_dim(active, i) -> int:

@@ -59,7 +59,7 @@ SPEC = {
     "desert_well":      ("Desert well",       "#d6bd78"),
     "dungeon":          ("Dungeon",           "#5f6b75"),
     "dungeon_ok":       ("Dungeon (in Minecraft)", "#3f8f62"),
-    "lava_lake":        ("Lava lake (1.16)",  "#d9531e"),
+    "lava_lake":        ("Lava lake",  "#d9531e"),
     "lava_lake_surface": ("Surface lava lake", "#e88a3a"),
     # ── non-structure conditions ──
     "biome_filter":     ("Overworld at scale", "#58a64a"),
@@ -76,6 +76,9 @@ SPEC = {
     "precise_y":        ("Exact Y",            "#8fa37a"),
     "slime":            ("Slime chunk",        "#72c75a"),
     "spiral":           ("Spiral iterator",    "#5fb3ff"),
+    "ring":             ("Ring iterator",      "#5fb3ff"),
+    "distance":         ("Distance / Middle gate", "#e0b040"),
+    "difference":       ("Difference",         "#8fa37a"),
     "logic_or":         ("OR gate",            "#8e98ab"),
     "logic_not":        ("NOT gate",           "#8e98ab"),
     "scale_to_nether":  ("Scale to Nether",    "#b8342c"),
@@ -459,6 +462,26 @@ def _glyph(k: str, p: QPainter, ink: QColor, bg: QColor):
             path.lineTo(12 + r * _m.cos(t), 12 + r * _m.sin(t))
         p.drawPath(path)
         p.setPen(Qt.PenStyle.NoPen); p.setBrush(fill); p.drawEllipse(QPointF(12, 12), 1.6, 1.6)
+    elif k == "distance":                            # two places and what separates them
+        stroke(1.8)
+        p.drawLine(QPointF(7.5, 12), QPointF(16.5, 12))
+        p.setPen(Qt.PenStyle.NoPen); p.setBrush(fill)
+        p.drawEllipse(QPointF(5, 12), 3.3, 3.3); p.drawEllipse(QPointF(19, 12), 3.3, 3.3)
+        p.drawRect(QRectF(11.2, 8.6, 1.6, 6.8))
+    elif k == "difference":                          # (q532) a high place, a low one, what separates them
+        p.setPen(Qt.PenStyle.NoPen); p.setBrush(fill)
+        p.drawRoundedRect(QRectF(2.5, 5.5, 6.5, 14), 1.6, 1.6); p.drawRoundedRect(QRectF(15, 14, 6.5, 5.5), 1.6, 1.6)
+        stroke(1.7)
+        p.drawLine(QPointF(18.2, 5.5), QPointF(18.2, 11.2))
+        p.drawLine(QPointF(16, 7.6), QPointF(18.2, 5.4)); p.drawLine(QPointF(20.4, 7.6), QPointF(18.2, 5.4))
+    elif k == "ring":                                # points on a circle
+        import math as _m
+        stroke(1.0)
+        p.setBrush(Qt.BrushStyle.NoBrush); p.drawEllipse(QPointF(12, 12), 7.6, 7.6)
+        p.setPen(Qt.PenStyle.NoPen); p.setBrush(fill)
+        for i in range(8):
+            p.drawEllipse(QPointF(12 + 7.6 * _m.cos(i * _m.pi / 4), 12 + 7.6 * _m.sin(i * _m.pi / 4)), 2.1, 2.1)
+        p.drawEllipse(QPointF(12, 12), 1.5, 1.5)
     elif k in ("logic_or", "logic_not"):             # labelled gate tag
         p.drawRoundedRect(QRectF(2.8, 6.5, 18.4, 11), 5.5, 5.5)
         p.setPen(QColor("#ffffff"))

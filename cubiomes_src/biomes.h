@@ -43,7 +43,8 @@ enum MCVersion
     MC_26_1,
     MC_26_2,
     MC_26_3,
-    MC_NEWEST = MC_26_3,
+    MC_26_4,
+    MC_NEWEST = MC_26_4,
 };
 
 enum Dimension
@@ -184,6 +185,8 @@ enum BiomeID
     sulfur_caves                    = 187,
     // 26.3 Dappled Forest
     dappled_forest                  = 188,
+    // 26.4
+    ice_caves                       = 189,
 };
 
 

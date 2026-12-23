@@ -250,6 +250,9 @@ class Decorator:
             def lily(lv, s, x, y, z, below, bn):
                 return (P.fluid[below] == 1 or bn == "minecraft:ice") and not P.fluid[lv.get(x, y, z)]
             return lily
+        if n in ("minecraft:brown_mushroom", "minecraft:red_mushroom") and self.w.mc >= 36:
+            # (22/12) 26.4: anything that carries its centre (the light rule moved to the placement: below_heightmap)
+            return lambda lv, s, x, y, z, below, bn: bool(P.flags[below] & F_STURDY_UP)
         if n in ("minecraft:brown_mushroom", "minecraft:red_mushroom"):
             grow = T("minecraft:overrides_mushroom_light_requirement", "minecraft:mushroom_grow_block")
             # the light isn't computed yet when features are placed: the game reads full brightness, so
@@ -271,7 +274,7 @@ class Decorator:
         if n in ("minecraft:dead_bush", "minecraft:short_dry_grass", "minecraft:tall_dry_grass"):
             return bush(T("minecraft:supports_dry_vegetation", "minecraft:dry_vegetation_may_place_on",
                           "minecraft:dead_bush_may_place_on") or (T("minecraft:sand") | T("minecraft:terracotta") | veg))
-        if n == "minecraft:leaf_litter":
+        if n in ("minecraft:leaf_litter", "minecraft:ice_crystal"):      # (22/12) + 26.4
             return lambda lv, s, x, y, z, below, bn: bool(P.flags[below] & F_STURDY_UP)
         if n in ("minecraft:moss_carpet", "minecraft:pale_moss_carpet") or n.endswith("_carpet"):
             return lambda lv, s, x, y, z, below, bn: not (P.flags[below] & F_AIR)

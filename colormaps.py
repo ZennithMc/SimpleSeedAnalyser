@@ -89,7 +89,7 @@ BIOME_NAME_TO_ID: Dict[str, int] = {
     "frozen_peaks": 181, "stony_peaks": 182,
     "deep_dark": 183, "mangrove_swamp": 184,
     "cherry_grove": 185, "pale_garden": 186,
-    "sulfur_caves": 187, "dappled_forest": 188,
+    "sulfur_caves": 187, "dappled_forest": 188, "ice_caves": 189,
     "seasonal_forest": 51, "rainforest": 52, "shrubland": 53,
 }
 

@@ -1048,12 +1048,16 @@ __global__ void k_crunchiness_filter(
 // (ssa_crunch_gpu_params), in the CPU order. A seed is kept when its score is
 // within `eps` of passing, so float differences between GPU and CPU can only
 // add candidates (the CPU re-tests every candidate exactly), never lose one.
+#define CRUNCH_PAIRS 9          // (18/12) continentalness 0A … 8B
 struct CrunchW {
     uint64_t c_lo, c_hi;        // climate hash (normal or large biomes)
-    int32_t  n;                 // active octave pairs (<= 6)
-    uint64_t oct_lo[6], oct_hi[6];
-    float    wa[6], wb[6];      // 0 = pair / stream not selected
+    int32_t  n;                 // active octave pairs (<= CRUNCH_PAIRS)
+    uint64_t oct_lo[CRUNCH_PAIRS], oct_hi[CRUNCH_PAIRS];
+    float    wa[CRUNCH_PAIRS], wb[CRUNCH_PAIRS];      // 0 = pair / stream not selected
 };
+
+// (18/12) the arrays' size, for gaider_cuda.py (stride of the multi call too); was 6
+extern "C" EXPORT int gaider_cuda_crunch_max_pairs(void) { return CRUNCH_PAIRS; }
 
 __global__ void k_crunchiness_w(
         int64_t seed_start, int32_t n, CrunchW P,
@@ -1106,7 +1110,7 @@ extern "C" EXPORT int gaider_cuda_crunchiness_filter_w(
     CrunchW P;
     memset(&P, 0, sizeof(P));
     P.c_lo = c_lo; P.c_hi = c_hi;
-    P.n = n_oct < 0 ? 0 : (n_oct > 6 ? 6 : n_oct);
+    P.n = n_oct < 0 ? 0 : (n_oct > CRUNCH_PAIRS ? CRUNCH_PAIRS : n_oct);
     for (int i = 0; i < P.n; i++) {
         P.oct_lo[i] = oct_lo[i]; P.oct_hi[i] = oct_hi[i];
         P.wa[i] = wa[i]; P.wb[i] = wb[i];
@@ -1211,10 +1215,10 @@ extern "C" EXPORT int gaider_cuda_crunchiness_multi(
     for (int j = 0; j < k; j++) {
         CrunchW &P = M.c[j];
         P.c_lo = c_lo[j]; P.c_hi = c_hi[j];
-        P.n = n_oct[j] < 0 ? 0 : (n_oct[j] > 6 ? 6 : n_oct[j]);
+        P.n = n_oct[j] < 0 ? 0 : (n_oct[j] > CRUNCH_PAIRS ? CRUNCH_PAIRS : n_oct[j]);
         for (int i = 0; i < P.n; i++) {
-            P.oct_lo[i] = oct_lo[j * 6 + i]; P.oct_hi[i] = oct_hi[j * 6 + i];
-            P.wa[i] = wa[j * 6 + i]; P.wb[i] = wb[j * 6 + i];
+            P.oct_lo[i] = oct_lo[j * CRUNCH_PAIRS + i]; P.oct_hi[i] = oct_hi[j * CRUNCH_PAIRS + i];
+            P.wa[i] = wa[j * CRUNCH_PAIRS + i]; P.wb[i] = wb[j * CRUNCH_PAIRS + i];
         }
         M.thr[j] = thr[j];
         M.mode[j] = mode[j];

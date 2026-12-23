@@ -61,7 +61,7 @@ def _bound(v):
         if v is None or str(v).strip() == "":
             return None
         return int(float(v))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 

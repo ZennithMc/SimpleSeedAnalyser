@@ -81,7 +81,10 @@ def mix(a, b, t: float) -> QColor:
 
 def fade_in(widget, ms=220):
     """The widget appears (opacity 0 → 1); the effect is removed at the end."""
-    if not enabled() or not widget.isVisible():
+    try:
+        if not enabled() or not widget.isVisible():
+            return
+    except RuntimeError:                         # (23/12) already gone (a delayed fade, the list changed since)
         return
     old = getattr(widget, "_fade_an", None)      # (14/11) a fade restarted before its end (a seed typed
     if old is not None:                          # digit by digit): the previous one stops first — its
@@ -140,14 +143,34 @@ def rise(w, dx=0, dy=16, ms=480, delay=0):
     QTimer.singleShot(int(delay), go)
 
 
+def alive(w) -> bool:
+    """(23/12) is the widget still there (not deleted by Qt)?"""
+    try:
+        import shiboken6
+        return shiboken6.isValid(w)
+    except Exception:
+        return True
+
+
 def install_dialog_fade():
     """Modal dialogs appear in a short fade (their window's opacity 0 → 1 in
     150 ms). Done once, by wrapping QDialog.exec: no event filter on the
     application, so nothing is added to the events of the map."""
-    from PySide6.QtWidgets import QDialog
+    from PySide6.QtWidgets import QDialog, QMenu
     if getattr(QDialog, "_ssa_fade", False):
         return
     plain = QDialog.exec
+    plain_menu = QMenu.exec
+
+    def free(w):
+        """(23/12) A dialog / menu that was run is deleted when the program is back in its event loop (its answers can
+        still be read right after exec). Before: each Settings, picker, menu… opened stayed in memory for good, and
+        slowed every change of theme."""
+        try:
+            if not getattr(w, "_keep", False):
+                w.deleteLater()
+        except RuntimeError:
+            pass
 
     fades = QGuiApplication.platformName() in ("windows", "xcb", "cocoa")   # where a window can be translucent
 
@@ -171,8 +194,17 @@ def install_dialog_fade():
                 QTimer.singleShot(450, show_fully)          # whatever happens, it ends fully shown
             except Exception:
                 pass
-        return plain(self, *a, **k)
+        r = plain(self, *a, **k)
+        free(self)
+        return r
+
+    def menu_exec(self, *a, **k):
+        r = plain_menu(self, *a, **k)
+        if isinstance(self, QMenu):              # (QMenu.exec(actions, pos): no menu of ours)
+            free(self)
+        return r
     try:
+        QMenu.exec = menu_exec
         QDialog.exec = exec_
         QDialog._ssa_fade = True
     except Exception:
@@ -441,6 +473,13 @@ class Shine(QWidget):
         if self._every:
             self._timer.start(int(1000 * random.uniform(*self._every)))
 
+    _wait = False
+
+    def _again(self):
+        self._wait = False
+        if self._loop:
+            self.sweep()
+
     def loop(self, on: bool):
         self._loop = bool(on)
         if on:
@@ -448,6 +487,13 @@ class Shine(QWidget):
 
     def sweep(self, ms=None):
         if self._an is not None or not enabled():
+            return
+        if self._loop and not self.host.window().isActiveWindow():
+            # (q513) another window in front (the 3D view): no sweep, each one draws the page
+            # again 60 times a second; looked at again twice a second
+            if not self._wait:
+                self._wait = True
+                QTimer.singleShot(500, self._again)
             return
         if not self.host.isEnabled() or not self.host.isVisible() or self.host.width() < 12:
             return

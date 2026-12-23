@@ -22,7 +22,9 @@ public class BlockDump {
                 sb.append(s.toString().replace("Block{", "").replace("}", ""));
                 int f = 0;
                 if (s.isAir()) f |= 1;
-                if (s.blocksMotion()) f |= 2;
+                // (22/12) 26.4 has no blocksMotion(): a tag (blocks_motion_in_heightmap), empty without a data pack:
+                // build_blocks3d.py sets this bit from the tags of world3d_<ver>.json.gz. Up to 26.3: s.blocksMotion()
+                if (net.minecraft.world.level.levelgen.Heightmap.Types.OCEAN_FLOOR.isOpaque().test(s)) f |= 2;
                 if (s.isSolid()) f |= 4;
                 if (s.canBeReplaced()) f |= 8;
                 FluidState fl = s.getFluidState();

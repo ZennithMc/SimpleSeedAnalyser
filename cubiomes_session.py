@@ -444,10 +444,15 @@ def parse_conditions_from_text(text: str) -> Dict:
 
 def _append_entries(out, cond_entries):
     """Decode ('hex', h) / ('hexx', h, ssa_dict) / ('ssa', dict) entries."""
+    def linked(c):                          # (q519) « From 0, 0 »: its link (see origin_link)
+        o = c.pop("origin_of", None)
+        if o and c.get("from_origin"):
+            c["relative"] = int(o)
+        return c
     for entry in cond_entries:
         kind, payload = entry[0], entry[1]
         if kind == "ssa":
-            out["conditions"].append(payload)
+            out["conditions"].append(linked(payload))
             continue
         try:
             cond_or_err = _parse_condition_hex(payload)
@@ -458,9 +463,9 @@ def _append_entries(out, cond_entries):
             ext = dict(entry[2])
             ext["save"] = cond_or_err.get("save")
             ext["relative"] = cond_or_err.get("relative", 0)
-            out["conditions"].append(ext)
+            out["conditions"].append(linked(ext))
         elif kind == "hexx":
-            out["conditions"].append(dict(entry[2]))
+            out["conditions"].append(linked(dict(entry[2])))
         elif isinstance(cond_or_err, str):
             out["unsupported"].append(cond_or_err)
         elif cond_or_err is not None:
@@ -830,16 +835,19 @@ _COUNTED = {"village", "monument", "mansion", "outpost", "hut", "igloo",
             "ruined_portal_nether", "end_gateway"}
 
 # SSA version name  <->  cubiomes-viewer "#MC:" string
-MC_TO_SESSION = {"Java 1.16": "1.16", "Java 1.16.1": "1.16.1", "Java 1.17": "1.17",
+MC_TO_SESSION = {**{f"Java 1.{_i}": f"1.{_i}" for _i in range(16)},          # (q524)
+                 "Java 1.16": "1.16", "Java 1.16.1": "1.16.1", "Java 1.17": "1.17",
                  "Java 1.18": "1.18", "Java 1.19": "1.19", "Java 1.19.2": "1.19.2",
                  "Java 1.20": "1.20", "Java 1.21": "1.21 WD", "Java 1.21.4 +": "1.21 WD",
                  "Java 1.21.1": "1.21.1", "Java 1.21.3": "1.21.3", "Java 1.21.9": "1.21",
-                 "Java 26.1": "26.1", "Java 26.2": "26.2", "Java 26.3": "26.3"}
+                 "Java 26.1": "26.1", "Java 26.2": "26.2", "Java 26.3": "26.3",
+                 "Java 26.4": "26.4"}
 
 # cubiomes-viewer « #MC: » string → SSA version (cubiomes str2mc). Exact
 # versions first: the biome tables differ between 1.19.2 / 1.19.4, 1.21.1 /
 # 1.21.3 / 1.21.4 (pale garden), 26.1 / 26.2 / 26.3.
 _SESSION_TO_MC = {
+    **{f"1.{_i}": f"Java 1.{_i}" for _i in range(16)},          # (q524)
     "1.16.1": "Java 1.16.1", "1.16": "Java 1.16", "1.16.5": "Java 1.16",
     "1.17": "Java 1.17", "1.17.1": "Java 1.17",
     "1.18": "Java 1.18", "1.18.2": "Java 1.18",
@@ -848,7 +856,7 @@ _SESSION_TO_MC = {
     "1.21.1": "Java 1.21.1", "1.21.2": "Java 1.21.3", "1.21.3": "Java 1.21.3",
     "1.21 wd": "Java 1.21", "1.21.4": "Java 1.21", "1.21": "Java 1.21.9",
     "1.21.5": "Java 1.21", "1.21.6": "Java 1.21", "1.21.9": "Java 1.21.9", "1.21.11": "Java 1.21.9",
-    "26.1": "Java 26.1", "26.2": "Java 26.2", "26.3": "Java 26.3",
+    "26.1": "Java 26.1", "26.2": "Java 26.2", "26.3": "Java 26.3", "26.4": "Java 26.4",
 }
 
 
@@ -857,10 +865,14 @@ def mc_from_session(raw: str):
     v = (raw or "").strip().lower()
     if v in _SESSION_TO_MC:
         return _SESSION_TO_MC[v], None
-    for pre, name in (("26", "Java 26.3"), ("1.21", "Java 1.21"), ("1.20", "Java 1.20"),
+    for pre, name in (("26", "Java 26.4"), ("1.21", "Java 1.21"), ("1.20", "Java 1.20"),
                       ("1.19", "Java 1.19"), ("1.18", "Java 1.18"), ("1.17", "Java 1.17"),
                       ("1.16", "Java 1.16")):
         if v.startswith(pre):
             return name, None
+    import re
+    old = re.fullmatch(r"1\.(\d|1[0-5])(\.\d+)?", v)                # (q524) 1.7.10, 1.12.2…
+    if old:
+        return f"Java 1.{old.group(1)}", None
     return "Java 1.21", (f"Minecraft version '{raw}' is not supported by SSA — "
                          f"the session was loaded as Java 1.21")

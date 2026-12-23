@@ -29,7 +29,7 @@ import stronghold_eyes as se
 
 _DIR = os.path.dirname(os.path.abspath(__file__))
 MIN_Y, MAX_Y = -64, 319
-MC_FIRST, MC_LAST = 19, 35            # 1.16.1 → 26.3 (data per version: data_version)
+MC_FIRST, MC_LAST = 19, 36            # 1.16.1 → 26.4 (data per version: data_version)
 MC_OLD = 22                           # below: the 1.16 / 1.17 village system (29/10)
 
 # Direction: horizontal index for rotation (north 0, east 1, south 2, west 3)
@@ -109,6 +109,8 @@ class Jig:
 def data_version(mc):
     """The jigsaw data file that serves SSA version `mc` (cubiomes MC_*)."""
     mc = int(mc)
+    if mc >= 36:                 # (19/12) 26.4: 15 camp templates and snowy_shepherds_house_1 changed
+        return "26.4"            # (its « buidling_entrance » jigsaw renamed: MC-170550 fixed)
     if mc >= 35:                 # (30/10) 26.3: + the abandoned camps (same villages / outposts)
         return "26.3"
     if mc >= 25:                 # 1.20.6 → 26.2: identical pools / templates (checked)
@@ -122,6 +124,10 @@ def data_version(mc):
     if mc == 21:                 # pools dumped from the 1.17.1 jar's registries
         return "1.17.1"
     return "1.16.5"              # 1.16.1 → 1.16.5 (same layouts, checked on 1.16.1)
+
+
+# the data versions whose feature elements have a nameless jigsaw (26.3+)
+_NAMELESS_FEATURE = ("26.3", "26.4")
 
 
 class Gen:
@@ -157,7 +163,7 @@ class Gen:
             j = Jig()
             j.pos, j.front, j.top = tuple(pos), "down", "south"
             j.name, j.target, j.pool, j.joint, j.pp, j.sp = "bottom", "empty", "empty", "rollable", 0, 0
-            if self.version == "26.3":                # (30/10) 26.3: no name, attaches to any target
+            if self.version in _NAMELESS_FEATURE:     # (30/10) 26.3: no name, attaches to any target
                 j.name = None
             return [j]
         if el.kind == "empty":
@@ -376,7 +382,7 @@ def _c_data(g, raw):
     flat = lambda xs: [v for x in xs for v in x]
     f = raw.ssa_jig_load
     f.restype = ct.c_void_p
-    feat_name = -1 if g.version == "26.3" else nid("bottom")
+    feat_name = -1 if g.version in _NAMELESS_FEATURE else nid("bottom")
     hd = f(len(tnames), A(tpl), len(jig) // 11, A(jig), len(elems), A(el), len(listel), A(listel),
            len(pool_names), A(flat(pool)), len(poolel), A(poolel),
            feat_name, nid("empty"), pid.get("empty", -1))

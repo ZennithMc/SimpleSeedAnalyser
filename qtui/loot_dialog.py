@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (QComboBox, QDialog, QFrame, QGridLayout, QHBoxLay
 
 import mc_assets as ma
 
-from . import icons, theme
+from . import icons, motion, theme
 from .mc_widgets import (ChestView, ItemSlot, container_icon, container_kind, container_title,
                          hide_tooltip)
 
@@ -488,7 +488,7 @@ class LootDialog(QDialog):
             return
 
         def poll():
-            if tok != self._token:
+            if tok != self._token or not motion.alive(self):
                 return
             if not fut.done():
                 QTimer.singleShot(60, poll)
@@ -532,7 +532,8 @@ class LootDialog(QDialog):
         grid._place(force=True)
         self.area.setWidget(grid)
         if target is not None:
-            QTimer.singleShot(80, lambda t=target: self.area.ensureWidgetVisible(t, 0, 40))
+            QTimer.singleShot(80, lambda t=target: self.area.ensureWidgetVisible(t, 0, 40)
+                              if motion.alive(self) and motion.alive(t) else None)
 
     def _set_pills(self, items):
         while self.pills.count():
@@ -585,3 +586,13 @@ class LootDialog(QDialog):
     def hideEvent(self, e):
         hide_tooltip()
         super().hideEvent(e)
+        if not e.spontaneous():
+            QTimer.singleShot(0, self._free)
+
+    def _free(self):
+        """(23/12) closed: not kept in memory (unless a loot table opened from it is still on screen)."""
+        try:
+            if not self.isVisible() and not any(d.isVisible() for d in self.findChildren(QDialog)):
+                self.deleteLater()
+        except RuntimeError:
+            pass

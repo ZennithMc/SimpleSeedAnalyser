@@ -25,7 +25,7 @@ import os
 import sys
 
 VERSIONS = ("1.18.2", "1.19.2", "1.19.4", "1.20.6", "1.21.1", "1.21.3", "1.21.4", "1.21.5", "1.21.11",
-            "26.1", "26.2", "26.3")
+            "26.1", "26.2", "26.3", "26.4")
 
 # 1.18.2: Registry.STRUCTURE_FEATURE (reports/registries.json order) and StructureFeature.STEP
 _STEP_118 = {"pillager_outpost": "surface_structures", "mineshaft": "underground_structures",
@@ -103,7 +103,11 @@ def version(root, v):
 
 def main():
     root, out = sys.argv[1], sys.argv[2]
-    res = {v: version(root, v) for v in VERSIONS if os.path.isdir(os.path.join(root, v))}
+    res = {}
+    if os.path.exists(out):             # (19/12) the versions without a folder in <root> are kept
+        with gzip.open(out, "rt") as f:
+            res = json.load(f)
+    res.update({v: version(root, v) for v in VERSIONS if os.path.isdir(os.path.join(root, v))})
     with gzip.open(out, "wt") as f:
         json.dump(res, f, separators=(",", ":"), sort_keys=True)
     for v, d in res.items():

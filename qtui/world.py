@@ -21,6 +21,7 @@ VERSION_TIPS = {
     "Java 1.20": "1.20 → 1.20.6", "Java 1.21.1": "1.21 → 1.21.1", "Java 1.21.3": "1.21.2 → 1.21.3",
     "Java 1.21": "1.21.4 → 1.21.8", "Java 1.21.9": "1.21.9 → 1.21.11 (strongholds also in "
     "cherry groves)", "Java 26.1": "26.1.x", "Java 26.2": "26.2", "Java 26.3": "26.3",
+    "Java 26.4": "26.4",
 }
 # (31/10) what the version list shows: the game versions of each entry, in order
 # (« Java 1.21 » — 1.21.4 → 1.21.8 — came after 1.21.3 and looked misplaced)
@@ -31,7 +32,7 @@ VERSION_LABELS = {
     "Java 1.20": "Java 1.20 – 1.20.6", "Java 1.21.1": "Java 1.21 – 1.21.1",
     "Java 1.21.3": "Java 1.21.2 – 1.21.3", "Java 1.21": "Java 1.21.4 – 1.21.8",
     "Java 1.21.9": "Java 1.21.9 – 1.21.11", "Java 26.1": "Java 26.1",
-    "Java 26.2": "Java 26.2", "Java 26.3": "Java 26.3",
+    "Java 26.2": "Java 26.2", "Java 26.3": "Java 26.3", "Java 26.4": "Java 26.4",
 }
 
 
@@ -41,6 +42,22 @@ def version_label(name: str) -> str:
 
 # (31/10) every game version, by entry (the version menu: major → exact versions)
 GAME_VERSIONS = {
+    "Java 1.0": ["1.0"],
+    "Java 1.1": ["1.1"],
+    "Java 1.2": ["1.2.1", "1.2.2", "1.2.3", "1.2.4", "1.2.5"],
+    "Java 1.3": ["1.3.1", "1.3.2"],
+    "Java 1.4": ["1.4.2", "1.4.4", "1.4.5", "1.4.6", "1.4.7"],
+    "Java 1.5": ["1.5", "1.5.1", "1.5.2"],
+    "Java 1.6": ["1.6.1", "1.6.2", "1.6.4"],
+    "Java 1.7": ["1.7.2", "1.7.3", "1.7.4", "1.7.5", "1.7.6", "1.7.7", "1.7.8", "1.7.9", "1.7.10"],
+    "Java 1.8": ["1.8", "1.8.1", "1.8.2", "1.8.3", "1.8.4", "1.8.5", "1.8.6", "1.8.7", "1.8.8", "1.8.9"],
+    "Java 1.9": ["1.9", "1.9.1", "1.9.2", "1.9.3", "1.9.4"],
+    "Java 1.10": ["1.10", "1.10.1", "1.10.2"],
+    "Java 1.11": ["1.11", "1.11.1", "1.11.2"],
+    "Java 1.12": ["1.12", "1.12.1", "1.12.2"],
+    "Java 1.13": ["1.13", "1.13.1", "1.13.2"],
+    "Java 1.14": ["1.14", "1.14.1", "1.14.2", "1.14.3", "1.14.4"],
+    "Java 1.15": ["1.15", "1.15.1", "1.15.2"],
     "Java 1.16.1": ["1.16", "1.16.1"], "Java 1.16": ["1.16.2", "1.16.3", "1.16.4", "1.16.5"],
     "Java 1.17": ["1.17", "1.17.1"], "Java 1.18": ["1.18", "1.18.1", "1.18.2"],
     "Java 1.19.2": ["1.19", "1.19.1", "1.19.2"], "Java 1.19": ["1.19.3", "1.19.4"],
@@ -48,8 +65,12 @@ GAME_VERSIONS = {
     "Java 1.21.1": ["1.21", "1.21.1"], "Java 1.21.3": ["1.21.2", "1.21.3"],
     "Java 1.21": ["1.21.4", "1.21.5", "1.21.6", "1.21.7", "1.21.8"],
     "Java 1.21.9": ["1.21.9", "1.21.10", "1.21.11"],
-    "Java 26.1": ["26.1"], "Java 26.2": ["26.2"], "Java 26.3": ["26.3"],
+    "Java 26.1": ["26.1"], "Java 26.2": ["26.2"], "Java 26.3": ["26.3"], "Java 26.4": ["26.4"],
 }
+for _n in cw.OLD_VERSIONS:                        # (q524) 1.0 → 1.15
+    _v = GAME_VERSIONS[_n]
+    VERSION_TIPS[_n] = _v[0] if len(_v) == 1 else f"{_v[0]} → {_v[-1]}"
+    VERSION_LABELS[_n] = f"Java {_v[0]}" if len(_v) == 1 else f"Java {_v[0]} – {_v[-1]}"
 EXACT_TO_NAME = {v: k for k, vs in GAME_VERSIONS.items() for v in vs}
 
 
@@ -77,7 +98,7 @@ def set_current_exact(exact: str) -> None:
     _EXACT[0] = exact
 
 
-DEFAULT_VERSION = "Java 1.21" if "Java 1.21" in VERSION_NAMES else VERSION_NAMES[-1]
+DEFAULT_VERSION = VERSION_NAMES[-1]        # (q524) the newest; then the version used last
 
 
 def java_string_hash(s: str) -> int:
@@ -121,6 +142,12 @@ class WorldState(QObject):
         return cw.MC_VERSIONS[self.version_name]
 
     @property
+    def full(self) -> bool:
+        """(q524) Every tool of SSA knows this version (1.16+): exact terrain, loot, eyes, layouts…
+        Before: the map (biomes, structures, strongholds, mineshafts) and the searches on them."""
+        return self.mc >= cw.MC_FULL
+
+    @property
     def key(self):
         return (self.seed, self.mc, self.large_biomes)
 
@@ -130,14 +157,21 @@ class WorldState(QObject):
                self.large_biomes if large_biomes is None else bool(large_biomes))
         if new == (self.seed, self.version_name, self.large_biomes):
             return
+        if cw.MC_VERSIONS.get(new[1], 99) < 6 and new[2]:       # (q524) no such world type before 1.3
+            new = (new[0], new[1], False)
+        flip = new[2] != self.large_biomes
         self.seed, self.version_name, self.large_biomes = new
         cw.set_large_biomes(self.large_biomes)
+        if flip:                       # (q519) the helpers read it when they start only: new ones
+            try:
+                from .map_engine import helpers_reset
+                helpers_reset()
+            except Exception:          # noqa: BLE001
+                pass
         self.changed.emit()
 
     def structure_available(self, key: str) -> bool:
-        if key == "dungeon":                         # (30/10) every version (1.17+ too)
-            return 19 <= int(self.mc) <= 35
-        if key == "lava_lake":                       # (10/10) 1.16 features only
-            return int(self.mc) in (19, 20)
+        if key in ("dungeon", "lava_lake"):          # (30/10) from 1.16 on (22/12: the lakes too)
+            return 19 <= int(self.mc) <= 36
         need = cw.STRUCTURE_MIN_VERSION.get(key)
         return need is None or self.mc >= need

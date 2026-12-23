@@ -39,6 +39,18 @@ def _draw(name: str, p: QPainter, c: QColor):
         path = QPainterPath(); path.moveTo(2.5, 12)
         path.quadTo(12, 3, 21.5, 12); path.quadTo(12, 21, 2.5, 12); p.drawPath(path)
         p.drawEllipse(QPointF(12, 12), 3.2, 3.2)
+    elif name == "order":            # a list and the order it is tested in
+        for y in (6, 12, 18):
+            p.drawLine(12, y, 20.5, y)
+        p.drawLine(6, 5, 6, 19)
+        p.drawPolyline([QPointF(3.2, 16), QPointF(6, 19), QPointF(8.8, 16)])
+    elif name == "biome_size":       # a patch and its outline
+        path = QPainterPath(); path.moveTo(5, 9); path.cubicTo(6, 3, 12, 6, 15, 4.5)
+        path.cubicTo(20, 3, 21.5, 9, 19, 12); path.cubicTo(17.5, 15, 21, 18, 16, 19.5)
+        path.cubicTo(11, 21, 9.5, 17, 6.5, 17.5); path.cubicTo(2, 18, 4, 13, 5, 9); p.drawPath(path)
+        p.setBrush(c)
+        for x, y in ((9.5, 10), (14, 9.5), (13.5, 14.5)):
+            p.drawEllipse(QPointF(x, y), 0.9, 0.9)
     elif name == "analyze":
         p.drawLine(4, 20, 20, 20)
         for x, h in ((7, 7), (12, 12), (17, 5)):

@@ -23,7 +23,7 @@ import jigsaw  # noqa: E402
 
 JARS = {"1.16.5": "1.16.5-0.20.1", "1.17.1": "1.17.1-0.19.3", "1.18.2": "1.18.2-0.20.1",
         "1.19.2": "1.19.2-0.19.3", "1.19.4": "1.19.4-0.20.1", "26.2": "26.2-0.19.5",
-        "26.3": "26.3-0.19.5"}
+        "26.3": "26.3-0.19.5", "26.4": "26.4-0.20.1"}
 ROOT = "/mnt/user-data/uploads/versions"
 SKIP = {"air", "cave_air", "void_air", "structure_void", "jigsaw", "structure_block", "barrier"}
 
@@ -71,8 +71,17 @@ def top_view(raw, names, idx, ymax=None, xray=False):
 
 def main():
     names, idx, tpl, ver = [], {}, {}, {}
+    out = os.path.join(HERE, "loot_tables", "jigsaw_tops.json.gz")
+    if os.path.exists(out):             # (19/12) the versions whose jar is absent are kept
+        with gzip.open(out, "rt") as f:
+            old = json.load(f)
+        names, tpl, ver = old["names"], old["tpl"], old["ver"]
+        idx = {n: i for i, n in enumerate(names)}
     for v, jd in JARS.items():
-        z = zipfile.ZipFile(os.path.join(ROOT, jd, jd + ".jar"))
+        jp = os.path.join(ROOT, jd, jd + ".jar")
+        if not os.path.exists(jp):
+            continue
+        z = zipfile.ZipFile(jp)
         nl = set(z.namelist())
         sdir = "data/minecraft/structure/" if any(n.startswith("data/minecraft/structure/") for n in nl) \
             else "data/minecraft/structures/"
@@ -156,7 +165,6 @@ def main():
             tpl.setdefault(h, tv)
             ver[v][loc] = h
         print(v, len(ver[v]), "templates", len(tpl), "unique", flush=True)
-    out = os.path.join(HERE, "loot_tables", "jigsaw_tops.json.gz")
     with gzip.open(out, "wt") as f:
         json.dump({"names": names, "tpl": tpl, "ver": ver}, f, separators=(",", ":"))
     print(out, os.path.getsize(out), "bytes,", len(names), "block names")

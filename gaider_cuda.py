@@ -510,6 +510,24 @@ def has_exact_crunchiness() -> bool:
     return is_available() and getattr(_CUDA_LIB, "gaider_cuda_crunchiness_filter_w", None) is not None
 
 
+def crunch_max_pairs() -> int:
+    """(18/12) octave pairs the loaded CUDA library takes (9 from 18/12: continentalness
+    0A … 8B; 6 for a library built before — its arrays and the multi call's stride)."""
+    try:
+        if not is_available():
+            return 6
+    except Exception:
+        return 6
+    fn = getattr(_CUDA_LIB, "gaider_cuda_crunch_max_pairs", None)
+    if fn is None:
+        return 6
+    try:
+        fn.restype = ctypes.c_int
+        return max(6, min(9, int(fn())))
+    except Exception:
+        return 6
+
+
 def crunchiness_filter_w(seed_start: int, n: int, clim_hash, oct_lo, oct_hi, w_a, w_b,
                          threshold: float, mode_flag: int, max_results: int,
                          eps: float = 1e-5) -> "tuple[int, list[int]]":
@@ -528,8 +546,9 @@ def crunchiness_filter_w(seed_start: int, n: int, clim_hash, oct_lo, oct_hi, w_a
                    ctypes.c_float, ctypes.c_float, ctypes.c_int32,
                    ctypes.POINTER(ctypes.c_int64), ctypes.c_int32]
     k = len(oct_lo)
-    a_lo = (ctypes.c_uint64 * 6)(*oct_lo); a_hi = (ctypes.c_uint64 * 6)(*oct_hi)
-    a_wa = (ctypes.c_float * 6)(*w_a); a_wb = (ctypes.c_float * 6)(*w_b)
+    _P = crunch_max_pairs()                     # (18/12) the library's array size
+    a_lo = (ctypes.c_uint64 * _P)(*oct_lo[:_P]); a_hi = (ctypes.c_uint64 * _P)(*oct_hi[:_P])
+    a_wa = (ctypes.c_float * _P)(*w_a[:_P]); a_wb = (ctypes.c_float * _P)(*w_b[:_P])
     import numpy as np
     out = np.zeros(max(1, max_results), dtype=np.int64)
     total = fn(seed_start, n, clim_hash[0], clim_hash[1], k, a_lo, a_hi, a_wa, a_wb,
@@ -562,12 +581,13 @@ def crunchiness_filter_multi(seed_start: int, n: int, conds, max_results: int,
     c_lo = (U64 * k)(*[c["clim_hash"][0] for c in conds])
     c_hi = (U64 * k)(*[c["clim_hash"][1] for c in conds])
     n_oct = (I32 * k)(*[len(c["oct_lo"]) for c in conds])
-    o_lo = (U64 * (6 * k))(); o_hi = (U64 * (6 * k))()
-    wa = (F32 * (6 * k))(); wb = (F32 * (6 * k))()
+    _P = crunch_max_pairs()                     # (18/12) the library's stride (6 or 9)
+    o_lo = (U64 * (_P * k))(); o_hi = (U64 * (_P * k))()
+    wa = (F32 * (_P * k))(); wb = (F32 * (_P * k))()
     for j, c in enumerate(conds):
         for i in range(len(c["oct_lo"])):
-            o_lo[6 * j + i] = c["oct_lo"][i]; o_hi[6 * j + i] = c["oct_hi"][i]
-            wa[6 * j + i] = c["w_a"][i]; wb[6 * j + i] = c["w_b"][i]
+            o_lo[_P * j + i] = c["oct_lo"][i]; o_hi[_P * j + i] = c["oct_hi"][i]
+            wa[_P * j + i] = c["w_a"][i]; wb[_P * j + i] = c["w_b"][i]
     thr = (F32 * k)(*[float(c["threshold"]) for c in conds])
     mode = (I32 * k)(*[int(c["mode_flag"]) for c in conds])
     import numpy as np

@@ -16,15 +16,16 @@ from __future__ import annotations
 
 import copy
 import os
+import time
 import threading
 
 from PySide6.QtCore import (QAbstractTableModel, QEvent, QModelIndex, QObject, QRect, QRectF, QSize, Qt,
                             QTime, Signal)
 from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetrics, QGuiApplication, QIcon, QKeySequence, QPainter,
                            QPainterPath, QPen, QPixmap, QShortcut)
-from .widgets import AdaptiveButton, user_path, remember_path
+from .widgets import BusyBar, AdaptiveButton, user_path, remember_path
 from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QFileDialog, QTimeEdit, QFrame, QHBoxLayout,
-                               QHeaderView, QLabel, QLineEdit, QMenu, QMessageBox, QProgressBar,
+                               QHeaderView, QLabel, QLineEdit, QMenu, QMessageBox,
                                QPushButton, QSpinBox, QSplitter, QStackedWidget, QTableView,
                                QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
                                QApplication, QStyle, QStyledItemDelegate, QStyleOptionViewItem, QDialog)
@@ -241,11 +242,15 @@ class _CondCardDelegate(QStyledItemDelegate):
         super().__init__(tree)
         self.tree = tree
 
+    PILL_GAP = 14              # (19/12) between « #n » and the order pill (was 9: crowded, Ed)
+
     def sizeHint(self, opt, idx):
         s = super().sizeHint(opt, idx)
         if idx.column() == 0:                          # (15/11) measured in the font it is painted in:
             t = str(idx.data() or "")                  # « ✓ #12 » no longer runs into the colour edge
-            s.setWidth(QFontMetrics(theme.num_font(8, QFont.Weight.Bold)).horizontalAdvance(t) + 20)
+            pw = getattr(self.tree, "_pill_w", 0)      # (17/12) + the test-order pill (and its bar)
+            s.setWidth(QFontMetrics(theme.num_font(8, QFont.Weight.Bold)).horizontalAdvance(t) + 16
+                       + (pw + self.PILL_GAP + 6 if pw else 0))
             return s
         if idx.column() == 2:
             t = str(idx.data() or "")
@@ -269,12 +274,33 @@ class _CondCardDelegate(QStyledItemDelegate):
                 p.fillRect(QRectF(card.left(), card.top(), 3.5, card.height()), QColor(tcol))
                 p.setClipping(False)
             t = str(idx.data() or "")
+            pw = getattr(self.tree, "_pill_w", 0)
             if t:
                 fg = idx.data(Qt.ItemDataRole.ForegroundRole)
                 p.setFont(theme.num_font(8, QFont.Weight.Bold))
                 p.setPen(fg.color() if fg is not None else QColor(tcol or theme.TEXT3))
-                p.drawText(opt.rect.adjusted(8, 0, -3, 0),
+                p.drawText(opt.rect.adjusted(6, 0, -6 - (pw + self.PILL_GAP if pw else 0), 0),
                            int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter), t)
+            pill = idx.data(Qt.ItemDataRole.UserRole + 5)
+            if pill and pw:                            # (17/12) the test order: a pill, the accent
+                r = QRectF(opt.rect.right() - pw - 6, opt.rect.center().y() - 8.5, pw, 17)
+                auto = bool(getattr(self.tree, "_order_auto", False))
+                k = idx.data(Qt.ItemDataRole.UserRole + 6)   # 1 = tested first … fading after
+                k = 0.5 if k is None else float(k)
+                c = QColor(theme.ACCENT)
+                c.setAlphaF((0.10 + 0.62 * k) * (0.7 if auto else 1.0))
+                p.setBrush(c)
+                p.setPen(Qt.PenStyle.NoPen)
+                p.drawRoundedRect(r, 8.5, 8.5)
+                p.setFont(theme.num_font(7.5, QFont.Weight.DemiBold))
+                strong = k > (0.7 if auto else 0.55)
+                p.setPen(QColor(theme.ON_ACCENT if strong else theme.TEXT2))
+                p.drawText(r, int(Qt.AlignmentFlag.AlignCenter), str(pill))
+                if idx.data(Qt.ItemDataRole.UserRole + 7):   # parents first: checked on its own
+                    p.setBrush(QColor(theme.ACCENT))
+                    # (19/12) centred in the gap between « #n » and the pill (they touched)
+                    p.drawRoundedRect(QRectF(r.left() - self.PILL_GAP / 2 - 1.25, r.top() + 2.5, 2.5,
+                                             r.height() - 5), 1.2, 1.2)
             p.restore()
             return
         if col == 2:                                   # the area: a pill
@@ -320,7 +346,7 @@ class ConditionTree(QTreeWidget):
         # the map and in "explain"), 1 = the tree itself, 2 = area
         self.setColumnCount(4)                 # 3 = profiler (time share, pass rate)
         self.setTreePosition(1)
-        self.setHeaderHidden(True)
+        self.setHeaderHidden(False)            # (17/12) always: « #  Run order » titles the pills
         self.setRootIsDecorated(True)
         self.setIndentation(18)
         self.setUniformRowHeights(True)
@@ -332,11 +358,16 @@ class ConditionTree(QTreeWidget):
         self.header().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         self.header().setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
         self.header().setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
-        self.setHeaderLabels(["#", "Condition", "Area", "Time · passed · rate"])
+        self.setHeaderLabels(["# Order", "Condition", "Area", "Time · passed · rate"])
         # the fixed 142 px cut the title even in a wide window (01/10): fit it
         hi = self.headerItem()
         hi.setToolTip(3, "Per condition: share of the search time · how many of its checks "
                          "passed · pass rate per check")
+        hi.setToolTip(0, "#n: the condition's number (on the map, in Explain).\n"
+                         "Order (run order): the order the search tests them in — 1, 2… and 1.1, 1.2 for dependent "
+                         "conditions; the paler, the later.\nCustom order (Settings › Searches): "
+                         "double-click a pill to move the condition.")
+        hi.setTextAlignment(0, int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
         from PySide6.QtGui import QFontMetrics
         _fm = QFontMetrics(theme.ui_font(8, QFont.Weight.DemiBold))   # = the QSS header font
         self.header().resizeSection(3, max(142, _fm.horizontalAdvance(hi.text(3)) + 16 + 14))
@@ -414,6 +445,8 @@ class ConditionTree(QTreeWidget):
         self.resizeColumnToContents(2)
         if self.columnWidth(2) > 120:
             self.setColumnWidth(2, 120)
+        self._model = model
+        self._set_order_pills(model)                 # (17/12) before the ✓/✗ tooltips
         self.set_profile(self._profile)
         if getattr(self, "_check", None):
             self.set_check(self._check)
@@ -421,16 +454,203 @@ class ConditionTree(QTreeWidget):
             self.setCurrentItem(items[keep_uid])
         self._filling = False
 
+    # ── (17/12) the test order: a pill beside « #n » (1, 2… and 1.1, 1.2 for dependent ones) ──
+    def _order_ranks(self, model):
+        """({#n: rank among its siblings, 0-based}, auto) as the engine tests them. auto: the
+        Cheapest first setting decides (the pills are then only shown, not edited)."""
+        try:
+            from . import prefs
+            auto = bool(prefs.get("cost_order"))
+        except Exception:
+            auto = True
+        nums = sorted(self._by_num)
+        try:                                     # the engine's own order (both settings)
+            import ctypes as _ct
+            import custom_search as _cs
+            from cubiomes_wrap import get_lib
+            raw = get_lib()._lib
+            fn = getattr(raw, "ssa_eval_order", None)
+            if fn is not None and nums:
+                _cs.apply_cost_order()
+                res = _cs._build_ssacond_array(model.export(), raw)
+                if res:
+                    arr, n = res
+                    if n == len(nums):
+                        out = (_ct.c_int * n)()
+                        if fn(arr, _ct.c_int(n), out):
+                            return {k + 1: int(out[k]) for k in range(n)}, auto
+        except Exception:                        # noqa: BLE001
+            pass
+        if auto:
+            return None, auto                    # an old engine: its order is unknown here
+        ranks, seen = {}, {}
+        for num in nums:                         # Custom: the list's order
+            par = self._by_num[num].parent()
+            key = par.data(0, Qt.ItemDataRole.UserRole) if par is not None else 0
+            ranks[num] = seen.get(key, 0)
+            seen[key] = ranks[num] + 1
+        return ranks, auto
+
+    def _set_order_pills(self, model):
+        ranks, auto = self._order_ranks(model)
+        self._order_auto = auto
+        self._pill_tip = {}
+        num_of = {id(it): n for n, it in self._by_num.items()}
+        label = {}
+        w = 0
+        f = QFontMetrics(theme.num_font(7.5, QFont.Weight.DemiBold))
+        for num in sorted(self._by_num):
+            it = self._by_num[num]
+            r = ranks.get(num) if ranks else None
+            if r is None or r < 0:
+                it.setData(0, Qt.ItemDataRole.UserRole + 5, None)
+                continue
+            par = it.parent()
+            pre = label.get(num_of.get(id(par))) if par is not None else None
+            label[num] = (f"{pre}." if pre else "") + str(r + 1)
+            it.setData(0, Qt.ItemDataRole.UserRole + 5, label[num])
+            self._pill_tip[num] = (f"Tested {label[num]}" + (" — Cheapest first decides the order "
+                                   "(Settings › Searches)" if auto else " — double-click to change"))
+            w = max(w, f.horizontalAdvance(label[num]) + 10)
+        self._pill_full = max(w, 20) if label else 0
+        self._pill_w = self._pill_full if self.show_order else 0
+        # the fading: the top level from 1 (tested first) down to 0.25; dependent conditions
+        # take their parent's, lighter. Parents first: a bar on the structures checked alone.
+        tops = [n for n in label if "." not in label[n]]
+        nt = max(1, len(tops) - 1)
+        strength = {}
+        for num in sorted(label, key=lambda n_: [int(x) for x in label[n_].split(".")]):
+            parts = label[num].split(".")
+            if len(parts) == 1:
+                strength[label[num]] = 1.0 - 0.75 * (int(parts[0]) - 1) / nt
+            else:
+                strength[label[num]] = strength.get(".".join(parts[:-1]), 0.5) * 0.6
+            self._by_num[num].setData(0, Qt.ItemDataRole.UserRole + 6, strength[label[num]])
+        alone = self._parents_alone(model)
+        for num, it in self._by_num.items():
+            it.setData(0, Qt.ItemDataRole.UserRole + 7, num in alone)
+            if num in alone and num in self._pill_tip:
+                self._pill_tip[num] += "\nChecked on its own before any dependent condition (parents first)"
+        for num, it in self._by_num.items():
+            if num in self._pill_tip:
+                it.setToolTip(0, f"Active condition #{num} — the number shown on the map\n" + self._pill_tip[num])
+
+    def _parents_alone(self, model):
+        """#n of the structures the engine checks on their own first (« parents first »: 2+
+        top-level conditions with dependent ones; the structures among them, not excluded)."""
+        try:
+            from . import prefs
+            import custom_search as _cs
+            if not prefs.get("parents_first") or not _cs.parents_first_supported():
+                return set()
+            stypes = set(_cs.STRUCT_TYPES)
+        except Exception:                        # noqa: BLE001
+            return set()
+        tops = [(n, it) for n, it in self._by_num.items() if it.parent() is None]
+        with_kids = [(n, it) for n, it in tops
+                     if any(it.child(i).data(0, Qt.ItemDataRole.UserRole + 5) for i in range(it.childCount()))]
+        if len(with_kids) < 2:
+            return set()
+        conds = {c["_uid"]: c for c in model.conds}
+        out = set()
+        for n, it in with_kids:
+            c = conds.get(it.data(0, Qt.ItemDataRole.UserRole)) or {}
+            try:
+                inst = int(c.get("instances", 1) or 0)
+            except (TypeError, ValueError):
+                inst = 1
+            if c.get("type") in stypes and inst > 0:
+                out.add(n)
+        return out
+
+    show_order = True                            # (q517) the « Order » pills are shown
+
+    def set_show_order(self, on):
+        """(q517) The order pills shown or not: they take half the panel in deep sessions."""
+        self.show_order = bool(on)
+        self._pill_w = getattr(self, "_pill_full", 0) if on else 0
+        self.headerItem().setText(0, "# Order" if on else "#")
+        self.resizeColumnToContents(0)
+        self.viewport().update()
+
+    def refresh_order(self):
+        """The order settings changed: the pills again."""
+        m = getattr(self, "_model", None)
+        if m is not None:
+            self._set_order_pills(m)
+            self.resizeColumnToContents(0)       # only the « # » column (the area keeps its cap)
+            self.viewport().update()
+
+    def _pill_hit(self, pos):
+        idx = self.indexAt(pos)
+        pw = getattr(self, "_pill_w", 0)
+        if not idx.isValid() or idx.column() != 0 or not pw or not idx.data(Qt.ItemDataRole.UserRole + 5):
+            return None
+        r = self.visualRect(idx)
+        return self.itemFromIndex(idx) if pos.x() >= r.right() - pw - 6 else None
+
+    def mouseDoubleClickEvent(self, e):
+        it = self._pill_hit(e.position().toPoint())
+        if it is None:
+            return super().mouseDoubleClickEvent(e)
+        e.accept()
+        if getattr(self, "_order_auto", False):
+            QMessageBox.information(self, "Test order",
+                                    "Cheapest first decides the order of the tests.\n\n"
+                                    "Settings › Searches › Condition order: Custom, to choose it yourself "
+                                    "(the list's order).")
+            return
+        self._ask_rank(it)
+
+    def _ask_rank(self, it):
+        """A new rank among its active siblings: the condition moves there in the list."""
+        from PySide6.QtWidgets import QInputDialog
+        par = it.parent()
+        sib = [par.child(i) for i in range(par.childCount())] if par is not None else \
+              [self.topLevelItem(i) for i in range(self.topLevelItemCount())]
+        act = [s_ for s_ in sib if s_.data(0, Qt.ItemDataRole.UserRole + 5)]
+        if it not in act or len(act) < 2:
+            return
+        cur = act.index(it) + 1
+        v, ok = QInputDialog.getInt(self, "Test order",
+                                    f"Rank of this condition among its {len(act)} siblings:",
+                                    cur, 1, len(act))
+        if not ok or v == cur:
+            return
+        others = [s_ for s_ in act if s_ is not it]
+        host = par if par is not None else self.invisibleRootItem()
+        host.takeChild(host.indexOfChild(it))
+        if v - 1 < len(others):
+            host.insertChild(host.indexOfChild(others[v - 1]), it)
+        else:
+            host.insertChild(host.indexOfChild(others[-1]) + 1, it)
+        order = []
+        for x in self._all():
+            p_ = x.parent()
+            order.append((x.data(0, Qt.ItemDataRole.UserRole),
+                          p_.data(0, Qt.ItemDataRole.UserRole) if p_ else 0))
+        self.structureEdited.emit(order)
+
     CHECK = {"ok": ("✓", "#2fbf71"), "culprit": ("✗", "#e5484d"), "fail": ("✗", "#d9a03a"),
              "alt": ("✗", "#8a8f99"), "skip": ("·", None)}
 
     def set_check(self, status):
         """✓ / ✗ per active condition for the checked seed (None = clear)."""
+        if not status and not getattr(self, "_check_shown", None):
+            self._check = status                        # nothing drawn, nothing to clear
+            return
         self._check = status
         was, self._filling = self._filling, True        # itemChanged → not a user toggle
+        # (q517) the « # » column measured once at the end, not after each of the conditions
+        hd = self.header()
+        hd.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        self.setUpdatesEnabled(False)
         try:
             self._set_check_items(status)
+            self._check_shown = bool(status)
         finally:
+            self.setUpdatesEnabled(True)
+            hd.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
             self._filling = was
 
     def _set_check_items(self, status):
@@ -456,7 +676,8 @@ class ConditionTree(QTreeWidget):
             else:
                 it.setBackground(1, QColor(0, 0, 0, 0))
                 it.setToolTip(0, f"#{n}: not reached for this seed" if v == "skip" else
-                              f"Active condition #{n} — the number shown on the map")
+                              f"Active condition #{n} — the number shown on the map"
+                              + (f"\n{self._pill_tip[n]}" if n in getattr(self, "_pill_tip", {}) else ""))
             if col:
                 it.setForeground(0, QColor(col))
             else:
@@ -559,6 +780,7 @@ class ResultsModel(QAbstractTableModel):
         self.loc_sig = {}                             # seed -> conditions it was located with
         self.mcs = {}                                 # seed -> (text, tip): Minecraft check
         self.ss48 = False                             # (q445) results of a 48-bit search
+        self.gen = 0                                  # (17/12) +1 at every change: unsaved results?
         self._mono = theme.mono_font(9.5)
         self._mono_small = theme.mono_font(8)         # (22/10) "#" column: up to 6+ digits
 
@@ -647,6 +869,7 @@ class ResultsModel(QAbstractTableModel):
     def add(self, batch):
         if not batch:
             return
+        self.gen += 1
         n = len(self.rows)
         self.beginInsertRows(QModelIndex(), n, n + len(batch) - 1)
         self.rows.extend(batch)
@@ -656,6 +879,7 @@ class ResultsModel(QAbstractTableModel):
         self.endInsertRows()
 
     def clear(self):
+        self.gen += 1
         self.beginResetModel(); self.rows = SeedRows(); self.loc = {}; self.loc_sig = {}; self.mcs = {}
         self._rows_idx = None
         self.endResetModel()
@@ -665,6 +889,8 @@ class ResultsModel(QAbstractTableModel):
         bottom (the view keeps its scroll / selection model coherent). Returns
         the removed seeds."""
         rows = sorted({int(r) for r in rows if 0 <= int(r) < len(self.rows)})
+        if rows:
+            self.gen += 1
         gone = [self.rows.seed_at(r) for r in rows]
         while rows:
             hi = rows.pop()
@@ -1072,6 +1298,7 @@ class SessionsPage(QWidget):
         m.addSeparator()
         m.addAction("Rename the session…", self._rename_session)
         m.addAction("Previous versions…", self._previous_versions)   # (12/12) put a saved-over one back
+        m.addAction("Recover results…", self._recover_results)       # (17/12) copies kept before a clear
         more.setMenu(m)
         top.addWidget(more)
         v.addLayout(top)
@@ -1112,6 +1339,10 @@ class SessionsPage(QWidget):
         cm.setMenu(cmenu)
         bar.addWidget(cm)
         bar.addStretch(1)
+        self.b_order = self._tb("order", "Order: show or hide the order the conditions are tested in\n"
+                                         "(1, 1.1, 1.1.1…)", self._toggle_order)
+        self.b_order.setCheckable(True)
+        bar.addWidget(self.b_order)
         self.b_stats = self._tb("analyze", "Stats: share of the search time and pass rate of "
                                            "every condition (shown after a search)", self._toggle_stats)
         self.b_stats.setCheckable(True)
@@ -1131,6 +1362,9 @@ class SessionsPage(QWidget):
         v.addLayout(bar)
 
         self.tree = ConditionTree()
+        self.b_order.setChecked(str(QSettings("SSA", "SimpleSeedAnalyser").value(
+            "sessions/order", "true")).lower() == "true")
+        self.tree.set_show_order(self.b_order.isChecked())
         self.tree.itemDoubleClicked.connect(lambda *_: self._edit_current())
         self.tree.currentItemChanged.connect(lambda *_: self._selection_changed())
         self.tree.itemSelectionChanged.connect(self._selection_changed)
@@ -1210,6 +1444,11 @@ class SessionsPage(QWidget):
         self.res_hint = body("", muted=True, small=True)
         self.res_hint.setVisible(False)
         v.addWidget(self.res_hint)
+        self.loc_hint = body("", muted=True, small=True)          # (q514) locating…, Stop
+        self.loc_hint.setTextFormat(Qt.TextFormat.RichText)
+        self.loc_hint.setVisible(False)
+        self.loc_hint.linkActivated.connect(self._autoloc_link)
+        v.addWidget(self.loc_hint)
         return right
 
     def _build_runbar(self):
@@ -1369,7 +1608,7 @@ class SessionsPage(QWidget):
         v.addLayout(row)
 
         prow = QHBoxLayout(); prow.setSpacing(12)
-        self.prog = QProgressBar(); self.prog.setRange(0, 1000); self.prog.setTextVisible(False)
+        self.prog = BusyBar(); self.prog.setRange(0, 1000); self.prog.setTextVisible(False)
         from .motion import Shine as _Shine          # (14/11) a light runs along it while a search runs
         self._prog_shine = _Shine(self.prog, hover=False, radius=3, strength=0.55)
         self.runner.stateChanged.connect(lambda st: self._prog_shine.loop(st == "running"))
@@ -1420,6 +1659,12 @@ class SessionsPage(QWidget):
         from PySide6.QtCore import QTimer
         QTimer.singleShot(0, self._show_profile)
 
+    def _toggle_order(self):
+        from PySide6.QtCore import QSettings
+        on = self.b_order.isChecked()
+        QSettings("SSA", "SimpleSeedAnalyser").setValue("sessions/order", "true" if on else "false")
+        self.tree.set_show_order(on)
+
     def _toggle_stats(self):
         from PySide6.QtCore import QSettings
         QSettings("SSA", "SimpleSeedAnalyser").setValue(
@@ -1433,7 +1678,7 @@ class SessionsPage(QWidget):
         self.tree.set_profile(prof if valid else None)
         self.tree.setColumnHidden(3, not on)
         self.tree.setColumnHidden(2, on)             # the area comes back with Stats off
-        self.tree.setHeaderHidden(not on)            # "Time · passed · rate" titles the stats
+        self.tree.setHeaderHidden(False)             # (17/12) always shown: « #  Run order »
         self.b_stats.setEnabled(bool(valid))
         base = ("Stats: share of the search time and pass rate of every condition "
                 "(shown after a search)")
@@ -1512,6 +1757,18 @@ class SessionsPage(QWidget):
                         self._change_parent)
             if c.get("_parent", 0) and n_sel <= 1:
                 m.addAction("Move to the world origin (no parent)", lambda: self.model.reparent(uid, 0))
+            if c.get("type") == "logic_or":                  # (q521)
+                from . import ring_convert as rc
+                plan, why = rc.find(self.model, uid)
+                m.addSeparator()
+                a = m.addAction(type_icon("ring", 16), "Convert to a ring" if plan else f"Convert to a ring  ({why})",
+                                lambda: self._convert_rings([uid]))
+                a.setEnabled(plan is not None)
+                every = rc.candidates(self.model)
+                if plan is not None and len(every) > 1:
+                    m.addAction(f"Convert the {len(every)} rings of the session  "
+                                f"({rc.saved(self.model, every)} conditions fewer)",
+                                lambda: self._convert_rings(every))
             m.addSeparator()
             m.addAction("Copy", self._copy)
         m.addAction("Paste", self._paste)
@@ -1519,6 +1776,16 @@ class SessionsPage(QWidget):
             m.addSeparator()
             m.addAction("Delete", self._remove)
         m.exec(self.tree.viewport().mapToGlobal(pt))
+
+    def _convert_rings(self, uids):
+        """(q521) ORs written by hand around a circle → Ring iterators, the same places tested."""
+        from . import ring_convert as rc
+        k = rc.saved(self.model, uids)
+        n = rc.convert(self.model, uids)
+        if n:
+            self.tree.fill(self.model, keep_uid=uids[0])
+            self.status.emit(f"{n} gate{'s' if n != 1 else ''} converted: {k} conditions fewer, the same places "
+                             "tested — Ctrl+Z to undo.")
 
     def _change_parent(self):
         """(22/10) Makes every selected condition depend on one chosen condition
@@ -1817,9 +2084,17 @@ class SessionsPage(QWidget):
     # ── zones on the map ────────────────────────────────────────────────────
     def _zone_of(self, c, anchor, label=None, active=False, color=None):
         t = c.get("type", "")
-        if t in ("scale_to_nether", "scale_to_overworld", "logic_or", "logic_not", "crunchiness"):
+        if t in ("scale_to_nether", "scale_to_overworld", "logic_or", "logic_not", "distance", "crunchiness"):
             return None
         ax, az = anchor
+        if t == "ring":                                    # (q520) its circle and its points
+            from custom_search import ring_points, ring_radii
+            pts, sizes = ring_points(c.get("params")), ring_radii(c.get("params"))
+            from condition_types import cond_dim
+            return dict(shape="circle", cx=ax, cz=az, r=sizes[-1], r_min=sizes[0] if len(sizes) > 1 else 0,
+                        color=color or type_color(t), label=label if label is not None else display_name(c),
+                        active=active, dim=self.map.dim if active else cond_dim(c), hollow=True,
+                        points=[(ax + dx, az + dz) for _d, dx, dz in pts])
         if t in ("height", "precise_y"):
             if c.get("relative"):
                 ax, az = ax + int(c.get("at_x", 0)), az + int(c.get("at_z", 0))
@@ -1861,10 +2136,9 @@ class SessionsPage(QWidget):
 
     def _build_hits_button(self):
         """A labelled switch in the map's top-right corner (27/09: the old icon
-        button was not found). Off = nothing; Simple = one small '#n' badge per
-        satisfied condition (the map stays readable); Detailed = zones, hit
-        markers with name + coordinates (labels never overlap) and a legend of
-        every active condition. H cycles the modes."""
+        button was not found). Off = nothing; Simple = a dot per satisfied
+        condition; Detailed = the groups named, and their panel (hits_view.py, q518).
+        H cycles the modes."""
         from PySide6.QtCore import QEvent, QObject, QSettings
         from PySide6.QtGui import QKeySequence, QShortcut
         from .widgets import Segmented
@@ -1882,8 +2156,9 @@ class SessionsPage(QWidget):
         lay.addWidget(lab); lay.addWidget(seg)
         bar.setToolTip("What a clicked result draws on the map  (H to cycle)\n"
                        "• Off: nothing\n"
-                       "• Simple: a small #n badge where each condition is satisfied\n"
-                       "• Detailed: zones, markers with name and coordinates, and a legend")
+                       "• Simple: a dot where each condition is satisfied, one colour per group\n"
+                       "• Detailed: the groups' names and scores too, and their list\n"
+                       "Point at a dot: its name, its place and its zone.")
         bar.adjustSize()
         self._hits_bar, self._hits_seg = bar, seg
 
@@ -1923,7 +2198,7 @@ class SessionsPage(QWidget):
         """Selected condition's zone (relative ones drawn at the origin, dashed),
         or — when a result is explained — every active condition at its real
         place, numbered #1… like the condition tree."""
-        zones, markers, legend = [], [], []
+        zones, groups, shown_ok = [], [], True
         ex = self._explained
         style = "detailed"
         if ex and ex[0] == self.world.seed:
@@ -1931,39 +2206,11 @@ class SessionsPage(QWidget):
             mode = getattr(self, "_hit_mode", "Detailed")
             style = mode.lower()
             if mode != "Off":
-                for i, c in enumerate(active):
-                    t = c.get("type", "")
-                    n = i + 1
-                    col = type_color(t)
-                    name = display_name(c)
-                    p = pos[i]
-                    from condition_types import cond_dim
-                    dm = cond_dim(c)
-                    # a « Scale to Nether » hands Nether coordinates to its children
-                    tag = {-1: "Nether ", 1: "End "}.get(-1 if t == "scale_to_nether" else dm, "")
-                    legend.append(dict(num=n, name=name, color=col,
-                                       where=(f"{tag}{p[0]}, {p[1]}" if p is not None else
-                                              ("✓" if ok and t in CONTAINERS else "—"))))
-                    if p is None and t not in CONTAINERS:
-                        continue
-                    if mode == "Detailed" and anchors[i] is not None:
-                        z = self._zone_of(c, anchors[i], label=f"#{n}")
-                        if z:
-                            z["num"] = n                 # the legend can hide it
-                            zones.append(z)
-                    if p is not None and t not in CONTAINERS:
-                        det = f"X {p[0]}  Z {p[1]}"
-                        val = self._climate_value_at(c, p[0], p[1])
-                        if val is not None:     # (08/10) the value the condition saw there
-                            det += f"   ·   {val:+,.0f}".replace(",", " ")
-                        if t in ("dungeon", "lava_lake"):     # (10/10) its Y
-                            fy = self._feature_y_at(c, p[0], p[1])
-                            if fy:
-                                det += "   ·   " + fy
-                        if dm:
-                            det = {-1: "Nether  ", 1: "End  "}[dm] + det
-                        markers.append(dict(x=p[0], z=p[1], num=n, color=col, label=name,
-                                            detail=det, dim=dm))
+                from condition_types import cond_dim
+                from .hits_view import build
+                groups = build(active, anchors, pos, getattr(self, "_explained_st", None) or {},
+                               self._zone_of, cond_dim)
+                shown_ok = bool(ok)
             # the conditions selected in the tree are drawn, highlighted, at their
             # place for this seed (08/10: with a result shown, selecting a
             # condition showed nothing — e.g. to see a "within 800 blocks" circle).
@@ -1975,7 +2222,7 @@ class SessionsPage(QWidget):
             more, todo = [], list(sel)
             while todo:
                 j = todo.pop(0)
-                if active[j].get("type") in ("logic_or", "logic_not"):
+                if active[j].get("type") in ("logic_or", "logic_not", "distance"):
                     for m_, c_ in enumerate(active):
                         if int(c_.get("relative", 0) or 0) == j + 1 and m_ not in sel + more:
                             more.append(m_); todo.append(m_)
@@ -1986,24 +2233,37 @@ class SessionsPage(QWidget):
                     self.map.set_dim(d_)
             for k in sel + more:
                 c = active[k]
+                up, hops = k, 0                            # (q520) under a ring: at each of its points
+                while hops < len(active):
+                    up, hops = int(active[up].get("relative", 0) or 0) - 1, hops + 1
+                    if up < 0 or active[up].get("type") == "ring":
+                        break
+                if up >= 0:
+                    if int(c.get("relative", 0) or 0) - 1 == up:
+                        for px, pz, _ok in active[up].get("_ring") or ():
+                            z = self._zone_of(c, (px, pz), active=True, label="")
+                            if z:
+                                z["num"] = k + 1
+                                zones.append(z)
+                    continue
                 if anchors[k] is not None:
                     hit = next((z for z in zones if z.get("num") == k + 1), None)
                     if hit is not None:
                         hit["active"] = True
                     else:
-                        z = self._zone_of(c, anchors[k], label=f"#{k + 1} {display_name(c)}",
-                                          active=True)
+                        # (q518) what a selected gate holds: no labels (16 of them hid the map)
+                        z = self._zone_of(c, anchors[k], active=True, label="" if k in more and len(more) > 3
+                                          else f"#{k + 1} {display_name(c)}")
                         if z:
                             z["num"] = k + 1
                             zones.append(z)
                 else:
                     z = self._zone_of(c, (0, 0), active=True,
-                                      label=f"#{k + 1} {display_name(c)}  (not reached for this seed)")
+                                      label="" if k in more and len(more) > 3 else
+                                      f"#{k + 1} {display_name(c)}  (not reached for this seed)")
                     if z:
                         z["dashed"] = True
                         zones.append(z)
-            if mode != "Detailed":
-                legend = []
             # conditions shown / hidden from the legend stay while the session's
             # conditions stay the same (compare results with the same view)
             key = tuple(display_name(c) for c in active)
@@ -2022,7 +2282,7 @@ class SessionsPage(QWidget):
             todo = list(uids)
             while todo:
                 g_ = self.model.get(todo.pop(0))
-                if g_ and g_.get("type") in ("logic_or", "logic_not"):
+                if g_ and g_.get("type") in ("logic_or", "logic_not", "distance"):
                     for c_ in self.model.conds:
                         if c_.get("_parent") == g_["_uid"] and c_["_uid"] not in uids \
                                 and c_.get("enabled", True):
@@ -2032,12 +2292,12 @@ class SessionsPage(QWidget):
                 c = self.model.get(uid)
                 if not c:
                     continue
-                if first_dim and c.get("type") not in ("logic_or", "logic_not", "spiral",
+                if first_dim and c.get("type") not in ("logic_or", "logic_not", "spiral", "ring", "distance",
                                                        "scale_to_nether", "scale_to_overworld"):
                     first_dim = False
                     self._follow_dim(c)
                 exp = self.model.export(only={uid})[0]
-                rel = bool(c.get("_parent", 0))
+                rel = bool(c.get("_parent", 0)) and not c.get("from_origin")
                 exp["relative"] = 1 if rel else 0
                 z = self._zone_of(exp, (0, 0), active=True,
                                   label=display_name(c) + ("  (relative to its parent)" if rel else ""))
@@ -2045,11 +2305,60 @@ class SessionsPage(QWidget):
                     z["dashed"] = rel
                     zones.append(z)
         self.map.hit_style = style
-        self.map.legend = legend
+        self.map.hits.set(groups, shown_ok, self._hit_detail)
         self.map.set_zones(zones)
-        self.map.set_markers(markers)
+
+    def _hit_detail(self, it):
+        """(q518) The card of a hit: the value its condition saw there, its Y."""
+        ex = self._explained
+        if ex is None or it["pos"] is None:
+            return ""
+        memo = self.__dict__.setdefault("_hit_details", {})
+        key = (ex[0], it["num"], tuple(it["pos"]), self._mc(), bool(self.world.large_biomes))
+        if key not in memo:
+            if len(memo) > 500:
+                memo.clear()
+            c, out = ex[2][it["i"]], []
+            val = self._climate_value_at(c, it["pos"][0], it["pos"][1])
+            if val is not None:                     # (08/10) the value the condition saw there
+                out.append(f"{val:+,.0f}".replace(",", " "))
+            if c.get("type") in ("dungeon", "lava_lake"):     # (10/10) its Y
+                fy = self._feature_y_at(c, it["pos"][0], it["pos"][1])
+                if fy:
+                    out.append(fy)
+            dv = self._difference_at(ex, it)                  # (q532) « +62 (142 − 80) »
+            if dv:
+                out.append(dv)
+            memo[key] = "   ".join(out)
+        return memo[key]
 
     _CLIMATE_TYPES = ("climate_minmax", "climate_center", "noise_sample", "climate_noise")
+
+    def _difference_at(self, ex, it):
+        """(q532) « +62  (142 − 80) » of a Difference condition at this hit, "" for anything else: its own
+        place, or a point of the ring whose only condition it is."""
+        _seed, _ok, active, anchors, pos = ex
+        i = it["i"]
+        c, here, ref = active[i], it["pos"], None
+        if c.get("type") == "ring":
+            kids = [k for k, q in enumerate(active) if int(q.get("relative", 0) or 0) == i + 1]
+            if len(kids) != 1 or active[kids[0]].get("type") != "difference" or pos[i] is None:
+                return ""
+            c, ref = active[kids[0]], pos[i][:2]
+            here = (here[0] + (int(c.get("x1", 0)) + int(c.get("x2", 0))) // 2,
+                    here[1] + (int(c.get("z1", 0)) + int(c.get("z2", 0))) // 2)
+        elif c.get("type") == "difference" and anchors[i] is not None:
+            from custom_search import difference_reference
+            ref = difference_reference(active, i, anchors[i][:2], {})
+        if ref is None:
+            return ""
+        try:
+            from custom_search import difference_values
+            v = difference_values(self.lib_raw(), c, self.world.mc, self.world.seed, here, ref,
+                                  bool(self.world.large_biomes))
+        except Exception:                                     # noqa: BLE001 — never a broken map
+            return ""
+        return "" if v is None else f"{v[0] - v[1]:+,.0f}  ({v[0]:,.0f} − {v[1]:,.0f})".replace(",", " ")
 
     def _climate_value_at(self, c, x, z):
         """The climate value (×10 000, the conditions' unit) of a climate
@@ -2168,7 +2477,7 @@ class SessionsPage(QWidget):
         at / edited (its zone is drawn in that dimension's coordinates)."""
         from condition_types import cond_dim
         t = c.get("type", "")
-        if t in ("scale_to_nether", "scale_to_overworld", "logic_or", "logic_not", "spiral"):
+        if t in ("scale_to_nether", "scale_to_overworld", "logic_or", "logic_not", "spiral", "ring", "distance"):
             return
         d = cond_dim(c)
         if d != self.map.dim:
@@ -2176,14 +2485,14 @@ class SessionsPage(QWidget):
 
     def _form_preview(self, cond):
         self._follow_dim(cond)
-        parent = int(getattr(self.form, "parent_uid", 0) or 0)
+        parent = 0 if cond.get("from_origin") else int(getattr(self.form, "parent_uid", 0) or 0)
         c = dict(cond); c["relative"] = 1 if parent else 0
         z = self._zone_of(c, (0, 0), active=True,
                           label=display_name(cond) + ("  (relative to its parent)" if parent else ""))
         if z:
             z["dashed"] = bool(parent)
         self.map.set_zones([z] if z else [])
-        self.map.set_markers([])
+        self.map.hits.set([])
 
     def _pick(self, kind):
         self.form.pick_origin = (0, 0)
@@ -2204,12 +2513,105 @@ class SessionsPage(QWidget):
             self.form.apply_pick(r)
 
     # ── session files ───────────────────────────────────────────────────────
-    def _confirm_discard(self):
+    def _confirm_discard(self, results=False):
+        """results: the current results are replaced too (another session is opened) — results not
+        saved yet are then part of the question (17/12)."""
+        unsaved = bool(results) and self._results_unsaved()
+        if unsaved:
+            what = (["unsaved changes"] if (self.model.dirty and self.model.conds) else []) + \
+                   [f"{fmt_int(len(self.results.rows))} result(s) not saved"]
+            r = QMessageBox.question(self, "Unsaved session",
+                                     "The current session has " + " and ".join(what) + ". Discard them?\n\n"
+                                     "(A copy of the results is kept: ⋯ › Recover results…)",
+                                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                     QMessageBox.StandardButton.No)
+            return r == QMessageBox.StandardButton.Yes
         if not self.model.dirty or not self.model.conds:
             return True
         r = QMessageBox.question(self, "Unsaved session",
                                  "The current session has unsaved changes. Discard them?")
         return r == QMessageBox.StandardButton.Yes
+
+    # ── (17/12) results safety: backups before a clear, journal, recovery ───
+    def _results_unsaved(self):
+        """Results changed since the session was opened / saved."""
+        return bool(len(self.results.rows)) and self.results.gen != getattr(self, "_saved_gen", None)
+
+    def _backup_results(self, reason):
+        """A copy of the session (conditions + results) before its results are cleared or replaced:
+        <data dir>/backups/, the last 10 (⋯ › Recover results…)."""
+        n = len(self.results.rows)
+        if not n:
+            return
+        try:
+            from . import results_safety
+            st = self._session_state()
+            st.update(path=self.model.path, name=self.model.name, dirty=True, results_unsaved=True)
+            if isinstance(st.get("search"), dict):       # never moves the Saved start when reopened
+                st["search"] = dict(st["search"]); st["search"].pop("from_saved", None)
+            results_safety.write_backup(self._write_args_to, self._write_args(st), self.model.name, n, reason)
+        except Exception:
+            import traceback
+            traceback.print_exc()
+
+    def _journal_header(self, what, start):
+        try:
+            from . import results_safety
+            results_safety.journal_header(what, self.model.name, self.world.version_name, start,
+                                          self.mode.value())
+        except Exception:
+            pass
+
+    def _journal(self, rows):
+        try:
+            from . import results_safety
+            results_safety.journal_add(rows)
+        except Exception:
+            pass
+
+    def _ask_new_search_clear(self):
+        """A new search clears the results: asked first (ShowMe7 lost his). True: go on."""
+        n = len(self.results.rows)
+        box = QMessageBox(self)
+        box.setWindowTitle("New search")
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setText(f"This new search clears the {fmt_int(n)} result(s) of the previous one.")
+        box.setInformativeText("A copy is kept anyway (⋯ › Recover results…).")
+        b_exp = box.addButton("Export first…", QMessageBox.ButtonRole.ActionRole)
+        b_go = box.addButton("Clear and start", QMessageBox.ButtonRole.AcceptRole)
+        b_c = box.addButton(QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(b_c)
+        box.setEscapeButton(b_c)
+        box.exec()
+        c = box.clickedButton()
+        if c is b_exp:
+            self._export()
+            return False
+        if c is not b_go:
+            return False
+        self._backup_results("new search")
+        return True
+
+    def _recover_results(self):
+        from .results_safety import RecoverDialog
+        dlg = RecoverDialog(self)
+        dlg.exec()
+        ch = dlg.chosen
+        dlg.deleteLater()
+        if not ch or self._busy_refuse("Recover results"):
+            return
+        if not self._confirm_discard(results=True):
+            return
+        if self._results_unsaved():
+            self._backup_results("recovered another")
+        path, name = ch
+        if self.open_path(path, autosave=True):
+            self.model.path = None                     # a copy: saved under a name of its own
+            self.model.dirty = True
+            self._saved_gen = -1
+            self._model_changed()
+            self.status.emit(f"Recovered “{name}” ({fmt_int(len(self.results.rows))} result(s)) — "
+                             "save it to keep it.")
 
     def _end_paused_search(self):
         """Another session is opened: a paused search of the previous one ends
@@ -2255,7 +2657,7 @@ class SessionsPage(QWidget):
     def _load(self):
         if self._busy_refuse("Open a session"):
             return
-        if not self._confirm_discard():
+        if not self._confirm_discard(results=True):
             return
         from PySide6.QtCore import QSettings
         start_dir = str(QSettings("SSA", "SimpleSeedAnalyser").value("sessions/dir", "") or "")
@@ -2288,6 +2690,8 @@ class SessionsPage(QWidget):
         from .session_library import is_library_path
         name = st.get("name") if (autosave or is_library_path(path)) else None
         real_path = st.get("path") if autosave else path
+        if not autosave and self._results_unsaved():
+            self._backup_results("opened another")      # (17/12)
         self._lib_meta = dict(description=st.get("description", ""), created=st.get("created", ""))
         self.model.load(r["conditions"], name=name or os.path.splitext(os.path.basename(path))[0],
                         path=real_path)
@@ -2302,6 +2706,7 @@ class SessionsPage(QWidget):
         inv = {v: k for k, v in MODES.items()}
         if st.get("mode") in inv:
             self.mode.set_value(inv[st["mode"]])
+            self._mode_synced()
         rule = st.get("rule")
         if rule:
             self._set_rule_ui(rule)
@@ -2316,6 +2721,11 @@ class SessionsPage(QWidget):
         self._run_confirm = "unset"
         self._restore_mc_status(st.get("mc_status"), seeds)
         self._restore_locations(st.get("locations"), st.get("location_dims"))
+        try:                                  # (q515) written for the session's own conditions
+            self._keep_spots(self._loc_key(), {int(k): [tuple(int(x) for x in v) for v in vs]
+                                               for k, vs in (st.get("spots") or {}).items()})
+        except (TypeError, ValueError, AttributeError):
+            pass
         self._mcc_rejected = int(st.get("mc_rejected", 0) or 0)
         pend = st.get("mc_pending") or []
         cp = self._confirm_params(self.model.export(), force=True) if pend else None
@@ -2358,6 +2768,7 @@ class SessionsPage(QWidget):
                      elapsed=0.0, rule=["never", 0]), seeds)
             if resumed:
                 self.mode.set_value(inv["inc"])
+                self._mode_synced()
         prof = st.get("profile")
         if prof and isinstance(prof.get("rows"), list):
             self.runner.profile_base = ([list(map(int, r)) for r in prof["rows"]], int(prof.get("total", 0)))
@@ -2385,6 +2796,8 @@ class SessionsPage(QWidget):
             what.append(f"paused search — Resume continues from {self.runner.resume_point}")
         self.status.emit(("Restored the last session" if autosave else f"Opened {os.path.basename(path)}")
                          + " — " + ", ".join(what) + ".")
+        # (17/12) results as saved: the autosave says whether its results were saved somewhere
+        self._saved_gen = -1 if (autosave and seeds and st.get("results_unsaved", True)) else self.results.gen
         return True
 
     def _set_rule_ui(self, rule):
@@ -2431,7 +2844,7 @@ class SessionsPage(QWidget):
                            .setValue("sessions/recent", []))
 
     def _open_recent(self, path):
-        if self._confirm_discard():
+        if self._confirm_discard(results=True):
             self.open_path(path)
 
     def _save(self):
@@ -2440,22 +2853,27 @@ class SessionsPage(QWidget):
         if not self.model.conds:
             QMessageBox.information(self, "Save", "Add at least one condition first.")
             return
-        from .session_library import SaveSessionDialog, is_library_path
+        from .session_library import SaveSessionDialog, is_library_path, read_meta
         linked = None
         if self.model.path:
-            linked = self.model.name if is_library_path(self.model.path) else os.path.basename(self.model.path)
+            linked = os.path.basename(self.model.path)
+            if is_library_path(self.model.path):       # (q514) the entry's own name (renamed here or not)
+                linked = read_meta(self.model.path).get("name") or self.model.name
         dlg = SaveSessionDialog(self.model.name, linked, self)
         ok = dlg.exec()
         choice, name = dlg.choice, dlg.name
-        dlg.deleteLater()
+        dlg.deleteLater()                           # (alive until this method returns)
         if not ok or not choice:
             return
         if choice == "over":
             if is_library_path(self.model.path) and name and name != self.model.name:
                 self.model.name = name
             self._write(self.model.path)
+            dlg.put_away(self.model.path)
         else:
-            self.save_to_library(name)
+            p = self.save_to_library(name)
+            if p:
+                dlg.put_away(p)
 
     def _previous_versions(self):
         """(12/12) The open session's kept versions (before each save over it); one can be put back."""
@@ -2492,34 +2910,39 @@ class SessionsPage(QWidget):
     def save_to_library(self, name, path=None, description=None, created=None):
         """Write the current session as a library entry (new one when path is
         None). The editor is then linked to it: Ctrl+S updates it."""
-        from .session_library import new_entry_path, now_iso
-        if path:
-            from .session_library import keep_previous
-            try:
-                keep_previous(path)                     # (12/12) the version written over is kept
-            except OSError:
-                pass
-        path = path or new_entry_path()
-        meta = getattr(self, "_lib_meta", None) or {}
-        st = self._session_state()
-        st.update(name=name,
-                  description=meta.get("description", "") if description is None else description,
-                  created=created or now_iso())
+        _ps = self._pause_for_save()          # (q502) the file keeps the resume point
         try:
-            self._write_file(path, st)
-        except Exception as e:
-            QMessageBox.critical(self, "Save", f"Could not save:\n{e}")
-            return None
-        self._lib_meta = dict(description=st["description"], created=st["created"])
-        self.model.path = path
-        self.model.name = name
-        self.model.dirty = False
-        self._model_changed()
-        self.status.emit(f"Saved “{name}” in the session library.")
-        return path
+            from .session_library import new_entry_path, now_iso
+            if path:
+                from .session_library import keep_previous
+                try:
+                    keep_previous(path)                     # (12/12) the version written over is kept
+                except OSError:
+                    pass
+            path = path or new_entry_path()
+            meta = getattr(self, "_lib_meta", None) or {}
+            st = self._session_state()
+            st.update(name=name,
+                      description=meta.get("description", "") if description is None else description,
+                      created=created or now_iso())
+            try:
+                self._write_file(path, st)
+            except Exception as e:
+                QMessageBox.critical(self, "Save", f"Could not save:\n{e}")
+                return None
+            self._lib_meta = dict(description=st["description"], created=st["created"])
+            self.model.path = path
+            self.model.name = name
+            self.model.dirty = False
+            self._saved_gen = self.results.gen
+            self._model_changed()
+            self.status.emit(f"Saved “{name}” in the session library.")
+            return path
+        finally:
+            self._resume_after_save(_ps)
 
     def open_library_entry(self, path):
-        if not self._confirm_discard():
+        if not self._confirm_discard(results=True):
             return False
         return self.open_path(path)
 
@@ -2528,6 +2951,12 @@ class SessionsPage(QWidget):
                 os.path.normcase(os.path.abspath(path)):
             self.model.name = name
             self._model_changed()
+
+    def library_described(self, path, text):
+        """(q517) The open entry's description changed in the library: Ctrl+S wrote the old one back."""
+        if self.model.path and os.path.normcase(os.path.abspath(self.model.path)) == \
+                os.path.normcase(os.path.abspath(path)):
+            self._lib_meta = dict(getattr(self, "_lib_meta", None) or {}, description=text)
 
     def library_deleted(self, path):
         if self.model.path and os.path.normcase(os.path.abspath(self.model.path)) == \
@@ -2541,15 +2970,11 @@ class SessionsPage(QWidget):
         name, ok = QInputDialog.getText(self, "Rename", "Session name:", text=self.model.name)
         if not ok or not name.strip() or name.strip() == self.model.name:
             return
+        # (q514) the name of what is being edited only: the saved entry was renamed at once too, so
+        # A renamed B then saved left no A (ShowMe7). Ctrl+S then makes a new session, or writes
+        # over « A » if asked; an entry itself is renamed in the library.
         self.model.name = name.strip()
-        from .session_library import is_library_path, update_meta
-        if is_library_path(self.model.path):
-            try:
-                update_meta(self.model.path, name=self.model.name)   # the library follows
-            except OSError:
-                self.model.dirty = True
-        else:
-            self.model.dirty = True
+        self.model.dirty = True
         self._model_changed()
 
     def _save_as(self):
@@ -2597,6 +3022,9 @@ class SessionsPage(QWidget):
             dims = {str(k): int(v) for k, v in ld.items() if v and str(k) in locs}
             if dims:
                 st["location_dims"] = dims
+        sp = self._spots_for([s for s, _d in self.results.rows[:self.AUTOLOC_MAX]], cur)
+        if sp:                                # (q515) a click on a result is instant after reopening too
+            st["spots"] = {str(k): [list(v) for v in vs] for k, vs in sp.items()}
         if self._mcc_pending:                 # candidates still waiting for Minecraft
             st["mc_pending"] = [[str(k), v] for k, v in list(self._mcc_pending.items())[:200000]]
         if self._mcc_rejected:
@@ -2632,7 +3060,7 @@ class SessionsPage(QWidget):
                 v = (int(v[0]), int(v[1]))
             elif isinstance(v, (list, tuple)) and len(v) == 3:      # (24/10) + a label
                 v = (int(v[0]), int(v[1]), str(v[2]))
-            elif not isinstance(v, str):
+            else:                         # (q519) « ✗ #n », « — »: judged again
                 continue
             self.results.loc[sd] = v
             self.results.loc_sig[sd] = cur
@@ -2663,38 +3091,67 @@ class SessionsPage(QWidget):
                            large=a["large"], state=a["state"])
         os.replace(tmp, path)                 # never a half-written session file
 
+    def _pause_for_save(self):
+        """(q502) Saving while a search runs: the search is paused first, so that the file keeps its
+        resume point (ShowMe7: a session saved while its search ran had none — Start then began a
+        new search from the start seed). True: it was paused here (resumed after the save)."""
+        if self.runner.state != "running" or not self.runner.can_pause:
+            return False
+        from PySide6.QtWidgets import QApplication
+        from PySide6.QtCore import Qt
+        import time as _t
+        self.status.emit("Pausing the search to save it with its resume point…")
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            self.runner.pause()
+            t_end = _t.time() + 120
+            while self.runner.state == "pausing" and _t.time() < t_end:
+                QApplication.processEvents(); _t.sleep(0.02)
+        finally:
+            QApplication.restoreOverrideCursor()
+        return self.runner.state == "paused"
+
+    def _resume_after_save(self, paused):
+        if paused and self.runner.state == "paused":
+            self._resume()
+
     def _write_file(self, path, state):
         self._write_args_to(path, self._write_args(state))
 
     def _write(self, path):
+        _ps = self._pause_for_save()          # (q502) the file keeps the resume point
         try:
-            from .session_library import keep_previous
-            keep_previous(path)                         # (12/12) the version written over is kept
-        except OSError:
-            pass
-        try:
-            self._write_file(path, self._session_state())
-        except Exception as e:
-            QMessageBox.critical(self, "Save session", f"Could not save:\n{e}")
-            return
-        from .session_library import is_library_path
-        self.model.path = path
-        if not is_library_path(path):
-            self.model.name = os.path.splitext(os.path.basename(path))[0]
-            self._remember_recent(path)
-        self.model.dirty = False
-        self._model_changed()
-        n = len(self.results.rows)
-        extra = (f", {fmt_int(n)} result(s)" if n else "") + \
-                (", paused search (Resume continues it after reopening)"
-                 if self.runner.state == "paused" else "")
-        note = ""
-        try:                          # (q440) radius = disk in SSA, square in cubiomes-viewer
-            from cubiomes_session_writer import cv_square_radius_note
-            note = cv_square_radius_note(self.model.export())
-        except Exception:
-            pass
-        self.status.emit(f"Saved {os.path.basename(path)}{extra}.{note}")
+            try:
+                from .session_library import keep_previous
+                keep_previous(path)                         # (12/12) the version written over is kept
+            except OSError:
+                pass
+            try:
+                self._write_file(path, self._session_state())
+            except Exception as e:
+                QMessageBox.critical(self, "Save session", f"Could not save:\n{e}")
+                return
+            from .session_library import is_library_path
+            self.model.path = path
+            if not is_library_path(path):
+                self.model.name = os.path.splitext(os.path.basename(path))[0]
+                self._remember_recent(path)
+            self.model.dirty = False
+            self._saved_gen = self.results.gen
+            self._model_changed()
+            n = len(self.results.rows)
+            extra = (f", {fmt_int(n)} result(s)" if n else "") + \
+                    (", paused search (Resume continues it after reopening)"
+                     if self.runner.state == "paused" else "")
+            note = ""
+            try:                          # (q440) radius = disk in SSA, square in cubiomes-viewer
+                from cubiomes_session_writer import cv_square_radius_note
+                note = cv_square_radius_note(self.model.export())
+            except Exception:
+                pass
+            self.status.emit(f"Saved {os.path.basename(path)}{extra}.{note}")
+        finally:
+            self._resume_after_save(_ps)
 
     # ── autosave: the session comes back as it was at the next launch ───────
     @staticmethod
@@ -2711,7 +3168,7 @@ class SessionsPage(QWidget):
                 self.runner.pause()
                 from PySide6.QtWidgets import QApplication
                 import time as _t
-                t_end = _t.time() + 5
+                t_end = _t.time() + 60                 # (q502) was 5 s: a busy search lost its resume point
                 while self.runner.state == "pausing" and _t.time() < t_end:
                     QApplication.processEvents(); _t.sleep(0.02)
             if not self.model.conds and not self.results.rows:
@@ -2720,10 +3177,16 @@ class SessionsPage(QWidget):
                     os.replace(p, p + ".old")
                 return
             st = self._session_state()
-            st.update(path=self.model.path, name=self.model.name, dirty=bool(self.model.dirty))
+            st.update(path=self.model.path, name=self.model.name, dirty=bool(self.model.dirty),
+                      results_unsaved=self._results_unsaved())
             args = self._write_args(st)
             if closing:
                 self._autosave_join()
+                try:
+                    from . import results_safety
+                    results_safety.join_backups()
+                except Exception:
+                    pass
                 self._write_args_to(self.autosave_path(), args)
                 return
             # periodic autosave: the file is written in the background (1 M
@@ -2806,6 +3269,16 @@ class SessionsPage(QWidget):
         if not active:
             QMessageBox.information(self, "Start", "Add at least one enabled condition.")
             return
+        try:                                            # (q504) only biomes of another version
+            from custom_search import version_biome_problem
+            why = version_biome_problem(conds, self._mc())
+        except Exception:
+            why = None
+        if why:
+            QMessageBox.information(self, "Start", why)
+            return
+        if len(self.results.rows) and not self._ask_new_search_clear():     # (17/12)
+            return
         from . import prefs as _prefs
         _tp = _prefs.get("topy_family")
         if self._topy_family_ok(active) and self.mode.value() != "48-bit family" and _tp == "switch":
@@ -2848,7 +3321,8 @@ class SessionsPage(QWidget):
         self._run_world = (self.world.version_name, bool(self.world.large_biomes))
         # only a search started from the Saved start moves it on (a restored /
         # imported session's paused search never does)
-        self._run_from_saved = (self._start_mode == "Saved" and self.seed_list is None)
+        self._run_from_saved = (self._start_mode == "Saved" and self.seed_list is None
+                                and MODES[self.mode.value()] == "inc")
         rule = self._runner_rule(rule, self._run_confirm)
         code = MODES[self.mode.value()]
         sl = self.seed_list
@@ -2857,6 +3331,7 @@ class SessionsPage(QWidget):
         self.runner.start(conds, self._mc(), start, self.threads.value(),
                           ENGINE[code], seed_list=sl, rule=rule,
                           options=self.fam_options(), **self._engine_args(conds))
+        self._journal_header("new search", start)
 
     @staticmethod
     def _sig(conds):
@@ -2914,6 +3389,7 @@ class SessionsPage(QWidget):
             # back to the paused search's settings (version / large biomes too:
             # resuming a 1.21 search while the map shows 1.16 mixed two worlds)
             self.mode.set_value(old_mode)
+            self._mode_synced()
             self.start_seed.setText(str(self.runner.base_start))
             rw = getattr(self, "_run_world", None)
             if rw is not None:
@@ -2964,6 +3440,8 @@ class SessionsPage(QWidget):
                                  **self._engine_args(conds))
         if err:
             QMessageBox.information(self, "Resume", err)
+        else:
+            self._journal_header("resumed", self.runner.resume_point)
 
     def _recheck_results(self, conds):
         """Keep only the results that match the new conditions (C engine)."""
@@ -3016,6 +3494,8 @@ class SessionsPage(QWidget):
             return
         rows = [(s, d) for s, d in self.results.rows if s in keep]
         removed = len(self.results.rows) - len(rows)
+        if removed:
+            self._backup_results("re-check")           # (17/12)
         old_mcs = self.results.mcs
         self.results.clear(); self.results.add(rows)
         self.results.mcs = {s: v for s, v in old_mcs.items() if s in keep}
@@ -3061,11 +3541,10 @@ class SessionsPage(QWidget):
     def _start_mode_changed(self, mode):
         if mode == self._start_mode:
             return
-        # keep what is in the field for the mode we leave
-        if self._start_mode == "Saved":
-            self._saved_start = self.start_seed.text().strip() or "0"
-            self._save_start()
-        else:
+        # keep what is in the field for the Session mode we leave. (17/12) Leaving Saved never writes the
+        # field into the Saved start: it could show another start (a paused or resumed search's, the 48-bit
+        # switch…) — the Saved start was found at 0. Typed values are saved as they are typed (_start_edited).
+        if self._start_mode != "Saved":
             self._eph_start = self.start_seed.text().strip() or "0"
         self._start_mode = mode
         self._settings().setValue("sessions/start_mode", mode)
@@ -3124,6 +3603,15 @@ class SessionsPage(QWidget):
             return dict(hide_sisters=True, struct_only=True)
         return {}
 
+    def _mode_synced(self):
+        """(q514) After mode.set_value() without its signal (a session opened, a paused search
+        resumed…): what depends on the mode follows. Without it, opening a 48-bit session kept
+        the Saved start on — the search then moved it to a 48-bit value (Ed lost his) — and
+        opening an Incremental one left Saved greyed."""
+        self._sync_saved_for_mode()
+        self._sync_fam_opts()
+        self._sync_start_ui()
+
     def _sync_saved_for_mode(self):
         """"48-bit family" searches 48-bit values: its start / resume point is
         not a seed, and moved the Saved start (shared with the Stronghold and
@@ -3175,12 +3663,26 @@ class SessionsPage(QWidget):
         if (self._start_mode != "Saved" or st not in ("done", "paused")
                 or not getattr(self, "_run_from_saved", False)):
             return
+        _p = self.runner.params or {}               # (q514) a 48-bit value is not a seed: never kept
+        if (getattr(self.runner, "eff_mode", None) or _p.get("mode") or "inc") != "inc" \
+                or (_p.get("mode") or "inc") != "inc":
+            return
         try:
             v = self._next_start()
         except Exception:
             v = None
         if v is None:
             return
+        from .start_source import confirm_saved_move
+        if not confirm_saved_move(self, self._saved_start, v):     # (17/12) a very long way: asked first
+            self.status.emit(f"Saved start kept at {self._saved_start}.")
+            return
+        if str(v) != self._saved_start:
+            try:
+                from .results_safety import journal_saved_start
+                journal_saved_start(self._saved_start, v, self.model.name)
+            except Exception:
+                pass
         self._saved_start = str(v)
         self._save_start()
         if st == "done":           # paused: the field keeps the paused search's start
@@ -3189,6 +3691,12 @@ class SessionsPage(QWidget):
     def _run_state(self, st):
         self._remember_start(st)
         running = st in ("running", "pausing", "stopping")
+        _al = self.__dict__.get("_autoloc_st")
+        if st == "running" and _al:                  # (q514) the search gets its threads back
+            _al["off"] = False
+            if _al["tasks"] and (_al["cost"] is None or _al["cost"] > self.LOC_CHEAP):
+                from .map_engine import loc_pool_stop
+                loc_pool_stop()
         if st in ("paused", "done", "error", "running"):
             self._show_profile()
         from .widgets import explain_disabled as _xd
@@ -3287,6 +3795,7 @@ class SessionsPage(QWidget):
                              f"{label}.")
             return
         self.mode.set_value(label)
+        self._mode_synced()
         self.status.emit(f"Search mode: {label} (recommended by the engine analysis).")
 
     def _engine_chosen(self, mode, plan):
@@ -3382,8 +3891,11 @@ class SessionsPage(QWidget):
         frac = d.get("frac")
         if frac is not None:
             self.prog.setRange(0, 1000); self.prog.setValue(int(max(0.0, min(1.0, frac)) * 1000))
-        else:
+        elif self.runner.state in ("running", "pausing", "stopping"):
             self.prog.setRange(0, 0)                    # unlimited → busy bar
+        elif self.prog.maximum() == 0:
+            # (q512) a late progress report after the pause / the end (see also widgets.BusyBar)
+            self.prog.setRange(0, 1000); self.prog.setValue(0)
         unit = d.get("unit", "seeds")
         rc = getattr(self, "_run_confirm", None)
         found = (f"{fmt_int(len(self.results.rows))} confirmed / {fmt_int(d['found'])} found"
@@ -3398,7 +3910,42 @@ class SessionsPage(QWidget):
         self.stat.setText("  ·  ".join(parts))
         self._results_count()
 
+    # ── (q515) where the search found each result: located at once from there ───
+    SPOTS_MAX = 20000
+
+    def _take_spots(self, batch):
+        """The spirals' positions the engine noted at these matches (custom_search.hit_spots),
+        kept for the conditions of the running search."""
+        try:
+            import custom_search as cs
+            p = self.runner.params or {}
+            got = cs.hit_spots([s for s, _d in batch[:self.SPOTS_MAX]])
+            if not got:
+                return
+            rw = getattr(self, "_run_world", None)
+            key = (f"{self._sig(p.get('conditions') or [])}\x00{p.get('mc')}\x00"
+                   f"{int(bool(rw[1] if rw else self.world.large_biomes))}")
+            self._keep_spots(key, got)
+        except Exception:
+            import traceback
+            traceback.print_exc()
+
+    def _keep_spots(self, key, got):
+        if self.__dict__.get("_spots_key") != key:
+            self._spots_key, self._spots = key, {}
+        d = self._spots
+        d.update(got)
+        while len(d) > self.SPOTS_MAX:
+            d.pop(next(iter(d)))
+
+    def _spots_for(self, seeds, key):
+        if self.__dict__.get("_spots_key") != key:
+            return {}
+        d = self._spots
+        return {s: d[s] for s in seeds if s in d}
+
     def _results_in(self, batch):
+        self._take_spots(batch)
         at_end = self.table.verticalScrollBar().value() >= self.table.verticalScrollBar().maximum() - 2
         rc = getattr(self, "_run_confirm", "unset")
         if rc == "unset":                       # a restored paused search, resumed
@@ -3432,6 +3979,7 @@ class SessionsPage(QWidget):
             self._results_count()
             return
         self.results.add(batch)
+        self._journal(batch)
         self._results_count()
         if at_end and self.results.rows and len(self.results.rows) < 2000:
             self.table.scrollToBottom()
@@ -3494,6 +4042,7 @@ class SessionsPage(QWidget):
             at_end = (self.table.verticalScrollBar().value()
                       >= self.table.verticalScrollBar().maximum() - 2)
             self.results.add([(seed, d)])
+            self._journal([(seed, d)])
             self.results.set_mc_status(seed, st)
             if feats:
                 self._ftc_feats[seed] = list(feats)
@@ -3528,6 +4077,7 @@ class SessionsPage(QWidget):
                 at_end = (self.table.verticalScrollBar().value()
                           >= self.table.verticalScrollBar().maximum() - 2)
                 self.results.add([(seed, d)])
+                self._journal([(seed, d)])
                 self.results.set_mc_status(seed, st)
                 if at_end and len(self.results.rows) < 2000:
                     self.table.scrollToBottom()
@@ -3549,6 +4099,8 @@ class SessionsPage(QWidget):
                 keep_rows.append((s, d))
             else:
                 gone += 1
+        if gone:
+            self._backup_results("removed spawns")     # (17/12)
         old = self.results.mcs
         self.results.clear(); self.results.add(keep_rows)
         self.results.mcs = {s: v for s, v in old.items() if any(s == r[0] for r in keep_rows)}
@@ -3558,6 +4110,7 @@ class SessionsPage(QWidget):
     def _results_in_confirmed(self, batch):
         at_end = self.table.verticalScrollBar().value() >= self.table.verticalScrollBar().maximum() - 2
         self.results.add(batch)
+        self._journal(batch)
         if at_end and len(self.results.rows) < 2000:
             self.table.scrollToBottom()
 
@@ -3625,7 +4178,7 @@ class SessionsPage(QWidget):
     def _sister_key(seed, details):
         try:
             x, z = (int(float(v)) for v in str(details).split(",")[:2])
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return None
         return (int(seed) & ((1 << 48) - 1), x >> 4, z >> 4)
 
@@ -3747,6 +4300,8 @@ class SessionsPage(QWidget):
         if not rows:
             return
         first = rows[0]
+        if len(rows) >= 100:
+            self._backup_results("deleted")             # (17/12) a big deletion: a copy kept
         gone = self.results.remove_rows(rows)
         if self.runner.state not in ("running", "pausing", "stopping"):
             with self.runner._lock:
@@ -3767,6 +4322,8 @@ class SessionsPage(QWidget):
     def _remove_unconfirmed(self):
         bad = {s for s, v in self.results.mcs.items() if v[0].startswith("✗")}
         rows = [(s, d) for s, d in self.results.rows if s not in bad]
+        if len(rows) != len(self.results.rows):
+            self._backup_results("removed unconfirmed")    # (17/12)
         old = self.results.mcs
         self.results.clear(); self.results.add(rows)
         self.results.mcs = {s: v for s, v in old.items() if s not in bad}
@@ -3944,20 +4501,35 @@ class SessionsPage(QWidget):
         conds = self.model.export()
         if not cs_active(conds):
             return
+        from . import map_engine as _me
         from .map_engine import _loc_pool, loc_pool_workers
-        nw = loc_pool_workers()
+        inflight = self.__dict__.setdefault("_autoloc_inflight", set())
+        st = self.__dict__.setdefault("_autoloc_st", {"tasks": 0, "batch": 1, "cost": None, "sig": None,
+                                                      "off": False})
+        sig = self._loc_key(conds)
+        if st["sig"] != sig:                      # (q514) other conditions: what runs is useless now
+            if st["tasks"] and (st["cost"] is None or st["cost"] > self.LOC_CHEAP):
+                _me.loc_pool_stop()
+            st.update(sig=sig, cost=None, batch=1, off=False, t0=time.monotonic())
+            from PySide6.QtCore import QTimer
+            QTimer.singleShot(2500, self._loc_status)
+        self._loc_status()
+        if st["off"]:
+            return
+        # (q514) never more helpers than the Threads setting (it was the whole CPU: 16 processes
+        # for minutes, 100 °C, no way to stop)
+        nw = max(1, min(loc_pool_workers(), self.threads.value()))
         if self.runner.state in ("running", "pausing", "stopping"):
-            # (18/10) the new results are located DURING the search too, by one
-            # helper: a match costs about what the search spent on that seed
-            # (they are rare), the search keeps the other cores
-            if self.runner.state != "running":
+            # the search has all the threads chosen: only one helper, and only while a result
+            # costs next to nothing to locate; the others wait for the end of the search
+            if self.runner.state != "running" or (st["cost"] or 0) > self.LOC_CHEAP:
                 return
             nw = 1
-        inflight = self.__dict__.setdefault("_autoloc_inflight", set())
-        st = self.__dict__.setdefault("_autoloc_st", {"tasks": 0, "batch": 16})
+            if st["cost"] is None and st["tasks"] == 0:
+                from PySide6.QtCore import QTimer
+                QTimer.singleShot(5000, lambda g=_me.LOC_GEN: self._autoloc_slow(g))
         if st["tasks"] >= nw:
             return
-        sig = self._loc_key(conds)
         mc = self._mc()
         rs = self.results
         sigs = rs.loc_sig
@@ -3966,7 +4538,7 @@ class SessionsPage(QWidget):
         for sd, _d in rs.rows[:self.AUTOLOC_MAX]:
             if sigs.get(sd) == sig or sd in inflight or rs.loc.get(sd) == "locating…":
                 continue
-            key = (sd, mc, sig.split("\x00")[0])
+            key = (sd, sig)
             if key in cache:                          # located by a click
                 rs.loc_sig[sd] = sig
                 rs.set_location(sd, self._loc_value(cache[key], sd))
@@ -3987,17 +4559,23 @@ class SessionsPage(QWidget):
         for i in range(0, len(todo), b):
             part = todo[i:i + b]
             inflight.update(part)
+            spots = self._spots_for(part, sig)
             st["tasks"] += 1
 
-            def work(part=part):
-                import time as _t
-                t0 = _t.perf_counter()
+            def work(part=part, gen=_me.LOC_GEN, spots=spots):
+                secs = None
                 try:
                     import custom_search as cs
-                    out = pool.submit(cs.check_seeds, conds, part, mc).result()
-                except Exception as e:                # noqa: BLE001
-                    out = [(sd, ("err", f"{type(e).__name__}: {e}")) for sd in part]
-                sig_obj.done.emit(None, (sig, mc, out, _t.perf_counter() - t0, part))
+                    secs, out = pool.submit(cs.check_seeds_timed, conds, part, mc, spots).result()
+                except BaseException as e:            # noqa: BLE001 (CancelledError too)
+                    if gen != _me.LOC_GEN:            # (q514) stopped: still to locate
+                        out = []
+                    else:
+                        out = [(sd, ("err", f"{type(e).__name__}: {e}")) for sd in part]
+                        from concurrent.futures.process import BrokenProcessPool
+                        if isinstance(e, BrokenProcessPool):
+                            _me.loc_pool_stop()       # a broken pool never works again
+                sig_obj.done.emit(None, (sig, mc, out, secs, part))
             threading.Thread(target=work, daemon=True).start()
 
     def _autoloc_done(self, _none, payload):
@@ -4005,18 +4583,23 @@ class SessionsPage(QWidget):
         st = self._autoloc_st
         st["tasks"] = max(0, st["tasks"] - 1)
         self._autoloc_inflight.difference_update(part)
-        if dt > 0.05 and part:                        # ~0.5 s per batch
-            st["batch"] = max(1, min(4096, int(len(part) * 0.5 / dt)))
+        if dt is not None and part and sig == st["sig"]:      # ~0.5 s per batch
+            c = max(1e-5, dt / len(part))
+            st["cost"] = c if st["cost"] is None else 0.7 * st["cost"] + 0.3 * c
+            st["batch"] = max(1, min(4096, int(0.5 / st["cost"])))
         rs = self.results
         cur = self._loc_key()
         cache = self.__dict__.setdefault("_explain_cache", {})
         rows = rs._row_of()
-        csig = sig.split("\x00")[0]
         ld = rs.__dict__.setdefault("loc_dim", {})
         from condition_types import eff_dim
+        from custom_search import spots_from_check
+        known = self._spots_for([sd for sd, _r in out], sig)
+        self._keep_spots(sig, {sd: sp for sd, sp in ((sd, spots_from_check(res)) for sd, res in out
+                                                     if sd not in known) if sp})
         for sd, res in out:
             if res and res[0] != "err":
-                cache[(sd, mc, csig)] = res
+                cache[(sd, sig)] = res
             if sd in rows:
                 rs.loc_sig[sd] = sig                  # an error is not retried in a loop
                 if sig == cur and res and res[0] != "err":
@@ -4024,6 +4607,52 @@ class SessionsPage(QWidget):
                     fi = self.focus_index(res[1], res[3]) if res[0] else None
                     ld[sd] = eff_dim(res[1], fi) if fi is not None else 0
         self._autoloc_kick(10)
+
+    LOC_CHEAP = 0.25                     # (q514) s per result: located during a search too
+
+    def _autoloc_slow(self, gen):
+        """(q514) During a search, a first result still not located after 5 s: this session is
+        costly to locate, its helper is stopped (it waits for the end of the search)."""
+        from . import map_engine as _me
+        st = self.__dict__.get("_autoloc_st")
+        if st and st["tasks"] and st["cost"] is None and gen == _me.LOC_GEN \
+                and self.runner.state == "running":
+            st["cost"] = 5.0
+            _me.loc_pool_stop()
+
+    def _autoloc_link(self, what):
+        """(q514) Stop / Locate under the results."""
+        st = self.__dict__.get("_autoloc_st")
+        if st is None:
+            return
+        from . import map_engine as _me
+        st["off"] = what == "stop"
+        if st["off"]:
+            _me.loc_pool_stop()
+        self._loc_status()
+        self._autoloc_kick(10)
+
+    def _loc_status(self):
+        """(q514) « Locating the results: 34 / 200 · Stop », only when it takes a while."""
+        st = self.__dict__.get("_autoloc_st") or {}
+        sig = st.get("sig")
+        rows = self.results.rows[:self.AUTOLOC_MAX]
+        sigs = self.results.loc_sig
+        left = sum(1 for sd, _d in rows if sigs.get(sd) != sig) if sig is not None else 0
+        running = self.runner.state in ("running", "pausing", "stopping")
+        cost = st.get("cost")
+        nw = max(1, min(self.threads.value(), 16))
+        txt = ""
+        if left and st.get("off"):
+            txt = f"{fmt_int(left)} result(s) not located · <a href='go'>Locate</a>"
+        elif left and running and cost is not None and cost > self.LOC_CHEAP:
+            txt = "Costly to locate: the results get their coordinates after the search (or on a click)."
+        elif left and not running and (cost * left / nw > 2.0 if cost is not None else
+                                       time.monotonic() - st.get("t0", 1e18) > 2.0):
+            txt = (f"Locating the results: {fmt_int(len(rows) - left)} / {fmt_int(len(rows))}"
+                   " · <a href='stop'>Stop</a>")
+        self.loc_hint.setText(txt)
+        self.loc_hint.setVisible(bool(txt))
 
     def _set_map_dim(self, fdim):
         if self.map.dim != fdim:
@@ -4040,7 +4669,7 @@ class SessionsPage(QWidget):
         self._explained = None
         self.tree.set_check(None)
         self._show_zones()
-        key = (seed, mc, self._sig(conds))
+        key = (seed, self._loc_key(conds))                # (q519) with Large biomes: it was left out
         cache = self.__dict__.setdefault("_explain_cache", {})
         if key in cache:                                  # already located
             self._on_explained(seed, cache[key])
@@ -4051,13 +4680,23 @@ class SessionsPage(QWidget):
 
         # the Python evaluator runs in the map's helper PROCESS (a session with
         # far spirals can take seconds: in a thread it made the UI stutter)
+        spots = self._spots_for([seed], self._loc_key(conds)).get(seed)
+
         def work():
             try:
                 import custom_search as cs
                 # (18/10) the location pool, not the map's eye pool: a seed change
                 # queues the 128 strongholds' eyes there, the check waited behind
+                from . import map_engine as _me
                 from .map_engine import _loc_pool
-                res = _loc_pool().submit(cs.check_seed, conds, seed, mc).result()
+                for _try in range(3):
+                    gen = _me.LOC_GEN
+                    try:
+                        res = _loc_pool().submit(cs.check_seed, conds, seed, mc, None, spots).result()
+                        break
+                    except BaseException:            # (q514) the helpers were stopped meanwhile
+                        if gen == _me.LOC_GEN or _try == 2:
+                            raise
                 cache[key] = res
                 self._explain.done.emit(seed, res)
             except Exception as e:
@@ -4104,8 +4743,8 @@ class SessionsPage(QWidget):
         ok, active, anchors, pos = res[:4]
         reached, passed = (res[4], res[5]) if len(res) >= 6 else (None, None)
         self._explained = (seed, ok, active, anchors, pos)
+        st = self._explained_st = self._check_status(active, anchors, pos, reached, passed, ok)
         self._show_zones()
-        st = self._check_status(active, anchors, pos, reached, passed, ok)
         self.tree.set_check(st)
         culprits = [n for n, v in st.items() if v == "culprit"]
         focus = self.focus_of(active, pos)
@@ -4161,6 +4800,16 @@ class SessionsPage(QWidget):
             if 1 <= r <= n and r - 1 != i:
                 kids[r - 1].append(i)
         out = {}
+
+        def too_many(i):                         # (q532) a gate that fails because its conditions pass
+            from custom_search import gate_bounds
+            if active[i].get("type") == "logic_not":
+                most = 0
+            elif active[i].get("type") == "logic_or":
+                most = gate_bounds(active[i].get("params"), len(kids[i]))[1]
+            else:
+                most = None
+            return most is not None and sum(bool(passed[k]) for k in kids[i]) > most
         if reached is not None and len(reached) == n:
             for i in range(n):
                 if passed[i] or pos[i] is not None:
@@ -4170,7 +4819,7 @@ class SessionsPage(QWidget):
                 elif ok:
                     out[i + 1] = "alt"       # an alternative that failed, the seed matches anyway
                 else:
-                    out[i + 1] = "fail" if any(reached[k] for k in kids[i]) else "culprit"
+                    out[i + 1] = "fail" if any(reached[k] for k in kids[i]) and not too_many(i) else "culprit"
             return out
         for i in range(n):
             if pos[i] is not None:
@@ -4351,6 +5000,16 @@ class SessionsPage(QWidget):
     def _clear_results(self):
         if self.runner.state in ("running", "pausing", "stopping"):
             return
+        n = len(self.results.rows)
+        if n:                                           # (17/12) asked first, a copy kept
+            r = QMessageBox.question(self, "Clear the results",
+                                     f"Clear the {fmt_int(n)} result(s)?\n\n"
+                                     "(A copy is kept: ⋯ › Recover results…)",
+                                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                     QMessageBox.StandardButton.No)
+            if r != QMessageBox.StandardButton.Yes:
+                return
+            self._backup_results("cleared")
         self.results.clear()
         self._mcc_reset()
         self._explained = None

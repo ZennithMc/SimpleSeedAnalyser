@@ -62,10 +62,22 @@ def hook(lv, rnd, ref, pos):
     mine.setdefault(lv.center, []).append(e)
     r = orig(lv, rnd, ref, pos)
     e[5] = 1 if r else 0
+    e.append(TOP[0])                     # (22/12) the placed feature it comes from
     return r
 
 
+TOP = [None]
+orig_p = D.place_placed
+
+
+def hook_p(lv, rnd, ref, pos, top=None):
+    if top is not None:
+        TOP[0] = top
+    return orig_p(lv, rnd, ref, pos, top)
+
+
 D.place_configured = hook
+D.place_placed = hook_p
 lv = D.level(cx0 - 1 - M, cz0 - 1 - M, N + 2 * M + 2, N + 2 * M + 2)
 for cx in range(cx0 - 1 - M, cx0 + N + 1 + M):
     for cz in range(cz0 - 1 - M, cz0 + N + 1 + M):
@@ -76,6 +88,14 @@ bad = 0
 for c in todo:
     D.decorate(lv, *c)
     a, b = srv.get(c, []), mine.get(c, [])
+    # (22/12) a feature whose code loops back to its first instruction (spike, sulfur spikes…) is logged once per turn
+    q = []
+    for e in a:
+        if q and q[-1][5] is None and q[-1][0] == e[0] and q[-1][4] == e[4]:
+            q[-1][5] = e[5]
+        else:
+            q.append(list(e))
+    a = q
     k = 0
     while k < min(len(a), len(b)) and a[k][1:5] == b[k][1:5] and a[k][5] == b[k][5]:
         k += 1

@@ -39,7 +39,7 @@ MIN_Y, HEIGHT = -64, 384
 # cubiomes MC enum → the version whose worldgen data is used
 _DATA_FOR_MC = {22: "1.18.2", 23: "1.19.2", 24: "1.19.4", 25: "1.20.6", 26: "1.21.1", 27: "1.21.3",
                 28: "1.21.4", 29: "1.21.5", 30: "1.21.5", 31: "1.21.11", 32: "1.21.11", 33: "26.1",
-                34: "26.2", 35: "26.3"}
+                34: "26.2", 35: "26.3", 36: "26.4"}
 _DATA_CACHE = {}
 _DATA_LOCK = threading.Lock()
 
@@ -971,6 +971,16 @@ class World3D:
             return None
         rs = self.rs
         x0, z0 = cx * 16, cz * 16
+        nn = [rs.noise(k).native() for k in ("ore_veininess", "ore_vein_a", "ore_vein_b", "ore_gap")]
+        if all(k is not None for k in nn):                      # (23/12) in C, the same blocks (30 times faster)
+            P, fac = PALETTE, rs.factory("ore")
+            ids = np.array([P.id("minecraft:" + k) for k in ("raw_copper_block", "copper_ore", "granite",
+                                                             "raw_iron_block", "deepslate_iron_ore", "tuff")], np.int32)
+            f8 = np.ascontiguousarray(flat, np.uint8)
+            out = np.zeros((HEIGHT, 256), np.uint16)
+            k = nn[0][0].w3_ore_veins(f8.ctypes.data, nn[0][2], nn[1][2], nn[2][2], nn[3][2], fac.lo, fac.hi, x0, z0,
+                                      1 if self.data.get("_adapted_263") else 0, ids.ctypes.data, out.ctypes.data)
+            return out if k else None
         # cell corners: x, z every 4 blocks, y every 8 from MIN_Y — (04/12) only the 16 rows the vein band's cells
         # use (y -64 … 56; the other 33 were computed for nothing)
         cy = np.arange(MIN_Y, MIN_Y + 16 * 8, 8, dtype=np.float64)

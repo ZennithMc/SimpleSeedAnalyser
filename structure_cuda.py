@@ -70,9 +70,9 @@ def _well_job(c, mc):
 def _feature116_job(c, mc):
     """GpuStructJob of a top-level dungeon / lava lake condition (48 bits, the
     two feature indices: what ssa_test_seed_pos_only tests), or None."""
-    if int(mc) not in (19, 20):
+    if int(mc) not in (19, 20, 21):           # (22/12) 1.17: the same draws
         return None
-    from custom_search import feature116_yrange
+    from custom_search import FEAT_Y, feature116_yrange
     t = c.get("type")
     p = c.get("params", {}) or {}
     need = c.get("instances", 1)
@@ -101,12 +101,14 @@ def _feature116_job(c, mc):
         return None
     lo, hi = feature116_yrange(p)
     var = {"underground": 5, "surface": 6}.get(p.get("variant"), 0) if lake else 0
+    if var != 5:                          # (22/12) a surface lake's Y is not known here: no Y filter,
+        lo, hi = FEAT_Y                   # the exact terrain tells (before: those lakes were lost)
     return GpuStructJob(algo_kind=ALGO_LAKE116 if lake else ALGO_DUNGEON116, salt=0, region_size=1,
                         chunk_range=0,
                         rx1=((bx1 - 23) if lake else bx1) >> 4, rz1=((bz1 - 23) if lake else bz1) >> 4,
                         rx2=bx2 >> 4, rz2=bz2 >> 4, x1=bx1, z1=bz1, x2=bx2, z2=bz2,
                         rmax_sq=rsq, cx=0, cz=0, min_count=need, exclude=0, _pad=0,
-                        ylo=lo if lo > 0 else -1000000, yhi=hi if hi < 255 else 1000000,
+                        ylo=lo if lo > FEAT_Y[0] else -1000000, yhi=hi if hi < FEAT_Y[1] else 1000000,
                         variant=var, skip_ref=1 if c.get("ignore_ref") else 0)
 
 

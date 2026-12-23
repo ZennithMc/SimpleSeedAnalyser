@@ -587,6 +587,11 @@ class GraphicsDialog(QDialog):
         self.shot.setIcon(icons.icon("image", 16))
         self.shot.clicked.connect(lambda: self.view._screenshot())
         sv.addWidget(self.shot)
+        self.cover = QPushButton("  As the seed's cover")          # (18/12) in the Seed Library
+        self.cover.setToolTip("Shift+F2  ·  this view as the seed's cover in the Seed Library")
+        self.cover.setIcon(icons.icon("star", 16))
+        self.cover.clicked.connect(lambda: self.view._shot_cover())
+        sv.addWidget(self.cover)
         self.back = QPushButton("  Back to the view")
         self.back.setToolTip("Esc")
         self.back.setIcon(icons.icon("play", 16))
@@ -940,7 +945,7 @@ class GraphicsDialog(QDialog):
         for t, d in (("Arrow keys", "Move too, whatever the keys above."),
                      ("Mouse wheel", "Flying speed."), ("Esc", "These settings (Esc again: back to the view)."),
                      ("Enter", "Copy a /tp to where you are (and the seed, coordinates…)."),
-                     ("F2", "Screenshot."), ("F3", "Overlays, then the frame's details, then none."), ("F11", "Fullscreen.")):
+                     ("F2", "Screenshot."), ("Shift+F2", "This view as the seed's cover in the Seed Library."), ("F3", "Overlays, then the frame's details, then none."), ("F11", "Fullscreen.")):
             self._row(lay, t, d, None)
 
     # ── the shader pack's own settings ──

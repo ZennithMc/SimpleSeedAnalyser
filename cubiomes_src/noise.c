@@ -62,6 +62,41 @@ static inline double indexedLerpT(uint8_t idx, double a, double b, double c)
     return g_grad_x[idx] * a + g_grad_y[idx] * b + g_grad_z[idx] * c;
 }
 
+#ifdef __AVX2__
+#include <immintrin.h>
+#if defined(_WIN64) && defined(__GNUC__) && !defined(__clang__)
+/* (see climbatch.inc.c: GCC bug 54412) */
+__asm__(".macro vmovapd args:vararg\n\tvmovupd \\args\n.endm\n"
+        ".macro vmovaps args:vararg\n\tvmovups \\args\n.endm\n"
+        ".macro vmovdqa args:vararg\n\tvmovdqu \\args\n.endm\n");
+#endif
+/* SSA (23/12): the 8 corners of samplePerlin by 4 (AVX2): the same operations in the same order, so the same value to
+ * the last bit; no jump on the hash (samplePerlin's switch), half the work of the table (samplePerlinScattered). */
+static inline __attribute__((always_inline)) double corners8(const uint8_t *idx, uint8_t h1, uint8_t h2, uint8_t h3,
+    double d1, double d2, double d3, double t1, double t2, double t3)
+{
+    const uint8_t a1 = idx[h1] + h2, b1 = idx[h1+1] + h2;
+    const uint8_t a2 = idx[a1] + h3, a3 = idx[a1+1] + h3, b2 = idx[b1] + h3, b3 = idx[b1+1] + h3;
+    const int g0 = idx[a2] & 15, g1 = idx[b2] & 15, g2 = idx[a3] & 15, g3 = idx[b3] & 15;
+    const int g4 = idx[a2+1] & 15, g5 = idx[b2+1] & 15, g6 = idx[a3+1] & 15, g7 = idx[b3+1] & 15;
+#define G4(t, a, b, c, d) _mm256_insertf128_pd(_mm256_castpd128_pd256(_mm_loadh_pd(_mm_load_sd(t + a), t + b)), _mm_loadh_pd(_mm_load_sd(t + c), t + d), 1)
+    const __m256d X = _mm256_add_pd(_mm256_set1_pd(d1), _mm256_setr_pd(0, -1, 0, -1));
+    const __m256d Y = _mm256_add_pd(_mm256_set1_pd(d2), _mm256_setr_pd(0, 0, -1, -1));
+    const __m256d lo = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(G4(g_grad_x, g0, g1, g2, g3), X), _mm256_mul_pd(G4(g_grad_y, g0, g1, g2, g3), Y)),
+                                     _mm256_mul_pd(G4(g_grad_z, g0, g1, g2, g3), _mm256_set1_pd(d3)));
+    const __m256d hi = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(G4(g_grad_x, g4, g5, g6, g7), X), _mm256_mul_pd(G4(g_grad_y, g4, g5, g6, g7), Y)),
+                                     _mm256_mul_pd(G4(g_grad_z, g4, g5, g6, g7), _mm256_set1_pd(d3 - 1)));
+#undef G4
+    // along x: (l1, l5 | l3, l7) + t1 * ((l2, l6 | l4, l8) - ...), then y, then z
+    const __m256d a = _mm256_unpacklo_pd(lo, hi), b = _mm256_unpackhi_pd(lo, hi);
+    const __m256d l = _mm256_add_pd(a, _mm256_mul_pd(_mm256_set1_pd(t1), _mm256_sub_pd(b, a)));
+    const __m128d p = _mm256_castpd256_pd128(l), q = _mm256_extractf128_pd(l, 1);
+    const __m128d r = _mm_add_pd(p, _mm_mul_pd(_mm_set1_pd(t2), _mm_sub_pd(q, p)));
+    const double r0 = _mm_cvtsd_f64(r), r1 = _mm_cvtsd_f64(_mm_unpackhi_pd(r, r));
+    return r0 + t3 * (r1 - r0);
+}
+#endif
+
 void perlinInit(PerlinNoise *noise, uint64_t *seed)
 {
     int i = 0;
@@ -77,13 +112,15 @@ void perlinInit(PerlinNoise *noise, uint64_t *seed)
     {
         idx[i] = i;
     }
+    uint64_t s = *seed;     // SSA (clim): a local state (the byte stores may alias it)
     for (i = 0; i < 256; i++)
     {
-        int j = nextInt(seed, 256 - i) + i;
+        int j = nextInt(&s, 256 - i) + i;
         uint8_t n = idx[i];
         idx[i] = idx[j];
         idx[j] = n;
     }
+    *seed = s;
     idx[256] = idx[0];
     double i2 = floor(noise->b);
     double d2 = noise->b - i2;
@@ -107,19 +144,65 @@ void xPerlinInit(PerlinNoise *noise, Xoroshiro *xr)
     {
         idx[i] = i;
     }
+    Xoroshiro r = *xr;      // SSA (clim): a local state (see xPerlinInitPair)
     for (i = 0; i < 256; i++)
     {
-        int j = xNextInt(xr, 256 - i) + i;
+        int j = xNextInt(&r, 256 - i) + i;
         uint8_t n = idx[i];
         idx[i] = idx[j];
         idx[j] = n;
     }
+    *xr = r;
     idx[256] = idx[0];
     double i2 = floor(noise->b);
     double d2 = noise->b - i2;
     noise->h2 = (int) i2;
     noise->d2 = d2;
     noise->t2 = d2*d2*d2 * (d2 * (d2*6.0-15.0) + 10.0);
+}
+
+/* SSA (clim): two xPerlinInit() at once, interleaved — the two shuffles are
+ * independent chains, so they overlap in the CPU (~1.4× faster than one after
+ * the other). Same draws, same results as xPerlinInit(a, xa); xPerlinInit(b, xb). */
+void xPerlinInitPair(PerlinNoise *na_, Xoroshiro *xa, PerlinNoise *nb_, Xoroshiro *xb)
+{
+    na_->a = xNextDouble(xa) * 256.0;
+    na_->b = xNextDouble(xa) * 256.0;
+    na_->c = xNextDouble(xa) * 256.0;
+    nb_->a = xNextDouble(xb) * 256.0;
+    nb_->b = xNextDouble(xb) * 256.0;
+    nb_->c = xNextDouble(xb) * 256.0;
+    na_->amplitude = nb_->amplitude = 1.0;
+    na_->lacunarity = nb_->lacunarity = 1.0;
+    uint8_t *ia = na_->d, *ib = nb_->d;
+    int i;
+    for (i = 0; i < 256; i++)
+    {
+        ia[i] = i;
+        ib[i] = i;
+    }
+    // the RNG states in locals: through the pointers, every byte store of the
+    // shuffle (uint8_t may alias them) forced a reload of the states
+    Xoroshiro ra = *xa, rb = *xb;
+    for (i = 0; i < 256; i++)
+    {
+        int ja = xNextInt(&ra, 256 - i) + i;
+        int jb = xNextInt(&rb, 256 - i) + i;
+        uint8_t t = ia[i]; ia[i] = ia[ja]; ia[ja] = t;
+        t = ib[i]; ib[i] = ib[jb]; ib[jb] = t;
+    }
+    *xa = ra; *xb = rb;
+    ia[256] = ia[0];
+    ib[256] = ib[0];
+    PerlinNoise *nn[2] = { na_, nb_ };
+    for (i = 0; i < 2; i++)
+    {
+        double i2 = floor(nn[i]->b);
+        double d2 = nn[i]->b - i2;
+        nn[i]->h2 = (int) i2;
+        nn[i]->d2 = d2;
+        nn[i]->t2 = d2*d2*d2 * (d2 * (d2*6.0-15.0) + 10.0);
+    }
 }
 
 double samplePerlin(const PerlinNoise *noise, double d1, double d2, double d3,
@@ -165,6 +248,9 @@ double samplePerlin(const PerlinNoise *noise, double d1, double d2, double d3,
 
     const uint8_t *idx = noise->d;
 
+#ifdef __AVX2__
+    return corners8(idx, h1, h2, h3, d1, d2, d3, t1, t2, t3);   // (23/12) the same values
+#endif
 #if 1
     // try to promote optimizations that can utilize the {xh, xl} registers
     typedef struct vec2 { uint8_t a, b; } vec2;
@@ -267,6 +353,9 @@ double samplePerlinScattered(const PerlinNoise *noise, double d1, double d2, dou
 
     const uint8_t *idx = noise->d;
 
+#ifdef __AVX2__
+    return corners8(idx, h1, h2, h3, d1, d2, d3, t1, t2, t3);   // (23/12) the same values
+#endif
 #if 1
     // try to promote optimizations that can utilize the {xh, xl} registers
     typedef struct vec2 { uint8_t a, b; } vec2;
@@ -601,6 +690,37 @@ void xOctaveInitOne(PerlinNoise *octave, uint64_t xlo, uint64_t xhi,
     xPerlinInit(octave, &pxr);
     octave->amplitude = amplitudes[i] * ldexp(persist_ini[len], -i);
     octave->lacunarity = ldexp(lacuna_ini[-omin], i);
+    (void)lacuna_ini;
+}
+
+/* SSA (clim): the parts of xOctaveInitOne — the RNG of octave i, and its
+ * amplitude / lacunarity — to build octaves two at a time (xPerlinInitPair) */
+void xOctaveSeed(Xoroshiro *pxr, uint64_t xlo, uint64_t xhi, int omin, int i)
+{
+    static const uint64_t md5_octave_n[][2] = {
+        {0xb198de63a8012672, 0x7b84cad43ef7b5a8}, {0x0fd787bfbc403ec3, 0x74a4a31ca21b48b8},
+        {0x36d326eed40efeb2, 0x5be9ce18223c636a}, {0x082fe255f8be6631, 0x4e96119e22dedc81},
+        {0x0ef68ec68504005e, 0x48b6bf93a2789640}, {0xf11268128982754f, 0x257a1d670430b0aa},
+        {0xe51c98ce7d1de664, 0x5f9478a733040c45}, {0x6d7b49e7e429850a, 0x2e3063c622a24777},
+        {0xbd90d5377ba1b762, 0xc07317d419a7548d}, {0x53d39c6752dac858, 0xbcd1c5a80ab65b3e},
+        {0xb4a24d7a84e7677b, 0x023ff9668e89b5c4}, {0xdffa22b534c5f608, 0xb9b67517d3665ca9},
+        {0xd50708086cef4d7c, 0x6e1651ecc7f43309},
+    };
+    pxr->lo = xlo ^ md5_octave_n[12 + omin + i][0];
+    pxr->hi = xhi ^ md5_octave_n[12 + omin + i][1];
+}
+
+void xOctaveSet(PerlinNoise *octave, const double *amplitudes, int omin, int len, int i)
+{
+    static const double lacuna_ini[] = {
+        1, .5, .25, 1./8, 1./16, 1./32, 1./64, 1./128, 1./256, 1./512, 1./1024,
+        1./2048, 1./4096,
+    };
+    static const double persist_ini[] = {
+        0, 1, 2./3, 4./7, 8./15, 16./31, 32./63, 64./127, 128./255, 256./511,
+    };
+    octave->amplitude = amplitudes[i] * ldexp(persist_ini[len], -i);
+    octave->lacunarity = ldexp(lacuna_ini[-omin], i);
 }
 
 
@@ -702,8 +822,39 @@ int xDoublePerlinInit(DoublePerlinNoise *noise, Xoroshiro *xr,
         na = (nmax + 1) >> 1;
         nb = nmax - na;
     }
-    n += xOctaveInit(&noise->octA, xr, octaves+n, amplitudes, omin, len, na);
-    n += xOctaveInit(&noise->octB, xr, octaves+n, amplitudes, omin, len, nb);
+    /* SSA (clim): xOctaveInit(octA) then xOctaveInit(octB), their octaves of the
+     * same rank built two at a time (xPerlinInitPair) — same draws, same noise */
+    {
+        uint64_t xloA = xNextLong(xr), xhiA = xNextLong(xr);
+        uint64_t xloB = xNextLong(xr), xhiB = xNextLong(xr);
+        int idx[16], cnt = 0;
+        for (i = 0; i < len && i < 16; i++)
+            if (amplitudes[i] != 0)
+                idx[cnt++] = i;
+        int ca = (na >= 0 && na < cnt) ? na : cnt;
+        int cb = (nb >= 0 && nb < cnt) ? nb : cnt;
+        PerlinNoise *pa = octaves, *pb = octaves + ca;
+        int k, m = ca > cb ? ca : cb;
+        for (k = 0; k < m; k++)
+        {
+            if (k < ca && k < cb)
+            {
+                Xoroshiro ra, rb;
+                xOctaveSeed(&ra, xloA, xhiA, omin, idx[k]);
+                xOctaveSeed(&rb, xloB, xhiB, omin, idx[k]);
+                xPerlinInitPair(&pa[k], &ra, &pb[k], &rb);
+                xOctaveSet(&pa[k], amplitudes, omin, len, idx[k]);
+                xOctaveSet(&pb[k], amplitudes, omin, len, idx[k]);
+            }
+            else if (k < ca)
+                xOctaveInitOne(&pa[k], xloA, xhiA, amplitudes, omin, len, idx[k]);
+            else
+                xOctaveInitOne(&pb[k], xloB, xhiB, amplitudes, omin, len, idx[k]);
+        }
+        noise->octA.octaves = pa; noise->octA.octcnt = ca;
+        noise->octB.octaves = pb; noise->octB.octcnt = cb;
+        n = ca + cb;
+    }
 
     // trim amplitudes of zero
     for (i = len-1; i >= 0 && amplitudes[i] == 0.0; i--)

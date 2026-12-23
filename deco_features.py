@@ -70,7 +70,7 @@ def _can_place_ore(lv, s, rnd, discard, test, x, y, z):
     return True
 
 
-def _ore_native(ctx, cfg, lv):
+def _ore_native(ctx, cfg, lv, ore_like=False):
     """The C form of an ore config: (bitmap, kind, prob, state arrays, size, discard), refreshed when the
     palette grew."""
     import numpy as np
@@ -93,7 +93,8 @@ def _ore_native(ctx, cfg, lv):
                 prob.view(np.int32)[i] = pr
             else:
                 prob[i] = pr
-        v = (n, nt, bm, kind, prob, st, int(cfg["size"]), f32(cfg.get("discard_chance_on_air_exposure", 0.0)))
+        big = 0x10000 if ctx.w.mc >= 36 else 0         # (22/12) 26.4's OreFeature (the C ORE_264)
+        v = (n, nt, bm, kind, prob, st, int(cfg["size"]) | (big if ore_like else 0), f32(cfg.get("discard_chance_on_air_exposure", 0.0)))
         ctx.cache[k] = v
     return v
 
@@ -115,7 +116,7 @@ def ore(ctx, lv, rnd, pos, cfg):
         global _ORE_BUF
         if _ORE_BUF is None:
             _ORE_BUF = np.zeros(1 << 20, np.uint8)
-        n, nt, bm, kind, prob, st, size, discard = _ore_native(ctx, cfg, lv)
+        n, nt, bm, kind, prob, st, size, discard = _ore_native(ctx, cfg, lv, True)
         nl = lv.native()
         r = _native_rng(rnd)
         res = L.w3_ore(ctypes_ref(nl), r.ctypes.data, pos[0], pos[1], pos[2], size, nt, n, bm.ctypes.data,
@@ -125,6 +126,8 @@ def ore(ctx, lv, rnd, pos, cfg):
         return bool(res)
     targets, size, discard = _ore_cfg(ctx, cfg)
     ox, oy, oz = pos
+    if ctx.w.mc >= 36:
+        return _ore_264(ctx, lv, rnd, pos, cfg)
     d = f32(rnd.next_float() * f32(math.pi))
     spread = f32(size / f32(8.0))
     maxr = math.ceil(f32(f32(f32(size / f32(16.0)) * f32(2.0)) + f32(1.0)) / f32(2.0))
@@ -205,6 +208,80 @@ def ore(ctx, lv, rnd, pos, cfg):
                             lv.set(x, y, z, st)
                             placed += 1
                             break
+    return placed > 0
+
+
+def _ore_264(ctx, lv, rnd, pos, cfg):
+    """(22/12) 26.4's OreFeature: by columns, x then z then y (see ore_264 in world3d_native.c)."""
+    targets, size, discard = _ore_cfg(ctx, cfg)
+    ox, oy, oz = pos
+    d = f32(rnd.next_float() * f32(math.pi))
+    spread = f32(size / f32(8.0))
+    maxr = math.ceil(f32(f32(f32(size / f32(16.0)) * f32(2.0)) + f32(1.0)) / f32(2.0))
+    sd, cd = math.sin(d), math.cos(d)
+    x0, x1 = ox + sd * spread, ox - sd * spread
+    z0, z1 = oz + cd * spread, oz - cd * spread
+    y0 = oy + rnd.next_int(3) - 2
+    y1 = oy + rnd.next_int(3) - 2
+    cs = math.ceil(spread)
+    xs, ys, zs, n = ox - cs - maxr, oy - 2 - maxr, oz - cs - maxr, 2 * (cs + maxr)
+    if not any(ys <= lv.height(HM_OF_WG, x, z) for x in range(xs, xs + n) for z in range(zs, zs + n)):
+        return False
+    data = []
+    for i in range(size):
+        st = f32(i / f32(size))
+        ss = rnd.next_double() * size / 16.0
+        data.append([x0 + st * (x1 - x0), y0 + st * (y1 - y0), z0 + st * (z1 - z0),
+                     ((f32(mth_sin(f32(f32(math.pi) * st)) + f32(1.0))) * ss + 1.0) / 2.0])
+    big = max([0.0] + [e[3] for e in data])
+    step = math.sqrt((x1 - x0) ** 2 + (y1 - y0) ** 2 + (z1 - z0) ** 2) / size
+    for i in range(size - 1):
+        r = data[i][3]
+        if r <= 0.0:
+            continue
+        for j in range(i + 1, size):
+            o = data[j][3]
+            if o <= 0.0:
+                continue
+            dr, dist = r - o, (j - i) * step
+            if dr * dr > dist * dist:
+                if dr > 0.0:
+                    data[j][3] = -1.0
+                else:
+                    data[i][3] = -1.0
+                    break
+            if dist > big:
+                break
+    cols = {}
+    for xx, yy, zz, r in data:
+        if r < 0.0:
+            continue
+        xa, za = max(floor(xx - r), xs), max(floor(zz - r), zs)
+        for x in range(xa, min(max(floor(xx + r), xa), xs + n - 1) + 1):
+            a = r * r - (x + 0.5 - xx) * (x + 0.5 - xx)
+            if a <= 0.0:
+                continue
+            for z in range(za, min(max(floor(zz + r), za), zs + n - 1) + 1):
+                b = a - (z + 0.5 - zz) * (z + 0.5 - zz)
+                if b <= 0.0:
+                    continue
+                h = math.sqrt(b)
+                lo, hi = max(floor(yy - 0.5 - h) + 1, MIN_Y), min(math.ceil(yy - 0.5 + h) - 1, MAX_Y - 1)
+                if lo <= hi:
+                    c = cols.get((x, z))
+                    cols[x, z] = (lo, hi) if c is None else (min(lo, c[0]), max(hi, c[1]))
+    placed = 0
+    for (x, z), (lo, hi) in sorted(cols.items()):
+        for y in range(lo, hi + 1):
+            if not lv.can_write(x, y, z):
+                continue
+            s = lv.get(x, y, z)
+            for test, st in targets:
+                if test(s, rnd, y):                       # (an ore refused for the air around it: no other target)
+                    if _can_place_ore(lv, s, rnd, discard, lambda *_: True, x, y, z):
+                        lv.set(x, y, z, st)
+                        placed += 1
+                    break
     return placed > 0
 
 

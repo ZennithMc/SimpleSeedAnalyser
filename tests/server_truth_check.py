@@ -36,7 +36,10 @@ KNOWN = {"1.16.1": {("chest", -540, 246), ("chest", 374, -1203)},   # ruined por
          "1.19.4": {("chest", -586, -1668), ("desert_well", -5759, 11356)},       # leaves over it
          "1.20.6": _IGLOO, "1.21.1": _IGLOO, "1.21.3": _IGLOO,
          "1.21.4": {("chest", -557, -1645)},
-         "26.3": {("chest", -586, -1668), ("chest", 1828, 412), ("chest", 1833, 406)}}  # + obsidian
+         "26.3": {("chest", -586, -1668), ("chest", 1828, 412), ("chest", 1833, 406)},  # + obsidian
+         # (19/12) 26.4: the same stronghold (cave edge); the taiga village: one column of its street
+         # (1211 -346) where the game's float density is 2.8e-7 at y 66 (SSA: just below 0, one block lower)
+         "26.4": {("chest", 1838, 397), ("layout", 1200, -368)}}
 
 
 def _igloo_top(bbs):

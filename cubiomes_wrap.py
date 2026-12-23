@@ -33,6 +33,7 @@ MC_VERSIONS: Dict[str, int] = {
     "Java 1.20":       25,  # MC_1_20_6
     "Java 1.21":       28,  # MC_1_21_WD (1.21.4 → 1.21.8 / Winter Drop — Pale Garden)
     "Java 26.3":       35,  # MC_26_3 (Dappled Forest — also incl. Sulfur Caves from 26.2)
+    "Java 26.4":       36,  # MC_26_4 (Ice Caves; the game's own climate tree)
 }
 # Backward-compat aliases: old sessions / code that hardcoded these still resolve,
 # but they are NOT shown in the version dropdown (see DROPDOWN_VERSIONS below).
@@ -48,11 +49,16 @@ MC_VERSIONS["Java 1.21.9"]   = 32   # MC_1_21_11: 1.21.9 → 1.21.11 (29/10: str
                                     # cherry groves from 1.21.9 — 25w31a, MC-278965)
 MC_VERSIONS["Java 26.1"]     = 33   # MC_26_1
 MC_VERSIONS["Java 26.2"]     = 34   # MC_26_2
+# (q524) every release before 1.16, one entry per generation (MC_1_0 = 3 … MC_1_15 = 18)
+OLD_VERSIONS = [f"Java 1.{i}" for i in range(16)]
+MC_VERSIONS.update({n: 3 + i for i, n in enumerate(OLD_VERSIONS)})
+MC_FULL = 19                        # MC_1_16_1: the first version every tool of SSA knows
 
 # Ordered list for the UI version dropdown.
-DROPDOWN_VERSIONS = [
+DROPDOWN_VERSIONS = OLD_VERSIONS + [
     "Java 1.16.1", "Java 1.16", "Java 1.17", "Java 1.18", "Java 1.19.2", "Java 1.19", "Java 1.20",
     "Java 1.21.1", "Java 1.21.3", "Java 1.21", "Java 1.21.9", "Java 26.1", "Java 26.2", "Java 26.3",
+    "Java 26.4",
 ]
 
 # Flag values for setupGenerator (generator.h)
@@ -136,6 +142,8 @@ PALE_GARDEN = 186
 # 26.2 Chaos Cubed / 26.3 Dappled Forest
 SULFUR_CAVES = 187
 DAPPLED_FOREST = 188
+# 26.4
+ICE_CAVES = 189
 # Alias de confort
 WINDSWEPT_HILLS = MOUNTAINS  # renommage 1.18
 
@@ -206,6 +214,7 @@ BIOME_NAMES: Dict[int, str] = {
     DEEP_DARK: "Deep Dark", MANGROVE_SWAMP: "Mangrove Swamp",
     CHERRY_GROVE: "Cherry Grove", PALE_GARDEN: "Pale Garden",
     SULFUR_CAVES: "Sulfur Caves", DAPPLED_FOREST: "Dappled Forest",
+    ICE_CAVES: "Ice Caves",
     SMALL_END_ISLANDS: "Small End Islands",
     END_MIDLANDS: "End Midlands", END_HIGHLANDS: "End Highlands",
     END_BARRENS: "End Barrens",
@@ -300,6 +309,7 @@ BIOME_COLORS: Dict[int, Tuple[int, int, int]] = {
     PALE_GARDEN:              _h(0x7d8484),
     SULFUR_CAVES:             _h(0xc8d232),
     DAPPLED_FOREST:           _h(0xc87d2b),
+    ICE_CAVES:                _h(0x7fc8e8),
     SMALL_END_ISLANDS:        _h(0x4b4bab),
     END_MIDLANDS:             _h(0xc9c959),
     END_HIGHLANDS:            _h(0xb5b536),
@@ -373,7 +383,24 @@ ALL_STRUCTURE_TYPES: Dict[str, int] = {k: v for m in DIM_STRUCTURE_TYPES.values(
 
 # Version Minecraft minimale requise pour chaque structure
 STRUCTURE_MIN_VERSION: Dict[str, int] = {
-    "ancient_city":    MC_VERSIONS["Java 1.19"],
+    # (q524) before 1.16 (the village, the mineshaft, the stronghold and the fortress: always)
+    "desert_pyramid":  MC_VERSIONS["Java 1.3"],
+    "jungle_temple":   MC_VERSIONS["Java 1.3"],
+    "swamp_hut":       MC_VERSIONS["Java 1.4"],
+    "monument":        MC_VERSIONS["Java 1.8"],
+    "igloo":           MC_VERSIONS["Java 1.9"],
+    "end_city":        MC_VERSIONS["Java 1.9"],
+    "mansion":         MC_VERSIONS["Java 1.11"],
+    "ocean_ruin":      MC_VERSIONS["Java 1.13"],
+    "shipwreck":       MC_VERSIONS["Java 1.13"],
+    "buried_treasure": MC_VERSIONS["Java 1.13"],
+    "end_gateway":     MC_VERSIONS["Java 1.13"],
+    "pillager_outpost": MC_VERSIONS["Java 1.14"],
+    "ruined_portal":   MC_VERSIONS["Java 1.16.1"],
+    "ruined_portal_nether": MC_VERSIONS["Java 1.16.1"],
+    "bastion":         MC_VERSIONS["Java 1.16.1"],
+    "desert_well":     MC_VERSIONS["Java 1.16.1"],   # exist since 1.2, placed exactly from 1.16 here
+    "ancient_city":    23,                        # Java 1.19-1.19.2 have them too (1.19.4 = 24)
     "trail_ruins":     MC_VERSIONS["Java 1.20"],
     "trial_chambers":  MC_VERSIONS["Java 1.21.1"],   # since 1.21 (1.21.1 in cubiomes)
     "abandoned_camp":  MC_VERSIONS["Java 26.3"],
@@ -978,6 +1005,29 @@ class CubiomesLib:
                     ctypes.memmove(out, _a.ctypes.data, sx * sz * 4)
             return out
 
+    def gen_biomes_surface(self, gx: int, gz: int, sx: int, sz: int, scale: int, ys=None):
+        """(q504) The biomes of a grid (cell coordinates, as gen_biomes_region), each cell read at
+        its terrain height: ys (block y per cell, sz x sx, e.g. the exact surface) or the
+        approximate height (the search's « Surface »). numpy int32 (sz, sx), or None where it
+        cannot (an older library, before 1.18, Nether / End)."""
+        import numpy as _np
+        f = getattr(self._lib, "ssa_map_surface_biomes", None)
+        if f is None or self._mc < 22 or getattr(self, "_dim", 0):
+            return None
+        if f.restype is not ctypes.c_int or not f.argtypes:
+            f.argtypes = [ctypes.c_void_p] + [ctypes.c_int] * 5 + [ctypes.c_void_p, ctypes.c_void_p]
+            f.restype = ctypes.c_int
+        out = _np.zeros(int(sx) * int(sz), _np.int32)
+        yp = None
+        if ys is not None:
+            ys = _np.ascontiguousarray(ys, dtype=_np.int32).reshape(-1)
+            if ys.size != out.size:
+                raise ValueError("ys: one height per cell")
+            yp = ys.ctypes.data
+        with self._lock:
+            ok = f(self._gen, int(scale), int(gx), int(gz), int(sx), int(sz), yp, out.ctypes.data)
+        return out.reshape(int(sz), int(sx)) if ok else None
+
     # ── Spawn ────────────────────────────────────────────────────────────────
     def get_spawn(self) -> Tuple[int, int]:
         """
@@ -1162,6 +1212,11 @@ class CubiomesLib:
 
     def end_city_ships(self, pts) -> List[bool]:
         """For End cities at `pts`: True where the city has a ship."""
+        f = getattr(self._lib, "ssa_end_city_has_ship_mc", None)      # (q524)
+        if f is not None:
+            f.argtypes = [ctypes.c_int, ctypes.c_uint64, ctypes.c_int32, ctypes.c_int32]
+            f.restype = ctypes.c_int
+            return [bool(f(self._mc, ctypes.c_uint64(self._seed), int(x), int(z))) for x, z in pts]
         f = getattr(self._lib, "ssa_end_city_has_ship", None)
         if f is None:
             return [False] * len(pts)
@@ -1274,11 +1329,11 @@ class CubiomesLib:
                 remaining = self._lib.nextStronghold(ctypes.byref(it), self._gen)
                 x, z = it.pos.x, it.pos.z
                 if radius_blocks is not None and (x*x + z*z) ** 0.5 > radius_blocks:
-                    if remaining <= 0:
+                    if remaining <= 1:
                         break
                     continue   # saute ce stronghold mais continue les anneaux suivants
                 out.append((x, z))
-                if remaining <= 0:
+                if remaining <= 1:             # (q524) this one included: 1 = the last (3 up to 1.8)
                     break
         return out
 
@@ -1622,6 +1677,10 @@ class CubiomesLib:
         if not self._has_bfb():
             return 0.0
         rx = block_x >> 2; rz = block_z >> 2
+        f = self._lib.bfb_approx_height
+        if f.restype is not ctypes.c_float:     # (q503) a worker lib (make_worker_lib) had no binding:
+            f.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_int, ctypes.c_int]
+            f.restype = ctypes.c_float          # the float was read as an int (0 / garbage)
         with self._lock:
             h = self._lib.bfb_approx_height(
                 self._gen,

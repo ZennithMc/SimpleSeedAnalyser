@@ -2,6 +2,7 @@
 (tools/view3d/BlockDump.java, run against the 26.2 and 26.3 jars) → loot_tables/blocks3d.json.gz
 
     python3 build_blocks3d.py blocks262.tsv blocks263.tsv <out.json.gz>
+    python3 build_blocks3d.py --add blocks264.tsv world3d_26.4.json.gz <blocks3d.json.gz>     # (22/12) a version's new blocks
 
 Per block: its properties (name, values in game order), its default state, and per state:
 flags (1 air, 2 blocks motion, 4 solid, 8 replaceable, 16 fluid, 32 occludes, 64 sturdy top, 128 full collision,
@@ -32,7 +33,31 @@ def parse(path):
     return out
 
 
+def add(tsv, world, table):
+    """(22/12) the blocks of a newer version that the table hasn't got (the others keep their states); « blocks
+    motion » from the version's block tags (26.4: BlockState.blocksMotion is gone)."""
+    with gzip.open(table, "rt", encoding="utf-8") as f:
+        t = json.load(f)
+    with gzip.open(world, "rt", encoding="utf-8") as f:
+        motion = set(json.load(f)["block_tags"]["minecraft:blocks_motion_in_heightmap"])
+    n = 0
+    for name, blk in parse(tsv).items():
+        if name in t["blocks"]:
+            continue
+        blk.pop("order", None)
+        blk.setdefault("props", [])
+        for st in blk["states"].values():
+            st[0] = (st[0] & ~2) | (2 if name in motion else 0)
+        t["blocks"][name] = blk
+        n += 1
+    with gzip.open(table, "wt", encoding="utf-8") as f:
+        json.dump(t, f, separators=(",", ":"))
+    print(n, "blocks added")
+
+
 def main():
+    if sys.argv[1] == "--add":
+        return add(*sys.argv[2:5])
     a = parse(sys.argv[1])
     b = parse(sys.argv[2])
     for name, blk in b.items():

@@ -1,21 +1,52 @@
-## SimpleSeedAnalyser (SSA)  v2.1.1
-A free seedfinding tool for Minecraft Java (1.16 → 26.3, Overworld, Large Biomes), built on **Cubiomes**.
+## SimpleSeedAnalyser (SSA)  v2.2.0
+A free seedfinding tool for Minecraft Java, **from 1.0 to 26.4**: Overworld, Large Biomes, Nether and End. Built on **Cubiomes**.
 Think of it as an improved Cubiomes Viewer: many additional seedfinding features, and it will keep getting updates.
 
+![A cherry ring in SSA's 3D view, with Photon Shaders](docs/images/3d_view.jpg)
+*A seed found with SSA, seen in its 3D view*
 
-## What's new in SSA
 
-- **Speed**: major optimisations for structure and biome conditions (up to ~3× faster on some sessions).
-- **Strongholds**: eye count, top Y, broken end portals (1.16), their full layout shown on the map, and more.
-- **Customisation**: 35+ themes and 14 noise map palettes, plus an editor to create and share your own.
-- **Crunchiness**: crunchiness viewer and session condition, GPU-accelerated (CUDA), plus noise tiling support thanks to a fixed spiral iterator.
-- **Drawing**: draw a terrain and find seeds that match it.
-- **Statistics**: see how much time each condition takes, the share of seeds that pass it and more, to debug and improve your sessions.
-- **Noise**: more visualisation options, octaves "up to" or "only", and the gradient vectors that form each octave can be shown, with their own settings.
-- **Exact Y**: maps for both pre-1.18 and 1.18+, including cave systems (up to the final density).
-- **More session conditions**: locate climate centre, exact Y, crunchiness, lava lakes, dungeons.
+## Built to be the best tool for sessions
 
-And many smaller quality-of-life features like a button to check every stronghold of a seed instantly with their details, or two search start modes: "Saved" (Cubiomes Viewer's system, slightly improved) or "Random starting seed", handy for experimenting,..
+![A session: 39 conditions, the time each one takes, and the sinkhole it found inside a mountain ring](docs/images/session.png)
+
+- **Much faster**: on the same CPU, about 3 to 5× faster than Cubiomes Viewer on full sessions, and 10 to 50× when looking for biomes in an area, for the same seeds found.\*
+- **GPU on top of that**: most structure, biome and climate conditions, spirals and crunchiness can run on your NVIDIA card.
+- **Many more conditions**: eyes of a stronghold, broken portals, village houses and forges, dungeons, lava lakes, ravines, exact height with caves, climate centres, crunchiness…
+- **Helpers to combine them**: spiral and ring iterators, distance, middle and difference, NOT gates, OR gates with at least, at most or exactly N. Up to 256 conditions in a session.
+- **See what slows your session down**: the time each condition takes, how many seeds pass it and its success rate.
+- **You choose the order**: SSA tests the cheapest conditions first, or follows the order you set.
+- **Results you can read**: click a seed to see where each condition is met on the map, in a Simple or Detailed display.
+- **Nothing gets lost**: progress, results and previous versions of your sessions are kept. Cubiomes Viewer's `.session` files open directly.
+
+| A condition: the village you want | The map: villages, ancient city, mansion |
+|:---:|:---:|
+| ![The village condition](docs/images/village.png) | ![The map with the plans of the structures](docs/images/map.png) |
+
+<sub>\* Against the search code of Cubiomes Viewer 4.1.2, one thread each, no GPU, Java 1.21, December 2026. The gain depends on the session.</sub>
+
+
+## Much more than sessions
+
+- **See the world in 3D before you play it**: right-click the map and fly through the seed's real terrain, with its caves, trees and structures, block for block (1.18.2+, Overworld). Photon Shaders included.
+- **Know what is in the chests**: click a structure to see its loot exactly as in the game, or search for seeds by the loot you want.
+- **Crack a seed**: find a world's seed from its trees (1.14 – 1.17), its structures (1.14+) or its End pillars.
+- **Draw it, find it**: draw a terrain and find seeds that match it.
+- **Checked against the real game**: biomes, structures, loot and 3D terrain are compared with Minecraft itself, version by version.
+
+| Loot: 5 enchanted golden apples in one chest | Crack: a seed from four trees |
+|:---:|:---:|
+| ![The loot finder](docs/images/loot.png) | ![Seedcracking from trees](docs/images/crack.png) |
+
+
+## Also in SSA
+
+- **Map**: biomes, climates, noise, exact height, structure plans with /tp commands, distances, areas and biome sizes.
+- **Strongholds**: eye count, height, broken portals (1.16 – 1.17) and full layout.
+- **Seed Library**: keep your seeds with names, tags, notes, screenshots and mini-maps.
+- **Customisation**: 40+ themes, 14 noise map palettes, and editors to make and share your own.
+
+*Some conditions need a recent version of Minecraft: SSA greys out the ones your version can't use.*
 
 
 ## Download

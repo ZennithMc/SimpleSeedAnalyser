@@ -57,7 +57,7 @@ int main(int argc, char **argv){
         Range r; r.scale=scale; r.x=x1>>s_shift; r.z=z1>>s_shift; r.sx=(x2>>s_shift)-r.x+1; r.sz=(z2>>s_shift)-r.z+1;
         int by=(int)(R()%320)-64; r.y = s_shift>0 ? (by>>2) : by; r.sy=1;
         int ref=checkForBiomes(gref,NULL,r,0,env->seed,&cache.bf,NULL)>0;
-        int f=fast_check_biomes(env,&cache,r,0);
+        int f=fast_check_biomes(env,&cache,r,0,0,0,0);
         nbf++; pos+=ref; if(f!=ref){badbf++; printf("BF mc=%d sc=%d any=%d ni=%d ne=%d ref=%d fast=%d\n",mc,scale,any,ni,ne,ref,f);}
       }
       /* monte */
@@ -71,7 +71,8 @@ int main(int argc, char **argv){
         CondCache cache; memset(&cache,0,sizeof cache);
         uint64_t bb=0,mm=0; for(int q=0;q<ni+ne;q++){int id=q<ni?inc[q]:exc[q-ni]; if(id<128)bb|=1ULL<<id; else mm|=1ULL<<(id-128);}
         cache_setup_prune(&cache,mc,bb,mm);
-        d2.fast=1; if(cache.bp_state>0){d2.bp=&cache.bp; d2.alive=(1u<<cache.bp.n)-1;}
+        d2.fast=1; d2.mode=1; if(cache.bp_state>0){d2.bp=&cache.bp; d2.alive=(1u<<cache.bp.n)-1;}
+        d2.bn=env_bn(env,&d2.need,&d2.nctx); d2.sha=(d2.bn==&env->g.bn)?env->g.sha:getVoronoiSHA(env->seed);   /* (bio) */
         uint64_t r1,r2; setSeed(&r1,env->seed); setSeed(&r2,env->seed);
         int o1=monteCarloBiomes(gref,r,&r1,cov,0.95,monte_eval,&d1);
         int o2=monteCarloBiomes(&env->g,r,&r2,cov,0.95,monte_eval,&d2);

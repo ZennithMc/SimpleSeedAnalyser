@@ -74,6 +74,9 @@ void ms116_start_free(Ms116Start *s);
 void ms116_capture(int cx, int cz, int64_t *out, int max);
 /* (29/10) 1.18+ normal (not badlands) start, moved below the sea level to -64 */
 int ms118_start_normal(uint64_t seed, int cx, int cz, int extra_double, Ms116Start *s);
+/* (22/12) … a badlands one: height = the first free block above the surface at (x, z) */
+int ms118_start_mesa(uint64_t seed, int cx, int cz, int extra_double, int (*height)(void *, int, int), void *hc,
+                     Ms116Start *s);
 int  ms116_capture_end(void);
 void ms116_removed_mode(int on);
 void ms116_spider_reset(int all);

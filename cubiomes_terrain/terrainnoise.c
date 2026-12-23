@@ -4,6 +4,12 @@
 #include <string.h>
 #include <stdio.h>
 
+/* (23/12) fmin / fmax without a call (never a NaN here: the same values) */
+static inline double min2(double a, double b) { return a < b ? a : b; }
+static inline double max2(double a, double b) { return a > b ? a : b; }
+#define fmin min2
+#define fmax max2
+
 #ifndef BITMASK
 // https://c-faq.com/misc/bitsets.html
 #define BITMASK(b) (1 << ((b) % CHAR_BIT))

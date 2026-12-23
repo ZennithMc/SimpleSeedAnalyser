@@ -247,6 +247,7 @@ class StrongholdListDialog(QDialog):
     def __init__(self, seed, mc, strongholds=None, parent=None):
         super().__init__(parent)
         self.setWindowTitle("All strongholds")
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)      # (23/12) not kept once closed
         self.resize(1120, 660)                # (15/11) the map of the strongholds beside the list
         self.seed, self.mc = seed, mc
         v = QVBoxLayout(self); v.setContentsMargins(18, 16, 18, 14); v.setSpacing(8)
@@ -293,7 +294,7 @@ class StrongholdListDialog(QDialog):
         row = QHBoxLayout(); row.addStretch(1)
         ok = QPushButton("Close"); ok.clicked.connect(self.accept); row.addWidget(ok)
         v.addLayout(row)
-        self._loader = _Loader(self)
+        self._loader = _Loader()                 # (23/12) not the window's child: the threads may outlive the window
         self._loader.done.connect(self._fill)
         self._loader.broken.connect(self._set_broken)
         threading.Thread(target=self._load, args=(strongholds,), daemon=True).start()

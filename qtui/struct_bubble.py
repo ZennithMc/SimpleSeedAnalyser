@@ -223,6 +223,9 @@ class StructBubble(QFrame):
             row.addStretch(1)
             self.body.addLayout(row)
         has_loot = loot_key(key) is not None       # (25/10) the chests' loot
+        wd = getattr(self.parent(), "world", None)
+        if wd is not None and not getattr(wd, "full", True):       # (q524) loot: from 1.16
+            has_loot = False
         if has_loot:
             row = QHBoxLayout(); row.setSpacing(8)
             lb = QPushButton("  Open the chests"); lb.setObjectName("BubLoot")

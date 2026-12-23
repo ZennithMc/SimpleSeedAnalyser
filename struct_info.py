@@ -104,6 +104,10 @@ def details(seed, mc, large, key, x, z, dim):
     rows.append(("Chunk", f"{x >> 4}, {z >> 4}"))
     d0 = math.hypot(x, z)
     rows.append(("From 0, 0", f"{d0:,.0f} blocks".replace(",", " ")))
+    k0 = key
+    if mc < 19 and key not in ("village", "zombie_village", "igloo", "igloo_basement", "buried_treasure",
+                               "end_city", "end_city_ship"):
+        key = ""                                   # (q524) layouts, rooms, eyes: known from 1.16
     try:
         if key == "spawn" and dim == 0 and mc >= 22:     # (12/11) the game's world spawn
             import spawn_exact
@@ -274,7 +278,8 @@ def details(seed, mc, large, key, x, z, dim):
             # (18/10) the variant needs the village's biome type (as the map's
             # icon): with biome -1 getVariant never says abandoned
             ab = lib.village_abandoned_flags([(x, z)])[0]
-            rows.append(("Abandoned", "yes (zombie village)" if ab else "no"))
+            if mc >= 13:                               # (q524) they exist from 1.10
+                rows.append(("Abandoned", "yes (zombie village)" if ab else "no"))
             try:                                       # (05/11) its houses and smiths
                 import jigsaw
                 import village_filter as vf
@@ -310,6 +315,7 @@ def details(seed, mc, large, key, x, z, dim):
             rows.append(("Chest", f"X {x}   Z {z}  (dig down)"))
     except Exception as e:                                   # noqa: BLE001
         rows.append(("Details", f"unavailable ({type(e).__name__})"))
+    key = k0
     if dim == 0 and key not in ("stronghold",):
         y, exact = surface_y(seed, mc, bool(large), x, z)
         if y is not None:
@@ -319,4 +325,7 @@ def details(seed, mc, large, key, x, z, dim):
             tps.insert(0, ("Base", tp(0, x, None if y is None else y + 1, z)))
     elif not tps:
         tps.append(("Base", tp(dim, x, None, z)))
+    if mc < 16:                                    # (q524) before 1.13: no @s, no « execute in »
+        import re
+        tps = [(n, re.sub(r"^/(?:execute in \S+ run )?tp @s", "/tp", c)) for n, c in tps]
     return dict(rows=rows, tps=tps)

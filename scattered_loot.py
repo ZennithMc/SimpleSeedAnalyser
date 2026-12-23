@@ -551,7 +551,7 @@ def _heights(seed, mc, x0, z0, sx, sz, kind):
     kind 0 WORLD_SURFACE_WG (any non-air), 1 OCEAN_FLOOR_WG (solid). Taken after the
     carvers (a canyon under the wreck lowers it: seen on the 26.2 server). None when
     unavailable."""
-    if not (19 <= int(mc) <= 35):
+    if not (19 <= int(mc) <= 36):
         return None
     try:
         cache = {}
@@ -1085,7 +1085,7 @@ def ocean_ruin(seed, mc, x, z, ver, fast=False):
     cx, cz = x >> 4, z >> 4
     if fast and 22 <= int(mc):
         return _ocean_ruin_fast118(seed, mc, cx, cz, ver)
-    if 22 <= int(mc) <= 35:
+    if 22 <= int(mc) <= 36:
         try:
             return _ocean_ruin_sim(seed, mc, cx, cz, ver)
         except Exception:
@@ -1099,7 +1099,7 @@ def ocean_ruin(seed, mc, x, z, ver, fast=False):
             continue
         a, b = _rot(lp[0], lp[2], rot, 0, 0)
         marks.append((i, px + a, pz + b, lp[1], big, (px, pz, rot)))
-    blk = _Blocks(seed, mc) if (19 <= int(mc) <= 35 and not fast) else None   # (only the Y)
+    blk = _Blocks(seed, mc) if (19 <= int(mc) <= 36 and not fast) else None   # (only the Y)
     final = {}
     draws = {}                                    # (wx, wz) -> [(piece name, seed)] in order
     for i, wx, wz, ly, big, pc in marks:

@@ -325,7 +325,8 @@ void ms116_start_free(Ms116Start *s)
 }
 
 static int ms116_start_build(const T116 *t, int cx, int cz, int ty, Ms116Start *s);
-static int ms_build(uint64_t seed, int cx, int cz, int mesa, int min_y, int extra_double, Ms116Start *s);
+static int ms_build(uint64_t seed, int cx, int cz, int mesa, int min_y, int extra_double, Ms116Start *s,
+                    int (*height)(void *, int, int), void *hc);
 
 /* (10/10) the layout only depends on the 48 low bits (carver seed) and on the
  * type (mesa: no random vertical shift): cached per thread, so the 65 536
@@ -368,7 +369,7 @@ int ms116_start(const T116 *t, int cx, int cz, Ms116Start *s)
 
 static int ms116_start_build(const T116 *t, int cx, int cz, int ty, Ms116Start *s)
 {
-    return ms_build(t->seed, cx, cz, ty == 2, 0, 0, s);
+    return ms_build(t->seed, cx, cz, ty == 2, 0, 0, s, NULL, NULL);
 }
 
 /* (29/10) 1.18+ normal mineshafts: the same layout, a nextDouble first (1.19+:
@@ -376,10 +377,20 @@ static int ms116_start_build(const T116 *t, int cx, int cz, int ty, Ms116Start *
 int ms118_start_normal(uint64_t seed, int cx, int cz, int extra_double, Ms116Start *s)
 {
     memset(s, 0, sizeof(*s));
-    return ms_build(seed, cx, cz, 0, -64, extra_double, s);
+    return ms_build(seed, cx, cz, 0, -64, extra_double, s, NULL, NULL);
 }
 
-static int ms_build(uint64_t seed, int cx, int cz, int mesa, int min_y, int extra_double, Ms116Start *s)
+/* (22/12) 1.18+ badlands mineshafts: moved to a random height between the sea level and the surface at the
+ * middle of the whole box (height: the first free block of WORLD_SURFACE_WG) */
+int ms118_start_mesa(uint64_t seed, int cx, int cz, int extra_double, int (*height)(void *, int, int), void *hc,
+                     Ms116Start *s)
+{
+    memset(s, 0, sizeof(*s));
+    return ms_build(seed, cx, cz, 1, -64, extra_double, s, height, hc);
+}
+
+static int ms_build(uint64_t seed, int cx, int cz, int mesa, int min_y, int extra_double, Ms116Start *s,
+                    int (*height)(void *, int, int), void *hc)
 {
     s->cx = cx; s->cz = cz; s->mesa = mesa;
     uint64_t r;
@@ -410,7 +421,10 @@ static int ms_build(uint64_t seed, int cx, int cz, int mesa, int min_y, int extr
     }
     int dy;
     int cy = bb.y1 - bb.y0 + 1;
-    if (s->mesa) {
+    if (s->mesa && height) {                     /* 1.18+ */
+        int k = height(hc, bb.x0 + (bb.x1 - bb.x0 + 1) / 2, bb.z0 + (bb.z1 - bb.z0 + 1) / 2);
+        dy = (k <= SEA_LEVEL ? SEA_LEVEL : nextInt(&r, k - SEA_LEVEL + 1) + SEA_LEVEL) - (bb.y0 + cy / 2);
+    } else if (s->mesa) {
         dy = SEA_LEVEL - bb.y1 + cy / 2 + 5;
     } else {
         int k = SEA_LEVEL - 10;

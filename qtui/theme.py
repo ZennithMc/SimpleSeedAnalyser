@@ -601,12 +601,21 @@ def tokens_overridden(tokens) -> bool:
 set_theme(DEFAULT_THEME)
 
 
+_PICKED: dict = {}
+
+
 def _pick(families):
-    have = set(QFontDatabase.families())
-    for f in families:
-        if f in have:
-            return f
-    return families[-1]
+    """The first of these fonts that is installed. (q517) Remembered: the list of the installed
+    fonts was asked for at every text drawn or measured — 4 000 times for one click on a result
+    of a 120-condition session, a second or two on a Windows with many fonts."""
+    key = tuple(families)
+    got = _PICKED.get(key)
+    if got is None:
+        have = set(QFontDatabase.families())
+        got = next((f for f in families if f in have), families[-1])
+        if have:                             # (empty before the application exists)
+            _PICKED[key] = got
+    return got
 
 
 _FONTS_LOADED = False
@@ -625,6 +634,7 @@ def load_fonts() -> None:
                 QFontDatabase.addApplicationFont(os.path.join(d, fn))
     except OSError:
         pass
+    _PICKED.clear()
 
 
 def num_font(pt: float = 9.5, weight: QFont.Weight = QFont.Weight.Medium, display=False) -> QFont:
@@ -1257,6 +1267,37 @@ def _register_image_themes() -> None:
 
 
 def _image_colours(path: str):
+    """(23/12) _image_colours_of, remembered from one launch to the next (0.1 s for each picture theme at every start):
+    theme_colours.json beside themes.json, by the picture's path, size and date."""
+    import json
+    f = os.path.join(os.path.dirname(_config_path()), "theme_colours.json")
+    try:
+        st = os.stat(path)
+        key = f"{path}|{st.st_size}|{int(st.st_mtime)}"
+    except OSError:
+        return _image_colours_of(path)
+    known = {}
+    try:
+        with open(f, encoding="utf-8") as h:
+            known = json.load(h)
+        avg, acc, light = known[key]
+        return QColor(avg), (QColor(acc) if acc else None), float(light)
+    except Exception:                                            # noqa: BLE001 (none yet, or unreadable)
+        pass
+    avg, acc, light = _image_colours_of(path)
+    try:
+        known = {k: v for k, v in known.items() if k.split("|")[0] != path} if isinstance(known, dict) else {}
+        known[key] = [avg.name(), acc.name() if acc is not None else None, light]
+        os.makedirs(os.path.dirname(f), exist_ok=True)
+        with open(f + ".tmp", "w", encoding="utf-8") as h:
+            json.dump(known, h)
+        os.replace(f + ".tmp", f)
+    except Exception:                                            # noqa: BLE001
+        pass
+    return avg, acc, light
+
+
+def _image_colours_of(path: str):
     """(average colour, accent colour, mean lightness 0..1) of a picture."""
     from PySide6.QtGui import QImage
     img = QImage(path)

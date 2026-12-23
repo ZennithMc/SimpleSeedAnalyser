@@ -359,9 +359,16 @@ static inline uint64_t getShadow(uint64_t seed)
  */
 int isViableStructurePos(int structType, Generator *g, int blockX, int blockZ, uint32_t flags);
 
+/* SSA (vil): getBiomeAt of one cell, faster up to 1.17 (same result); g owned by
+ * the calling thread (its layer functions are swapped during the call). */
+int ssaBiomeAtOld(Generator *g, int scale, int x, int y, int z);
+
 /* Checks if the specified structure type could generate in the given biome.
  */
 int isViableFeatureBiome(int mc, int structureType, int biomeID);
+/* SSA (17/12): the biome candidates the 1.18+ viability check of a structure accepts
+ * (variant: 0, 1..5 village types, 6 monument centre), or NULL */
+const BiomePrune *getViableBiomePrune(int mc, int stype, int variant);
 
 /* Some structures in 1.18 now only spawn if the surface is sufficiently high
  * at all four bounding box corners. This affects primarily Desert_Pyramids,
@@ -377,6 +384,7 @@ int isViableStructureTerrain(int structType, Generator *g, int blockX, int block
  * The world seed should be applied to the EndNoise and SurfaceNoise before
  * calling this function. (Use initSurfaceNoiseEnd() for initialization.)
  */
+int ssaEndCityGroundOld(const Generator *g, const SurfaceNoise *sn, int chunkX, int chunkZ, int cells);
 int isViableEndCityTerrain(const Generator *g, const SurfaceNoise *sn,
         int blockX, int blockZ);
 
@@ -414,6 +422,7 @@ int getVariant(StructureVariant *sv, int structType, int mc, uint64_t seed,
  * Returns the number of structure pieces generated.
  */
 int getEndCityPieces(Piece *pieces, uint64_t seed, int chunkX, int chunkZ);
+int ssaEndCityPieces(Piece *pieces, int mc, uint64_t seed, int chunkX, int chunkZ);
 enum
 {   // End City piece types
     BASE_FLOOR,
@@ -652,6 +661,23 @@ int getBiomeCenters(
         int             minsiz,
         int             tol,
         volatile char * stop
+        );
+
+/* (SSA 18/12) the same, measured only inside the disk of centre (cx, cz) and
+ * squared radius rsq (a cell counts when its centre block is strictly inside). */
+int getBiomeCentersDisk(
+        Pos           * pos,
+        int           * siz,
+        int             nmax,
+        Generator     * g,
+        Range           r,
+        int             match,
+        int             minsiz,
+        int             tol,
+        volatile char * stop,
+        int             cx,
+        int             cz,
+        int64_t         rsq
         );
 
 /* Checks if a biome may generate given a version and layer ID as entry point.

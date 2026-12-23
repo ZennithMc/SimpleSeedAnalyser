@@ -1,3 +1,12 @@
+#ifdef __AVX2__
+#include <immintrin.h>
+#if defined(_WIN64) && defined(__GNUC__) && !defined(__clang__)
+/* (see climbatch.inc.c: GCC bug 54412) */
+__asm__(".macro vmovapd args:vararg\n\tvmovupd \\args\n.endm\n"
+        ".macro vmovaps args:vararg\n\tvmovups \\args\n.endm\n"
+        ".macro vmovdqa args:vararg\n\tvmovdqu \\args\n.endm\n");
+#endif
+#endif
 #include "biomenoise.h"
 #include <limits.h>
 
@@ -8,6 +17,7 @@
 #include "tables/btree21wd.h"
 #include "tables/btree262.h"
 #include "tables/btree263.h"
+#include "tables/btree264.h"   /* SSA (26.4): the game's own tree (RTree, 19 children), maxima - 1 (see tb_class) */
 
 #include <stdlib.h>
 #include <string.h>
@@ -254,11 +264,15 @@ static void fillRad3D(int *out, int x, int y, int z, int sx, int sy, int sz,
     }
 }
 
+int (*ssaNetherGrid)(const NetherNoise *nn, int *out, Range r);     // SSA (23/12): by tiles of 8 x 8 cells (climbatch.inc.c)
+
 int mapNether3D(const NetherNoise *nn, int *out, Range r, float confidence)
 {
     int64_t i, j, k;
     if (r.sy <= 0)
         r.sy = 1;
+    if (ssaNetherGrid && r.scale > 3 && r.sx >= 3 && r.sz >= 3 && ssaNetherGrid(nn, out, r))
+        return 0;
     if (r.scale <= 3)
     {
         printf("mapNether3D() invalid scale for this function\n");
@@ -430,31 +444,177 @@ static int getEndBiome(int hx, int hz, const uint16_t *hmap, int hw)
     return small_end_islands;
 }
 
+/* SSA (end): the small-island weight of an End grid point (the 1:16 grid of
+ * mapEndBiome and getEndHeightNoise): 0, or (|rx|*3439 + |rz|*147) % 13 + 9 where
+ * the simplex is below -0.9 outside the centre. A height column reads 25 x 25 of
+ * them and the next column almost the same ones, so they are kept per thread
+ * while the noise (its permutation, the only part sampleSimplex2D reads) stays
+ * the same. Same values. */
+#define EISLE_N 8192
+typedef struct { int64_t x, z; uint32_t gen; uint16_t v; } EIsleCell;
+typedef struct { uint8_t d[256]; uint32_t gen; EIsleCell c[EISLE_N]; } EIsleCache;
+static __thread EIsleCache *g_eisle;
+
+static EIsleCache *eisle_ctx(const EndNoise *en)
+{
+    if (!g_eisle && !(g_eisle = (EIsleCache*) calloc(1, sizeof(EIsleCache))))
+        return NULL;
+    EIsleCache *C = g_eisle;
+    if (C->gen == 0 || memcmp(C->d, en->perlin.d, 256) != 0)
+    {
+        memcpy(C->d, en->perlin.d, 256);
+        if (++C->gen == 0)
+        {
+            memset(C->c, 0, sizeof(C->c));
+            C->gen = 1;
+        }
+    }
+    return C;
+}
+
+static inline uint16_t eisle_raw(const EndNoise *en, int64_t rx, int64_t rz)
+{
+    uint64_t rsq = rx*rx + rz*rz;
+    if (rsq > 4096 && sampleSimplex2D(&en->perlin, rx, rz) < -0.9f)
+        return (uint16_t)((unsigned int)(
+                fabsf((float)rx) * 3439.0f + fabsf((float)rz) * 147.0f
+            ) % 13 + 9);
+    return 0;
+}
+
+static inline uint16_t eisle(EIsleCache *C, const EndNoise *en, int64_t rx, int64_t rz)
+{
+    if (!C)
+        return eisle_raw(en, rx, rz);
+    uint32_t hh = ((uint32_t)rx * 0x9E3779B1u) ^ ((uint32_t)rz * 0x85EBCA6Bu);
+    hh ^= hh >> 15;
+    EIsleCell *e = &C->c[hh & (EISLE_N - 1)];
+    if (e->gen == C->gen && e->x == rx && e->z == rz)
+        return e->v;
+    uint16_t v = eisle_raw(en, rx, rz);
+    e->x = rx; e->z = rz; e->v = v; e->gen = C->gen;
+    return v;
+}
+
+#ifdef __AVX2__
+/* SSA (23/12): sampleSimplex2D(p, x + i, z) < -0.9f for i < 8, by eight in single precision (the lattice in double):
+ * bit i of the result; *near_: those within 1e-3 of the limit, for the exact function. */
+static __attribute__((noinline)) unsigned simplex8(const PerlinNoise *p, int64_t x, int64_t z, unsigned *near_)
+{
+    const double SKEW = 0.5 * (sqrt(3) - 1.0), UNSKEW = (3.0 - sqrt(3)) / 6.0;
+    const __m256d y = _mm256_set1_pd((double) z);
+    __m128i hx4[2], hz4[2]; __m128 X4[2], Y4[2];
+    for (int k = 0; k < 2; k++)
+    {
+        const __m256d a = _mm256_add_pd(_mm256_set1_pd((double)(x + 4*k)), _mm256_setr_pd(0, 1, 2, 3));
+        const __m256d hf = _mm256_mul_pd(_mm256_add_pd(a, y), _mm256_set1_pd(SKEW));
+        const __m256d hx = _mm256_floor_pd(_mm256_add_pd(a, hf)), hz = _mm256_floor_pd(_mm256_add_pd(y, hf));
+        const __m256d m = _mm256_mul_pd(_mm256_add_pd(hx, hz), _mm256_set1_pd(UNSKEW));
+        X4[k] = _mm256_cvtpd_ps(_mm256_sub_pd(a, _mm256_sub_pd(hx, m)));
+        Y4[k] = _mm256_cvtpd_ps(_mm256_sub_pd(y, _mm256_sub_pd(hz, m)));
+        hx4[k] = _mm256_cvtpd_epi32(hx); hz4[k] = _mm256_cvtpd_epi32(hz);
+    }
+    const __m256 x0 = _mm256_set_m128(X4[1], X4[0]), y0 = _mm256_set_m128(Y4[1], Y4[0]);
+    const __m256i hx = _mm256_set_m128i(hx4[1], hx4[0]), hz = _mm256_set_m128i(hz4[1], hz4[0]);
+    const __m256i one = _mm256_set1_epi32(1), ff = _mm256_set1_epi32(255);
+    const __m256i ox = _mm256_and_si256(_mm256_castps_si256(_mm256_cmp_ps(x0, y0, _CMP_GT_OQ)), one), oz = _mm256_xor_si256(ox, one);
+    const __m256 u = _mm256_set1_ps((float) UNSKEW), u2 = _mm256_set1_ps((float)(2.0 * UNSKEW - 1.0));
+    const __m256 X[3] = { x0, _mm256_add_ps(_mm256_sub_ps(x0, _mm256_cvtepi32_ps(ox)), u), _mm256_add_ps(x0, u2) };
+    const __m256 Y[3] = { y0, _mm256_add_ps(_mm256_sub_ps(y0, _mm256_cvtepi32_ps(oz)), u), _mm256_add_ps(y0, u2) };
+    const __m256i dx[3] = { _mm256_setzero_si256(), ox, one }, dz[3] = { _mm256_setzero_si256(), oz, one };
+    const __m256 GX = _mm256_setr_ps(1, -1, 1, -1, 1, -1, 1, -1), GY = _mm256_setr_ps(1, 1, -1, -1, 0, 0, 0, 0);
+    const __m256 GY2 = _mm256_setr_ps(1, -1, 1, -1, 1, -1, 1, -1);
+    __m256 t = _mm256_setzero_ps();
+    for (int c = 0; c < 3; c++)
+    {   // (the table is followed by the rest of the structure: 4 bytes can be read from its last one)
+        __m256i g = _mm256_i32gather_epi32((const int*) p->d, _mm256_and_si256(_mm256_add_epi32(hz, dz[c]), ff), 1);
+        g = _mm256_add_epi32(_mm256_add_epi32(_mm256_and_si256(g, ff), hx), dx[c]);
+        g = _mm256_and_si256(_mm256_i32gather_epi32((const int*) p->d, _mm256_and_si256(g, ff), 1), ff);
+        const __m256i q = _mm256_srli_epi32(_mm256_mullo_epi32(g, _mm256_set1_epi32(43)), 9);          // g / 12
+        g = _mm256_sub_epi32(g, _mm256_mullo_epi32(q, _mm256_set1_epi32(12)));
+        const __m256 hi = _mm256_castsi256_ps(_mm256_cmpgt_epi32(g, _mm256_set1_epi32(7)));
+        const __m256 gx = _mm256_andnot_ps(hi, _mm256_permutevar8x32_ps(GX, g));
+        const __m256 gy = _mm256_blendv_ps(_mm256_permutevar8x32_ps(GY, g), _mm256_permutevar8x32_ps(GY2, g), hi);
+        __m256 r = _mm256_sub_ps(_mm256_sub_ps(_mm256_set1_ps(0.5f), _mm256_mul_ps(X[c], X[c])), _mm256_mul_ps(Y[c], Y[c]));
+        r = _mm256_max_ps(r, _mm256_setzero_ps());
+        r = _mm256_mul_ps(r, r);
+        t = _mm256_add_ps(t, _mm256_mul_ps(_mm256_mul_ps(r, r), _mm256_add_ps(_mm256_mul_ps(gx, X[c]), _mm256_mul_ps(gy, Y[c]))));
+    }
+    t = _mm256_mul_ps(t, _mm256_set1_ps(70.0f));
+    const unsigned lo = (unsigned) _mm256_movemask_ps(_mm256_cmp_ps(t, _mm256_set1_ps(-0.901f), _CMP_LT_OQ));
+    const unsigned up = (unsigned) _mm256_movemask_ps(_mm256_cmp_ps(t, _mm256_set1_ps(-0.899f), _CMP_LT_OQ));
+    *near_ = up & ~lo;
+    return lo;
+}
+#endif
+
+/* the weights of the points rx .. rx + n - 1 of a row (eisle), those not known by eight */
+static void eisle_row(EIsleCache *C, const EndNoise *en, int64_t rx, int64_t rz, int n, uint16_t *out)
+{
+    int i = 0;
+#ifdef __AVX2__
+    for (; i + 8 <= n; i += 8)
+    {
+        unsigned miss = C ? 0 : 255;
+        for (int k = 0; C && k < 8; k++)
+        {
+            uint32_t hh = ((uint32_t)(rx+i+k) * 0x9E3779B1u) ^ ((uint32_t)rz * 0x85EBCA6Bu);
+            hh ^= hh >> 15;
+            const EIsleCell *e = &C->c[hh & (EISLE_N - 1)];
+            if (e->gen == C->gen && e->x == rx+i+k && e->z == rz) out[i+k] = e->v;
+            else miss |= 1u << k;
+        }
+        if (__builtin_popcount(miss) < 4)       // (one point alone: a third of the eight)
+        {
+            for (; miss; miss &= miss - 1)
+            {
+                const int k = __builtin_ctz(miss);
+                out[i+k] = eisle(C, en, rx+i+k, rz);
+            }
+            continue;
+        }
+        unsigned nr, m = simplex8(&en->perlin, rx + i, rz, &nr);
+        for (int k = 0; k < 8; k++)
+        {
+            const int64_t x = rx + i + k;
+            uint16_t v = 0;
+            if ((nr >> k) & 1)
+                v = eisle_raw(en, x, rz);
+            else if (((m >> k) & 1) && x*x + rz*rz > 4096)
+                v = (uint16_t)((unsigned int)(fabsf((float)x) * 3439.0f + fabsf((float)rz) * 147.0f) % 13 + 9);
+            out[i+k] = v;
+            if (C)
+            {
+                uint32_t hh = ((uint32_t)x * 0x9E3779B1u) ^ ((uint32_t)rz * 0x85EBCA6Bu);
+                hh ^= hh >> 15;
+                EIsleCell *e = &C->c[hh & (EISLE_N - 1)];
+                e->x = x; e->z = rz; e->v = v; e->gen = C->gen;
+            }
+        }
+    }
+#endif
+    for (; i < n; i++)
+        out[i] = eisle(C, en, rx + i, rz);
+}
+
 int mapEndBiome(const EndNoise *en, int *out, int x, int z, int w, int h)
 {
     int64_t i, j;
     int64_t hw = w + 26;
     int64_t hh = h + 26;
     uint16_t *hmap = (uint16_t*) malloc(sizeof(*hmap) * hw * hh);
+    EIsleCache *C = (hw * hh <= 4096) ? eisle_ctx(en) : NULL;   // SSA (end)
 
     for (j = 0; j < hh; j++)
     {
+        uint16_t *row = hmap + (int64_t)j*hw;
+        if (w * (int64_t)h > 4)
+            eisle_row(C, en, (int64_t)x - 12, (int64_t)z + j - 12, (int)hw, row);
+        else                                        // (a cell alone: its neighbour asked just before, most often)
+            for (i = 0; i < hw; i++)
+                row[i] = eisle(C, en, (int64_t)x + i - 12, (int64_t)z + j - 12);
         for (i = 0; i < hw; i++)
-        {
-            int64_t rx = x + i - 12;
-            int64_t rz = z + j - 12;
-            uint64_t rsq = rx * rx + rz * rz;
-            uint16_t v = 0;
-            if (rsq > 4096 && sampleSimplex2D(&en->perlin, rx, rz) < -0.9f)
-            {
-                //v = (llabs(rx) * 3439 + llabs(rz) * 147) % 13 + 9;
-                v = (unsigned int)(
-                        fabsf((float)rx) * 3439.0f + fabsf((float)rz) * 147.0f
-                    ) % 13 + 9;
-                v *= v;
-            }
-            hmap[(int64_t)j*hw+i] = v;
-        }
+            row[i] *= row[i];
     }
 
     for (j = 0; j < h; j++)
@@ -533,20 +693,21 @@ float getEndHeightNoise(const EndNoise *en, int x, int z, int range)
     if (range == 0)
         range = 12;
 
+    EIsleCache *C = eisle_ctx(en);                   // SSA (end)
+    uint16_t row[64];
     for (j = -range; j <= range; j++)
     {
+        const int rows = 2*range + 1 <= 64;
+        if (rows)
+            eisle_row(C, en, (int64_t)hx - range, (int64_t)hz + j, 2*range + 1, row);
         for (i = -range; i <= range; i++)
         {
             int64_t rx = hx + i;
             int64_t rz = hz + j;
-            uint64_t rsq = rx*rx + rz*rz;
-            uint16_t v = 0;
-            if (rsq > 4096 && sampleSimplex2D(&en->perlin, rx, rz) < -0.9f)
+            uint64_t rsq;
+            uint16_t v = rows ? row[i + range] : eisle(C, en, rx, rz);
+            if (v)
             {
-                //v = (llabs(rx) * 3439 + llabs(rz) * 147) % 13 + 9;
-                v = (unsigned int)(
-                        fabsf((float)rx) * 3439.0f + fabsf((float)rz) * 147.0f
-                    ) % 13 + 9;
                 rx = (oddx - i * 2);
                 rz = (oddz - j * 2);
                 rsq = rx*rx + rz*rz;
@@ -928,6 +1089,18 @@ void setBiomeSeed(BiomeNoise *bn, uint64_t seed, int large)
     bn->nptype = -1;
 }
 
+/* SSA (bio): one climate noise of setBiomeSeed(bn, seed, large) — the same
+ * octaves, built alone (the others untouched). Returns the octaves used. */
+int setBiomeSeedPara(DoublePerlinNoise *dpn, PerlinNoise *oct, uint64_t seed,
+    int large, int nptype)
+{
+    Xoroshiro pxr;
+    xSetSeed(&pxr, seed);
+    uint64_t xlo = xNextLong(&pxr);
+    uint64_t xhi = xNextLong(&pxr);
+    return init_climate_seed(dpn, oct, xlo, xhi, large, nptype, -1);
+}
+
 void setBetaBiomeSeed(BiomeNoiseBeta *bnb, uint64_t seed)
 {
     uint64_t seedScratch;
@@ -1154,15 +1327,18 @@ int sampleBiomeNoise(const BiomeNoise *bn, int64_t *np, int x, int y, int z,
 
     float t = 0, h = 0, c = 0, e = 0, d = 0, w = 0;
     double px = x, pz = z;
+    // SSA (sh): SAMPLE_SSA_SCATTERED, the scattered Perlin (same values)
+    double (*sdp)(const DoublePerlinNoise *, double, double, double) =
+        (sample_flags & SAMPLE_SSA_SCATTERED) ? sampleDoublePerlinScattered : sampleDoublePerlin;
     if (!(sample_flags & SAMPLE_NO_SHIFT))
     {
-        px += sampleDoublePerlin(&bn->climate[NP_SHIFT], x, 0, z) * 4.0;
-        pz += sampleDoublePerlin(&bn->climate[NP_SHIFT], z, x, 0) * 4.0;
+        px += sdp(&bn->climate[NP_SHIFT], x, 0, z) * 4.0;
+        pz += sdp(&bn->climate[NP_SHIFT], z, x, 0) * 4.0;
     }
 
-    c = sampleDoublePerlin(&bn->climate[NP_CONTINENTALNESS], px, 0, pz);
-    e = sampleDoublePerlin(&bn->climate[NP_EROSION], px, 0, pz);
-    w = sampleDoublePerlin(&bn->climate[NP_WEIRDNESS], px, 0, pz);
+    c = sdp(&bn->climate[NP_CONTINENTALNESS], px, 0, pz);
+    e = sdp(&bn->climate[NP_EROSION], px, 0, pz);
+    w = sdp(&bn->climate[NP_WEIRDNESS], px, 0, pz);
 
     if (!(sample_flags & SAMPLE_NO_DEPTH))
     {
@@ -1171,12 +1347,12 @@ int sampleBiomeNoise(const BiomeNoise *bn, int64_t *np, int x, int y, int z,
         };
         double off = getSpline(bn->sp, np_param) + 0.015F;
 
-        //double py = y + sampleDoublePerlin(&bn->shift, y, z, x) * 4.0;
+        //double py = y + sdp(&bn->shift, y, z, x) * 4.0;
         d = 1.0 - (y * 4) / 128.0 - 83.0/160.0 + off;
     }
 
-    t = sampleDoublePerlin(&bn->climate[NP_TEMPERATURE], px, 0, pz);
-    h = sampleDoublePerlin(&bn->climate[NP_HUMIDITY], px, 0, pz);
+    t = sdp(&bn->climate[NP_TEMPERATURE], px, 0, pz);
+    h = sdp(&bn->climate[NP_HUMIDITY], px, 0, pz);
 
     int64_t l_np[6];
     int64_t *p_np = np ? np : l_np;
@@ -1447,10 +1623,327 @@ uint64_t get_np_dist(const uint64_t np[6], const BiomeTree *bt, int idx)
     return ds;
 }
 
+/* SSA (sh): a lower bound of the distance to every leaf under a node, tighter than
+ * the node's own box. The trees hold each surface biome twice, at depth 0 and at
+ * depth 1, mixed in the same branches: a node's box spans depths 0 .. 1 and the
+ * depth, the largest term at the surface (y 0: about 0.5 from both), adds nothing
+ * to its distance — the search then opens most branches. Here each node keeps the
+ * bounding box of its leaves of each depth class (depth 0; depth 1; the others:
+ * caves, deep dark), its bound being the nearest of them. A branch is skipped when
+ * all its leaves are at least the current best distance away: it could not have
+ * changed the result (only a strictly nearer leaf replaces the best, and the best
+ * leaf's distance is the bound) — and never opened when its own box is that far,
+ * as get_resulting_node. The leaves themselves keep their exact box: same
+ * traversal order, same leaves, same strict comparisons as get_resulting_node /
+ * grn_bound. A distance stops being added once it reaches the bound it is
+ * compared with (a sum of squares only grows; such a value is only compared). */
+enum { TB_NC = 3, TB_NB = TB_NC + 1 };   /* box TB_NC: the node's own box */
+/* nkid (26.4): the children of a node up to its last real one (the padding after it is skipped) */
+typedef struct { const uint64_t *nodes; const int32_t *box; const uint8_t *mask; const uint8_t *nkid; int bounded; } TreeBoxes;
+static TreeBoxes g_tbox[16];
+static volatile int g_tbox_lock;
+
+static int tb_class(int32_t dlo, int32_t dhi)
+{   // (26.4) the game's tree, every maximum - 1 (Parameter.distance: v - max + 1
+    // above it): the depth points 0 and 1 are (0, -1) and (10000, 9999) there
+    if (dlo == 0 && (dhi == 0 || dhi == -1)) return 0;
+    if (dlo == 10000 && (dhi == 10000 || dhi == 9999)) return 1;
+    return 2;
+}
+
+/* (26.4) the padding of a node with fewer children than the tree's order: a
+   box (1e9, 1e9) far from every point, never opened (a leaf: byte 7 0xFE) */
+static inline int tb_dummy(const BiomeTree *bt, uint64_t node)
+{
+    return bt->param[2*(node & 0xFF)] >= 1000000000;
+}
+
+/* fills the class boxes of node idx (reached at depth) from its leaves; 0: the
+   tree is not as expected (a node met twice) */
+static int tb_fill(const BiomeTree *bt, int32_t *box, uint8_t *mask, uint8_t *nkid, uint8_t *seen, int idx, int depth)
+{
+    if (seen[idx])
+        return 0;
+    seen[idx] = 1;
+    int32_t *bx = box + (size_t)idx * TB_NB * 12;
+    {   // the node's own box, as get_np_dist reads it
+        uint64_t node = bt->nodes[idx];
+        for (int k = 0; k < 6; k++)
+        {
+            int pi = (node >> 8*k) & 0xFF;
+            bx[TB_NC*12 + 2*k + 0] = bt->param[2*pi + 0];
+            bx[TB_NC*12 + 2*k + 1] = bt->param[2*pi + 1];
+        }
+    }
+    if (bt->steps[depth] == 0 && tb_dummy(bt, bt->nodes[idx]))
+    {   // (26.4) a padding leaf: in no class
+        mask[idx] = 0;
+        return 1;
+    }
+    if (bt->steps[depth] == 0)
+    {   // a leaf: its own box, in its class
+        uint64_t node = bt->nodes[idx];
+        int32_t lo[6], hi[6];
+        for (int k = 0; k < 6; k++)
+        {
+            int pi = (node >> 8*k) & 0xFF;
+            lo[k] = bt->param[2*pi + 0];
+            hi[k] = bt->param[2*pi + 1];
+        }
+        int c = tb_class(lo[4], hi[4]);
+        for (int k = 0; k < 6; k++)
+        {
+            bx[c*12 + 2*k + 0] = lo[k];
+            bx[c*12 + 2*k + 1] = hi[k];
+        }
+        mask[idx] = (uint8_t)(1 << c);
+        return 1;
+    }
+    uint32_t step;
+    do
+    {
+        step = bt->steps[depth];
+        depth++;
+    }
+    while (idx+step >= bt->len);
+    uint64_t node = bt->nodes[idx];
+    uint32_t inner = node >> 48;
+    mask[idx] = 0;
+    nkid[idx] = 0;
+    for (uint32_t i = 0; i < bt->order; i++)
+    {
+        if (!tb_fill(bt, box, mask, nkid, seen, inner, depth))
+            return 0;
+        if (!tb_dummy(bt, bt->nodes[inner]))
+            nkid[idx] = (uint8_t)(i + 1);
+        const int32_t *cb = box + (size_t)inner * TB_NB * 12;
+        for (int c = 0; c < TB_NC; c++)
+        {
+            if (!((mask[inner] >> c) & 1))
+                continue;
+            if (!((mask[idx] >> c) & 1))
+            {
+                memcpy(bx + c*12, cb + c*12, 12 * sizeof(int32_t));
+                mask[idx] |= (uint8_t)(1 << c);
+                continue;
+            }
+            for (int k = 0; k < 6; k++)
+            {
+                if (cb[c*12 + 2*k + 0] < bx[c*12 + 2*k + 0]) bx[c*12 + 2*k + 0] = cb[c*12 + 2*k + 0];
+                if (cb[c*12 + 2*k + 1] > bx[c*12 + 2*k + 1]) bx[c*12 + 2*k + 1] = cb[c*12 + 2*k + 1];
+            }
+        }
+        inner += step;
+        if (inner >= bt->len)
+            break;
+    }
+    if (!mask[idx])
+        return tb_dummy(bt, node);  // (26.4) a padding node: no leaf under it
+    if ((mask[idx] & 3) == 3 && bx[TB_NC*12 + 8] <= 0 && bx[TB_NC*12 + 9] >= 9999)
+        mask[idx] |= 0x80;          // depths 0 and 1 under a box spanning both: the classes are worth reading
+    return 1;
+}
+
+static int tree_bounded(const BiomeTree *bt, int idx, int depth);
+
+static const TreeBoxes *tree_boxes(const BiomeTree *bt)
+{
+    int i;
+    for (i = 0; i < 16; i++)
+    {
+        const uint64_t *n = __atomic_load_n(&g_tbox[i].nodes, __ATOMIC_ACQUIRE);
+        if (!n)
+            break;
+        if (n == bt->nodes)
+            return g_tbox[i].box ? &g_tbox[i] : NULL;
+    }
+    while (__atomic_exchange_n(&g_tbox_lock, 1, __ATOMIC_ACQUIRE))
+        ;
+    const TreeBoxes *res = NULL;
+    for (i = 0; i < 16; i++)
+    {
+        const uint64_t *n = __atomic_load_n(&g_tbox[i].nodes, __ATOMIC_ACQUIRE);
+        if (!n || n == bt->nodes)
+            break;
+    }
+    if (i < 16 && g_tbox[i].nodes == bt->nodes)
+    {
+        res = g_tbox[i].box ? &g_tbox[i] : NULL;
+    }
+    else if (i < 16)
+    {
+        int32_t *box = (int32_t*) calloc((size_t)bt->len * TB_NB * 12, sizeof(int32_t));
+        uint8_t *mask = (uint8_t*) calloc(bt->len, 1);
+        uint8_t *nkid = (uint8_t*) calloc(bt->len, 1);
+        uint8_t *seen = (uint8_t*) calloc(bt->len, 1);
+        int ok = box && mask && nkid && seen && bt->order < 256 && tb_fill(bt, box, mask, nkid, seen, 0, 0);
+        free(seen);
+        if (!ok)
+        {   // not built: the plain searches (remembered, not retried)
+            free(box); free(mask); free(nkid);
+            box = NULL; mask = NULL; nkid = NULL;
+        }
+        g_tbox[i].box = box;
+        g_tbox[i].mask = mask;
+        g_tbox[i].nkid = nkid;
+        g_tbox[i].bounded = box ? tree_bounded(bt, 0, 0) : 0;
+        __atomic_store_n(&g_tbox[i].nodes, bt->nodes, __ATOMIC_RELEASE);
+        res = box ? &g_tbox[i] : NULL;
+    }
+    __atomic_store_n(&g_tbox_lock, 0, __ATOMIC_RELEASE);
+    return res;
+}
+
+/* get_np_dist on a box, or a value >= bound as soon as the sum reaches it */
+static inline uint64_t tb_dist_lt(const uint64_t np[6], const int32_t *b, uint64_t bound)
+{
+    uint64_t ds = 0, a, c, d;
+    for (int k = 0; k < 6; k++)
+    {
+        a = np[k] - (uint64_t)(int64_t)b[2*k + 1];
+        c = (uint64_t)(int64_t)b[2*k + 0] - np[k];
+        d = (int64_t)a > 0 ? a : (int64_t)c > 0 ? c : 0;
+        ds += d * d;
+        if (ds >= bound)
+            return ds;
+    }
+    return ds;
+}
+
+/* the distance to a node's own box (get_np_dist: a leaf's exact distance) or, when
+   larger, to the nearest of its class boxes; or a value >= bound. Never below the
+   node's own distance: only branches get_resulting_node opens are opened. */
+static inline uint64_t tb_node_lt(const uint64_t np[6], const TreeBoxes *tb, int idx, uint64_t bound)
+{
+    const int32_t *bx = tb->box + (size_t)idx * TB_NB * 12;
+    uint64_t own = tb_dist_lt(np, bx + TB_NC*12, bound);
+    uint32_t m = tb->mask[idx];
+    if (own >= bound || !(m & 0x80))
+        return own;
+    uint64_t best = bound;
+    int any = 0;
+    for (int c = 0; c < TB_NC; c++)
+    {
+        if (!((m >> c) & 1))
+            continue;
+        uint64_t d = tb_dist_lt(np, bx + c*12, best);
+        if (!any || d < best)
+            best = d;
+        any = 1;
+    }
+    return best > own ? best : own;
+}
+
+/* get_resulting_node on the decoded boxes */
+static int grn_tb(const uint64_t np[6], const BiomeTree *bt, const TreeBoxes *tb, int idx,
+    int alt, uint64_t ds, int depth)
+{
+    if (bt->steps[depth] == 0)
+        return idx;
+    uint32_t step;
+    do
+    {
+        step = bt->steps[depth];
+        depth++;
+    }
+    while (idx+step >= bt->len);
+
+    uint64_t node = bt->nodes[idx];
+    uint16_t inner = node >> 48;
+
+    int leaf = alt;
+    uint32_t i, n;
+
+    for (i = 0, n = tb->nkid[idx]; i < n; i++)
+    {
+        uint64_t ds_inner = tb_node_lt(np, tb, inner, ds);
+        if (ds_inner < ds)
+        {
+            int leaf2 = grn_tb(np, bt, tb, inner, leaf, ds, depth);
+            uint64_t ds_leaf2;
+            if (inner == leaf2)
+                ds_leaf2 = ds_inner;
+            else
+                ds_leaf2 = tb_node_lt(np, tb, leaf2, ds);
+            if (ds_leaf2 < ds)
+            {
+                ds = ds_leaf2;
+                leaf = leaf2;
+            }
+        }
+
+        inner += step;
+        if (inner >= bt->len)
+            break;
+    }
+
+    return leaf;
+}
+
+static int grn_bound_tb(const uint64_t np[6], const BiomeTree *bt, const TreeBoxes *tb, int idx,
+    uint64_t *pds, int depth);
+
+/* (26.4) a leaf near np: from the root, the child whose box is the nearest, down to a leaf */
+static int tb_greedy(const uint64_t np[6], const BiomeTree *bt, const TreeBoxes *tb)
+{
+    int idx = 0, depth = 0;
+    while (bt->steps[depth] != 0)
+    {
+        uint32_t step;
+        do
+        {
+            step = bt->steps[depth];
+            depth++;
+        }
+        while (idx+step >= bt->len);
+        uint32_t inner = bt->nodes[idx] >> 48;
+        int best = (int) inner;
+        uint64_t bd = (uint64_t)-1;
+        for (uint32_t i = 0, n = tb->nkid[idx]; i < n; i++)
+        {
+            uint64_t d = tb_node_lt(np, tb, inner, bd);
+            if (d < bd)
+            {
+                bd = d;
+                best = (int) inner;
+            }
+            inner += step;
+            if (inner >= bt->len)
+                break;
+        }
+        idx = best;
+    }
+    return idx;
+}
+
 static
 int get_resulting_node(const uint64_t np[6], const BiomeTree *bt, int idx,
     int alt, uint64_t ds, int depth)
 {
+    if (depth == 0 && idx == 0)
+    {   // SSA (sh): the whole search, on the decoded boxes
+        const TreeBoxes *tb = tree_boxes(bt);
+        if (tb && alt == 0 && ds == (uint64_t)-1 && tb->bounded)
+        {   // (26.4) the search without a candidate (climateToBiome without dat): a
+            // leaf near np first (this thread's last result, or the greedy descent),
+            // then the bounded search, which then gives the same leaf (the first one
+            // in traversal order among the nearest: see grn_bound) but opens far
+            // fewer branches (the game's trees, 19 children per node since 26.3)
+            static __thread const uint64_t *tl_nodes;
+            static __thread int tl_leaf;
+            int c = tl_nodes == bt->nodes ? tl_leaf : tb_greedy(np, bt, tb);
+            uint64_t b = get_np_dist(np, bt, c) + 1;
+            int r = grn_bound_tb(np, bt, tb, 0, &b, 0);
+            if (r >= 0)
+            {
+                tl_nodes = bt->nodes;
+                tl_leaf = r;
+                return r;
+            }
+        }
+        if (tb)
+            return grn_tb(np, bt, tb, idx, alt, ds, depth);
+    }
     if (bt->steps[depth] == 0)
         return idx;
     uint32_t step;
@@ -1497,8 +1990,15 @@ int get_resulting_node(const uint64_t np[6], const BiomeTree *bt, int idx,
 static const BiomeTree *ssa_btree(int mc);
 
 /* decoded leaf boxes of a tree, built once per table */
-typedef struct { int n; int32_t (*lo)[6], (*hi)[6]; uint8_t *id; int32_t *slo[6], *shi[6]; } LeafBoxes;
+typedef struct { int n; int32_t (*lo)[6], (*hi)[6]; uint8_t *id; int32_t *slo[6], *shi[6];
+    int *order[6], *rank[6]; } LeafBoxes;    // (23/12) the leaves by lo[k], and the place of each
 static const LeafBoxes *g_leafbox[64];
+
+static int cmp_i64(const void *a, const void *b)
+{
+    int64_t x = *(const int64_t*)a, y = *(const int64_t*)b;
+    return (x > y) - (x < y);
+}
 
 static const LeafBoxes *leaf_boxes(int mc, const BiomeTree *bt)
 {   // called with g_bli_lock held
@@ -1530,44 +2030,47 @@ static const LeafBoxes *leaf_boxes(int mc, const BiomeTree *bt)
             lb->slo[k][i] = lb->lo[i][k];
             lb->shi[k][i] = lb->hi[i][k];
         }
+        lb->order[k] = (int*) malloc((lb->n + 1) * sizeof(int));
+        lb->rank[k] = (int*) malloc((lb->n + 1) * sizeof(int));
+        int64_t *key = (int64_t*) malloc((lb->n + 1) * sizeof(int64_t));
+        for (int i = 0; i < lb->n; i++)
+            key[i] = (int64_t) lb->slo[k][i] * (1LL << 32) + i;
+        qsort(key, lb->n, sizeof(*key), cmp_i64);
+        for (int p = 0; p < lb->n; p++)
+        {
+            const int i = (int)(key[p] & 0x7fffffff);
+            lb->order[k][p] = i;
+            lb->rank[k][i] = p;
+        }
+        free(key);
     }
     g_leafbox[mc] = lb;
     return lb;
 }
 
-static int cmp_iv(const void *a, const void *b)
+/* does the union of the intervals [lo, hi] (n of them, in increasing lo) whose threshold is not beyond T cover [A, B]?
+ * (thresholds: s * t <= s * T) */
+typedef struct { int32_t lo, hi, t; } CovEnt;
+static int covers(const CovEnt *e, int n, int32_t A, int32_t B, int s, int32_t T)
 {
-    int32_t x = ((const int32_t*)a)[0], y = ((const int32_t*)b)[0];
-    return (x > y) - (x < y);
-}
-
-/* does the union of the n intervals cover [A, B] ? (sorts tmp) */
-static int covers(const int32_t (*iv)[2], int n, int32_t A, int32_t B, int32_t (*tmp)[2])
-{
-    if (n <= 0)
+    if (A > B)
+    {   // (26.4) a point of the game's tree, (v, v - 1): at a distance v - B from
+        // the values above B, A - v below A; an interval is at least as near
+        // for every value iff it contains that one (lo <= A, hi >= B)
+        for (int q = 0; q < n; q++)
+            if (e[q].lo <= A && e[q].hi >= B && s * e[q].t <= s * T)
+                return 1;
         return 0;
-    memcpy(tmp, iv, (size_t)n * sizeof(*tmp));
-    qsort(tmp, n, sizeof(*tmp), cmp_iv);
-    int64_t reach = (int64_t)A - 1;
+    }
+    int32_t reach = A - 1;
     for (int q = 0; q < n && reach < B; q++)
     {
-        if (tmp[q][0] > reach + 1)
+        if (e[q].lo > reach + 1)
             break;
-        if (tmp[q][1] > reach)
-            reach = tmp[q][1];
+        if (e[q].hi > reach && s * e[q].t <= s * T)
+            reach = e[q].hi;
     }
     return reach >= B;
-}
-
-typedef struct { int64_t t; int j; } ThrEnt;
-static int cmp_thr_up(const void *a, const void *b)
-{
-    int64_t x = ((const ThrEnt*)a)->t, y = ((const ThrEnt*)b)->t;
-    return (x > y) - (x < y);
-}
-static int cmp_thr_dn(const void *a, const void *b)
-{
-    return cmp_thr_up(b, a);
 }
 
 /* Allowed interval of every parameter for each leaf of 'biome'.
@@ -1578,16 +2081,24 @@ static int cmp_thr_dn(const void *a, const void *b)
  * replaced by a family of leaves whose m-intervals together cover i's (for
  * any value of m one of them is at least as close). i is then never the
  * nearest leaf: v is outside i's allowed interval for k. */
+static __attribute__((noinline)) void miss_bits(uint8_t *restrict mb, const int32_t *restrict sl, const int32_t *restrict sh,
+    int n, int32_t a, int32_t b, int bit)
+{   // vectorizes
+    for (int j = 0; j < n; j++)
+        mb[j] |= (uint8_t)(((sl[j] > a) | (sh[j] < b)) ? bit : 0);
+}
+
 static int leaf_limits(const LeafBoxes *lb, int biome, int (*out)[12], int max)
-{
+{   /* (23/12) without sorting: the leaves are sorted once per table (LeafBoxes.rank), the nearest threshold that
+     * covers is found by halving its value: 3 times faster, the same limits */
     int n = 0;
+    const int nw = (lb->n + 63) / 64;
     int cap = 256;
     int *cand = (int*) malloc(cap * sizeof(int));
-    uint8_t *cmiss = (uint8_t*) malloc(cap);
-    ThrEnt *te = (ThrEnt*) malloc(cap * sizeof(ThrEnt));
-    int32_t (*tmpiv)[2] = (int32_t (*)[2]) malloc(cap * sizeof(*tmpiv));
-    int32_t (*iv)[2] = (int32_t (*)[2]) malloc(cap * sizeof(*iv));
     uint8_t *mbits = (uint8_t*) malloc(lb->n + 8);
+    uint64_t *bits = (uint64_t*) malloc((nw + 1) * sizeof(uint64_t));
+    CovEnt *te = (CovEnt*) malloc(cap * sizeof(CovEnt));
+    int (*ord)[6] = (int (*)[6]) malloc(cap * sizeof(*ord));       // ord[0 .. no[m] - 1][m]: those of use, by lo[m]
     for (int i = 0; i < lb->n; i++)
     {
         if (lb->id[i] != biome)
@@ -1600,105 +2111,106 @@ static int leaf_limits(const LeafBoxes *lb, int biome, int (*out)[12], int max)
         const int32_t *lo = lb->lo[i], *hi = lb->hi[i];
         // leaves that contain i in at least 4 of the 6 parameters
         // (miss bit q: j's interval does not contain i's in parameter q)
-        for (int j = 0; j < lb->n; j++)
-            mbits[j] = 0;
+        memset(mbits, 0, lb->n);
         for (int q = 0; q < 6; q++)
-        {
-            const int32_t *sl = lb->slo[q], *sh = lb->shi[q];
-            int32_t a = lo[q], b = hi[q];
-            uint8_t bit = 1 << q;
-            for (int j = 0; j < lb->n; j++)     // vectorizes
-                mbits[j] |= (sl[j] > a || sh[j] < b) ? bit : 0;
-        }
-        int nc = 0;
+            miss_bits(mbits, lb->slo[q], lb->shi[q], lb->n, lo[q], hi[q], 1 << q);
+        int nc = 0, no[6];
         for (int j = 0; j < lb->n; j++)
         {
-            int miss = mbits[j];
-            if (j == i || __builtin_popcount(miss) > 2)
+            const uint8_t x = mbits[j], y = x & (x - 1);
+            if ((y & (y - 1)) || j == i)        // more than two
                 continue;
             if (nc == cap)
             {
                 cap *= 2;
                 cand = (int*) realloc(cand, cap * sizeof(int));
-                cmiss = (uint8_t*) realloc(cmiss, cap);
-                te = (ThrEnt*) realloc(te, cap * sizeof(ThrEnt));
-                tmpiv = (int32_t (*)[2]) realloc(tmpiv, cap * sizeof(*tmpiv));
-                iv = (int32_t (*)[2]) realloc(iv, cap * sizeof(*iv));
+                te = (CovEnt*) realloc(te, cap * sizeof(CovEnt));
+                ord = (int (*)[6]) realloc(ord, cap * sizeof(*ord));
             }
-            cand[nc] = j;
-            cmiss[nc] = miss;
-            nc++;
+            cand[nc++] = j;
+        }
+        for (int m = 0; m < 6; m++)
+        {
+            memset(bits, 0, nw * sizeof(uint64_t));
+            for (int c = 0; c < nc; c++)
+            {
+                const int r = lb->rank[m][cand[c]];
+                bits[r >> 6] |= 1ULL << (r & 63);
+            }
+            int p = 0;
+            for (int w = 0; w < nw; w++)
+                for (uint64_t b = bits[w]; b; b &= b - 1)
+                {
+                    const int j = lb->order[m][w * 64 + __builtin_ctzll(b)];
+                    const int x = mbits[j] & ~(1 << m);
+                    if (!(x & (x - 1)))         // contains i in all but m and one more at most: of use with m
+                        ord[p++][m] = j;
+                }
+            no[m] = p;
         }
         for (int k = 0; k < 6; k++)
         {
-            int64_t L = INT32_MIN, H = INT32_MAX;
+            int32_t L = INT32_MIN, H = INT32_MAX;
             for (int m = 0; m < 6; m++)
             {
                 if (m == k)
                     continue;
-                int allow = (1 << k) | (1 << m);
+                const int deny = ~((1 << k) | (1 << m)) & 63;
                 for (int side = 0; side < 2; side++)
                 {
                     // members of the family and the value from which each
                     // one is strictly closer in k (above: v >= t, below: v <= t)
                     int nf = 0;
-                    for (int c = 0; c < nc; c++)
+                    int32_t tmin = INT32_MAX, tmax = INT32_MIN;
+                    for (int c = 0; c < no[m]; c++)
                     {
-                        if (cmiss[c] & ~allow)
+                        const int j = ord[c][m];
+                        if (mbits[j] & deny)
                             continue;
-                        int j = cand[c];
-                        int32_t jlo = lb->lo[j][k], jhi = lb->hi[j][k];
-                        int64_t t;
+                        int32_t jlo = lb->lo[j][k], jhi = lb->hi[j][k], t;
                         if (side == 0)
                         {
                             if (jhi <= hi[k]) continue;
-                            t = jlo <= hi[k] ? (int64_t)hi[k] + 1
-                              : (((int64_t)jlo + hi[k]) >> 1) + 1;
+                            t = jlo <= hi[k] ? hi[k] + 1 : ((jlo + hi[k]) >> 1) + 1;
                             if (t > H) continue;        // cannot improve
                         }
                         else
                         {
                             if (jlo >= lo[k]) continue;
-                            int64_t sum = (int64_t)jhi + lo[k];
-                            t = jhi >= lo[k] ? (int64_t)lo[k] - 1
-                              : ((sum >> 1) + (sum & 1)) - 1;
+                            int32_t sum = jhi + lo[k];
+                            t = jhi >= lo[k] ? lo[k] - 1 : ((sum >> 1) + (sum & 1)) - 1;
                             if (t < L) continue;
                         }
-                        te[nf].t = t;
-                        te[nf].j = j;
+                        if (t < tmin) tmin = t;
+                        if (t > tmax) tmax = t;
+                        te[nf].lo = lb->lo[j][m]; te[nf].hi = lb->hi[j][m]; te[nf].t = t;
                         nf++;
                     }
                     if (nf == 0)
                         continue;
-                    qsort(te, nf, sizeof(*te), side == 0 ? cmp_thr_up : cmp_thr_dn);
-                    for (int x = 0; x < nf; x++)
-                    {
-                        iv[x][0] = lb->lo[te[x].j][m];
-                        iv[x][1] = lb->hi[te[x].j][m];
-                    }
-                    if (!covers((const int32_t (*)[2]) iv, nf, lo[m], hi[m], tmpiv))
+                    const int s = side == 0 ? 1 : -1;
+                    int32_t near_ = side == 0 ? tmin : tmax, far_ = side == 0 ? tmax : tmin;
+                    if (!covers(te, nf, lo[m], hi[m], s, far_))
                         continue;
-                    // smallest prefix (nearest thresholds) that covers
-                    int lo_n = 1, hi_n = nf;
-                    while (lo_n < hi_n)
+                    // the nearest threshold whose members cover
+                    while (near_ != far_)
                     {
-                        int mid = (lo_n + hi_n) / 2;
-                        if (covers((const int32_t (*)[2]) iv, mid, lo[m], hi[m], tmpiv))
-                            hi_n = mid;
+                        const int32_t mid = side == 0 ? near_ + (far_ - near_) / 2 : near_ - (near_ - far_) / 2;
+                        if (covers(te, nf, lo[m], hi[m], s, mid))
+                            far_ = mid;
                         else
-                            lo_n = mid + 1;
+                            near_ = mid + s;
                     }
-                    int64_t t = te[lo_n - 1].t;
-                    if (side == 0) { if (t - 1 < H) H = t - 1; }
-                    else           { if (t + 1 > L) L = t + 1; }
+                    if (side == 0) { if (far_ - 1 < H) H = far_ - 1; }
+                    else           { if (far_ + 1 > L) L = far_ + 1; }
                 }
             }
-            out[n][2*k+0] = (int) L;
-            out[n][2*k+1] = (int) H;
+            out[n][2*k+0] = L;
+            out[n][2*k+1] = H;
         }
         n++;
     }
-    free(cand); free(cmiss); free(te); free(tmpiv); free(iv); free(mbits);
+    free(cand); free(te); free(ord); free(bits); free(mbits);
     return n;
 }
 
@@ -1735,13 +2247,71 @@ int getBiomeLeafBoxes(int mc, int biome, int (*out)[12], int max)
         if (lb->id[i] != biome)
             continue;
         for (int k = 0; k < 6; k++)
-        {
+        {   // (26.4) the game's maxima (the tree holds them - 1)
             out[n][2*k] = lb->lo[i][k];
-            out[n][2*k+1] = lb->hi[i][k];
+            out[n][2*k+1] = lb->hi[i][k] + (mc >= MC_26_4);
         }
         n++;
     }
     return n;
+}
+
+/* SSA (bio): the biomes the climate tree of 'mc' can give (its leaves), as
+ * bit masks of the ids 0..63 (*b) and 128..191 (*m). Returns 0 when unknown
+ * (no tree, or an id outside those ranges). */
+int ssaTreeBiomes(int mc, uint64_t *b, uint64_t *m)
+{
+    const BiomeTree *bt = ssa_btree(mc);
+    *b = *m = 0;
+    if (!bt || mc < 0 || mc >= 64)
+        return 0;
+    while (__atomic_exchange_n(&g_bli_lock, 1, __ATOMIC_ACQUIRE))
+        ;
+    const LeafBoxes *lb = leaf_boxes(mc, bt);
+    __atomic_store_n(&g_bli_lock, 0, __ATOMIC_RELEASE);
+    for (int i = 0; i < lb->n; i++)
+    {
+        int id = lb->id[i];
+        if (id < 64) *b |= 1ULL << id;
+        else if (id >= 128 && id < 192) *m |= 1ULL << (id - 128);
+        else return 0;
+    }
+    return 1;
+}
+
+const BiomeLeafInfo *getBiomeLeafInfo(int mc, int biome);
+
+/* SSA (26.4) see biomenoise.h. getBiomeCenters skipped the biomes without an
+ * entry in the getBiomeParaLimits tables (sulfur_caves, dappled_forest): none
+ * was ever found. The hull is exact: outside it no leaf of the biome can be the
+ * nearest (getBiomeLeafLimits). */
+const int *ssaTreeParaLimits(int mc, int biome)
+{
+    static int *g_tpl[64][256];
+    if (mc < MC_1_18 || mc >= 64 || biome < 0 || biome >= 256 || !isOverworld(mc, biome))
+        return NULL;
+    int *p = __atomic_load_n(&g_tpl[mc][biome], __ATOMIC_ACQUIRE);
+    if (p)
+        return p + 1;
+    uint64_t b, m;
+    if (!ssaTreeBiomes(mc, &b, &m))
+        return NULL;
+    if (!(biome < 64 ? (b >> biome) & 1 : biome >= 128 && biome < 192 && ((m >> (biome - 128)) & 1)))
+        return NULL;
+    const BiomeLeafInfo *bi = getBiomeLeafInfo(mc, biome);
+    int *a = (int*) malloc(13 * sizeof(int));
+    if (!a)
+        return NULL;
+    a[0] = biome;
+    for (int k = 0; k < 12; k++)
+        a[1 + k] = bi ? bi->hull[k] : ((k & 1) ? INT_MAX : INT_MIN);
+    int *exp = NULL;
+    if (!__atomic_compare_exchange_n(&g_tpl[mc][biome], &exp, a, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+    {
+        free(a);
+        a = exp;
+    }
+    return a + 1;
 }
 
 /* per-biome reduced leaf data, computed once and shared by all threads */
@@ -1793,6 +2363,13 @@ static int tree_bounded(const BiomeTree *bt, int idx, int depth)
     for (uint32_t i = 0; i < bt->order; i++)
     {
         uint64_t c = bt->nodes[inner];
+        if (tb_dummy(bt, c))
+        {   // (26.4) padding: never opened
+            inner += step;
+            if (inner >= bt->len)
+                break;
+            continue;
+        }
         if (idx != 0)
         {
             for (int k = 0; k < 6; k++)
@@ -1935,8 +2512,116 @@ static inline uint32_t hull_keep(const BiomePrune *bp, uint32_t alive, int k, in
 /* SSA (p92): see biomenoise.h. Same arithmetic as sampleBiomeNoise(), with the
  * climate parameters computed cheapest first and checked after each one. */
 #define SDP(dpn, x, y, z) (scat ? sampleDoublePerlinScattered(dpn, x, y, z) : sampleDoublePerlin(dpn, x, y, z))
-int sampleBiomeNoisePruned(const BiomeNoise *bn, int x, int y, int z,
-    uint64_t *dat, uint32_t sample_flags, const BiomePrune *bp, uint32_t alive)
+#define NEED(k) do { if (need) need(ctx, (k)); } while (0)
+
+/* SSA (bio): bound of |samplePerlin| (improved noise: sup ≈ 1.0363; measured
+ * 1.0357 on 40 M hill-climbed points), with a margin */
+#define PERLIN_ABS_MAX 1.08
+
+static void perlin_ia(const PerlinNoise *noise, double x0, double x1, double y0, double y1,
+    double z0, double z1, double *lo, double *hi);
+
+/* SSA (bio): the sum of the octave amplitudes of a climate noise (A + B), from
+ * its definition: octaves not built yet (built on demand) have no amplitude set */
+static double dp_amp_sum(const DoublePerlinNoise *dp, int k)
+{
+    static double cache[NP_MAX];
+    (void)dp;
+    if (cache[k] == 0)
+    {
+        static const double a_t[] = {1.5, 0, 1, 0, 0, 0}, a_h[] = {1, 1, 0, 0, 0, 0};
+        static const double a_c[] = {1, 1, 2, 2, 2, 1, 1, 1, 1}, a_e[] = {1, 1, 0, 1, 1};
+        static const double a_s[] = {1, 1, 1, 0}, a_w[] = {1, 2, 1, 0, 0, 0};
+        const double *a; int len;
+        switch (k) {
+        case NP_TEMPERATURE: a = a_t; len = 6; break;
+        case NP_HUMIDITY: a = a_h; len = 6; break;
+        case NP_CONTINENTALNESS: a = a_c; len = 9; break;
+        case NP_EROSION: a = a_e; len = 5; break;
+        case NP_SHIFT: a = a_s; len = 4; break;
+        default: a = a_w; len = 6; break;
+        }
+        static const double persist_ini[] = { 0, 1, 2./3, 4./7, 8./15, 16./31, 32./63, 64./127, 128./255, 256./511 };
+        double persist = persist_ini[len], s = 0;
+        for (int i = 0; i < len; i++, persist *= 0.5)
+            s += a[i] * persist;
+        cache[k] = 2 * s * (1 + 1e-12);     // octA + octB (same amplitudes), rounded up
+    }
+    return cache[k];
+}
+
+/* SSA (bio): sampleDoublePerlin(dp, x, 0, z) for the climate k of a pruned
+ * sample, octave pair by octave pair (largest first): as soon as the partial
+ * sum ± the most the other octaves can add (PERLIN_ABS_MAX × their amplitudes)
+ * misses the hull of every alive candidate in k, returns 0 (the cell is
+ * rejected, the remaining octaves are never sampled). Else 1 and *out = the
+ * value, summed in sampleDoublePerlin's own order (bit-identical). */
+static inline int sdp_prog(const DoublePerlinNoise *dp, double x, double z, int scat,
+    const BiomePrune *bp, uint32_t alive, int k, double *out,
+    void (*need)(void *, int), void *ctx)
+{
+    const double f = 337.0 / 331.0;
+    if (need) need(ctx, k | (1 << 4));      // the noise and its first octave pair
+    const OctaveNoise *oa = &dp->octA, *ob = &dp->octB;
+    int na = oa->octcnt, nb = ob->octcnt, n = na > nb ? na : nb;
+    double pa[16], pb[16];
+    double rem = dp_amp_sum(dp, k);
+    double s = 0;
+    const double xb = x * f, zb = z * f;
+    // the span of the alive candidates' hulls in k, as bounds on the octave sum s
+    // (a partial sum ± r entirely outside it: no candidate; inside a gap between
+    // hulls is left to the exact check after the full sum)
+    int hl = INT_MAX, hh = INT_MIN;
+    for (uint32_t a = alive; a; a &= a - 1)
+    {
+        const int *h = bp->b[__builtin_ctz(a)]->hull;
+        if (h[2*k] < hl) hl = h[2*k];
+        if (h[2*k+1] > hh) hh = h[2*k+1];
+    }
+    const double A = dp->amplitude * 10000.0;
+    const double sl = ((double)hl - 3) / A - 1e-9, sh = ((double)hh + 3) / A + 1e-9;
+    const int chk = n > 1 && (sl > -rem * PERLIN_ABS_MAX || sh < rem * PERLIN_ABS_MAX);
+    for (int i = 0; i < n; i++)
+    {
+        if (need && i) need(ctx, k | ((i + 1) << 4));   // octave pair i built on demand
+        if (i < na)
+        {
+            const PerlinNoise *p = oa->octaves + i;
+            double lf = p->lacunarity;
+            double ax = maintainPrecision(x * lf), ay = maintainPrecision(0 * lf), az = maintainPrecision(z * lf);
+            pa[i] = scat ? samplePerlinScattered(p, ax, ay, az) : samplePerlin(p, ax, ay, az, 0, 0);
+            s += p->amplitude * pa[i];
+            rem -= p->amplitude;
+        }
+        if (i < nb)
+        {
+            const PerlinNoise *p = ob->octaves + i;
+            double lf = p->lacunarity;
+            double ax = maintainPrecision(xb * lf), ay = maintainPrecision(0 * f * lf), az = maintainPrecision(zb * lf);
+            pb[i] = scat ? samplePerlinScattered(p, ax, ay, az) : samplePerlin(p, ax, ay, az, 0, 0);
+            s += p->amplitude * pb[i];
+            rem -= p->amplitude;
+        }
+        if (chk && i + 1 < n)
+        {
+            double r = (rem > 0 ? rem : 0) * PERLIN_ABS_MAX;
+            if (s + r < sl || s - r > sh)
+                return 0;
+        }
+    }
+    double va = 0, vb = 0;
+    for (int i = 0; i < na; i++) va += oa->octaves[i].amplitude * pa[i];
+    for (int i = 0; i < nb; i++) vb += ob->octaves[i].amplitude * pb[i];
+    double v = 0;
+    v += va;
+    v += vb;
+    *out = v * dp->amplitude;
+    return 1;
+}
+static inline __attribute__((always_inline))
+int pruned_impl(const BiomeNoise *bn, int x, int y, int z,
+    uint64_t *dat, uint32_t sample_flags, const BiomePrune *bp, uint32_t alive,
+    void (*need)(void *, int), void *ctx)
 {
     float t = 0, h = 0, c = 0, e = 0, d = 0, w = 0;
     int64_t p_np[6];
@@ -1946,6 +2631,7 @@ int sampleBiomeNoisePruned(const BiomeNoise *bn, int x, int y, int z,
     int i, j, th = 0;
     if (!(sample_flags & SAMPLE_NO_SHIFT))
     {
+        NEED(NP_SHIFT);
         px += SDP(&bn->climate[NP_SHIFT], x, 0, z) * 4.0;
         pz += SDP(&bn->climate[NP_SHIFT], z, x, 0) * 4.0;
     }
@@ -1953,26 +2639,29 @@ int sampleBiomeNoisePruned(const BiomeNoise *bn, int x, int y, int z,
     for (int q = 0; q < 5; q++)
     {
         int k = bp->order[q];
+        double vk;                                // (k: the climate index = p_np index)
+        if (!sdp_prog(&bn->climate[k], px, pz, scat, bp, alive, k, &vk, need, ctx))
+            return -2;                            // (bio) no candidate can be there
         switch (k)
         {
         case 0:
-            t = SDP(&bn->climate[NP_TEMPERATURE], px, 0, pz);
+            t = vk;
             p_np[0] = (int64_t)(10000.0F*t);
             break;
         case 1:
-            h = SDP(&bn->climate[NP_HUMIDITY], px, 0, pz);
+            h = vk;
             p_np[1] = (int64_t)(10000.0F*h);
             break;
         case 2:
-            c = SDP(&bn->climate[NP_CONTINENTALNESS], px, 0, pz);
+            c = vk;
             p_np[2] = (int64_t)(10000.0F*c);
             break;
         case 3:
-            e = SDP(&bn->climate[NP_EROSION], px, 0, pz);
+            e = vk;
             p_np[3] = (int64_t)(10000.0F*e);
             break;
         default:
-            w = SDP(&bn->climate[NP_WEIRDNESS], px, 0, pz);
+            w = vk;
             p_np[5] = (int64_t)(10000.0F*w);
             break;
         }
@@ -2027,7 +2716,430 @@ int sampleBiomeNoisePruned(const BiomeNoise *bn, int x, int y, int z,
 
     return climateToBiome(bn->mc, (const uint64_t*)p_np, dat);
 }
+
+/* ── SSA (bio): exact bounds of the climate noises over a box ───────────────
+ * perlin_ia: the range of samplePerlin over a box of its own coordinates
+ * (interval arithmetic on the same formula: corner dot products are linear,
+ * the fade is increasing, lerp((1-t)a + tb) is extreme at an end of t), cell
+ * by lattice cell (up to 16 cells, else ±PERLIN_ABS_MAX). Then the DoublePerlin
+ * sum over its octaves. Every value sampleDoublePerlin gives in the box is in
+ * [lo, hi] (with a small margin for the rounding). */
+static const double ia_gx[16] = { 1,-1, 1,-1, 1,-1, 1,-1, 0, 0, 0, 0, 1, 0,-1, 0 };
+static const double ia_gy[16] = { 1, 1,-1,-1, 0, 0, 0, 0, 1,-1, 1,-1, 1,-1, 1,-1 };
+static const double ia_gz[16] = { 0, 0, 0, 0, 1, 1,-1,-1, 1, 1,-1,-1, 0, 1, 0,-1 };
+
+static inline double ia_fade(double d) { return d*d*d * (d * (d*6.0-15.0) + 10.0); }
+static inline void ia_dot(uint8_t g, double a0, double a1, double b0, double b1,
+    double c0, double c1, double *lo, double *hi)
+{
+    g &= 0xf;
+    double gx = ia_gx[g], gy = ia_gy[g], gz = ia_gz[g];
+    double l = 0, h = 0;
+    if (gx > 0) { l += a0; h += a1; } else if (gx < 0) { l -= a1; h -= a0; }
+    if (gy > 0) { l += b0; h += b1; } else if (gy < 0) { l -= b1; h -= b0; }
+    if (gz > 0) { l += c0; h += c1; } else if (gz < 0) { l -= c1; h -= c0; }
+    *lo = l; *hi = h;
+}
+static inline void ia_lerp(double t0, double t1, double al, double ah, double bl, double bh,
+    double *lo, double *hi)
+{
+    double l0 = (1-t0)*al + t0*bl, l1 = (1-t1)*al + t1*bl;
+    double h0 = (1-t0)*ah + t0*bh, h1 = (1-t1)*ah + t1*bh;
+    *lo = l0 < l1 ? l0 : l1;
+    *hi = h0 > h1 ? h0 : h1;
+}
+
+/* one lattice cell (h1, h2, h3), local coordinates in [u0,u1]×[v0,v1]×[w0,w1] ⊂ [0,1]³ */
+static void perlin_cell_ia(const PerlinNoise *noise, uint8_t h1, uint8_t h2, uint8_t h3,
+    double u0, double u1, double v0, double v1, double w0, double w1, double *lo, double *hi)
+{
+    const uint8_t *idx = noise->d;
+    typedef struct vec2 { uint8_t a, b; } vec2;
+    vec2 q1 = { idx[h1], idx[h1+1] };
+    q1.a += h2; q1.b += h2;
+    vec2 q2 = { idx[q1.a], idx[q1.a+1] };
+    vec2 q3 = { idx[q1.b], idx[q1.b+1] };
+    q2.a += h3; q2.b += h3; q3.a += h3; q3.b += h3;
+    vec2 q4 = { idx[q2.a], idx[q2.a+1] };
+    vec2 q5 = { idx[q2.b], idx[q2.b+1] };
+    vec2 q6 = { idx[q3.a], idx[q3.a+1] };
+    vec2 q7 = { idx[q3.b], idx[q3.b+1] };
+    double L[8][2];
+    ia_dot(q4.a, u0,   u1,   v0,   v1,   w0,   w1,   &L[0][0], &L[0][1]);   // l1
+    ia_dot(q6.a, u0-1, u1-1, v0,   v1,   w0,   w1,   &L[1][0], &L[1][1]);   // l2
+    ia_dot(q5.a, u0,   u1,   v0-1, v1-1, w0,   w1,   &L[2][0], &L[2][1]);   // l3
+    ia_dot(q7.a, u0-1, u1-1, v0-1, v1-1, w0,   w1,   &L[3][0], &L[3][1]);   // l4
+    ia_dot(q4.b, u0,   u1,   v0,   v1,   w0-1, w1-1, &L[4][0], &L[4][1]);   // l5
+    ia_dot(q6.b, u0-1, u1-1, v0,   v1,   w0-1, w1-1, &L[5][0], &L[5][1]);   // l6
+    ia_dot(q5.b, u0,   u1,   v0-1, v1-1, w0-1, w1-1, &L[6][0], &L[6][1]);   // l7
+    ia_dot(q7.b, u0-1, u1-1, v0-1, v1-1, w0-1, w1-1, &L[7][0], &L[7][1]);   // l8
+    double t10 = ia_fade(u0), t11 = ia_fade(u1);
+    double t20 = ia_fade(v0), t21 = ia_fade(v1);
+    double t30 = ia_fade(w0), t31 = ia_fade(w1);
+    double a0, a1, b0, b1, c0, c1, d0, d1;
+    ia_lerp(t10, t11, L[0][0], L[0][1], L[1][0], L[1][1], &a0, &a1);   // l1
+    ia_lerp(t10, t11, L[2][0], L[2][1], L[3][0], L[3][1], &b0, &b1);   // l3
+    ia_lerp(t10, t11, L[4][0], L[4][1], L[5][0], L[5][1], &c0, &c1);   // l5
+    ia_lerp(t10, t11, L[6][0], L[6][1], L[7][0], L[7][1], &d0, &d1);   // l7
+    double e0, e1, f0, f1;
+    ia_lerp(t20, t21, a0, a1, b0, b1, &e0, &e1);
+    ia_lerp(t20, t21, c0, c1, d0, d1, &f0, &f1);
+    ia_lerp(t30, t31, e0, e1, f0, f1, lo, hi);
+}
+
+/* range of samplePerlin(noise, x, y, z, 0, 0) for x∈[x0,x1], y∈[y0,y1], z∈[z0,z1] */
+static void perlin_ia(const PerlinNoise *noise, double x0, double x1, double y0, double y1,
+    double z0, double z1, double *lo, double *hi)
+{
+    double X0 = x0 + noise->a, X1 = x1 + noise->a;
+    double Z0 = z0 + noise->c, Z1 = z1 + noise->c;
+    double Y0, Y1;
+    if (y0 == 0.0 && y1 == 0.0) { Y0 = Y1 = noise->b; }  // samplePerlin's own y = 0 path
+    else { Y0 = y0 + noise->b; Y1 = y1 + noise->b; }
+    double ix0 = floor(X0), ix1 = floor(X1), iy0 = floor(Y0), iy1 = floor(Y1);
+    double iz0 = floor(Z0), iz1 = floor(Z1);
+    double ncell = (ix1 - ix0 + 1) * (iy1 - iy0 + 1) * (iz1 - iz0 + 1);
+#ifndef IA_MAXCELL
+#define IA_MAXCELL 2
+#endif
+    if (ncell > IA_MAXCELL)
+    {
+        *lo = -PERLIN_ABS_MAX; *hi = PERLIN_ABS_MAX;
+        return;
+    }
+    double l = INFINITY, h = -INFINITY;
+    for (double ix = ix0; ix <= ix1; ix++)
+    for (double iy = iy0; iy <= iy1; iy++)
+    for (double iz = iz0; iz <= iz1; iz++)
+    {
+        double u0 = (X0 > ix ? X0 : ix) - ix, u1 = (X1 < ix+1 ? X1 : ix+1) - ix;
+        double v0 = (Y0 > iy ? Y0 : iy) - iy, v1 = (Y1 < iy+1 ? Y1 : iy+1) - iy;
+        double w0 = (Z0 > iz ? Z0 : iz) - iz, w1 = (Z1 < iz+1 ? Z1 : iz+1) - iz;
+        if (y0 == 0.0 && y1 == 0.0) v0 = v1 = noise->d2;
+        double cl, ch;
+        perlin_cell_ia(noise, (uint8_t)(int)ix, (uint8_t)(int)iy, (uint8_t)(int)iz,
+            u0, u1, v0, v1, w0, w1, &cl, &ch);
+        if (cl < l) l = cl;
+        if (ch > h) h = ch;
+    }
+    if (l < -PERLIN_ABS_MAX) l = -PERLIN_ABS_MAX;
+    if (h > PERLIN_ABS_MAX) h = PERLIN_ABS_MAX;
+    *lo = l; *hi = h;
+}
+
+static void octave_ia(const OctaveNoise *on, double x0, double x1, double y0, double y1,
+    double z0, double z1, double *lo, double *hi)
+{
+    double l = 0, h = 0;
+    for (int i = 0; i < on->octcnt; i++)
+    {
+        const PerlinNoise *p = on->octaves + i;
+        double lf = p->lacunarity, pl, ph;
+        perlin_ia(p, maintainPrecision(x0 * lf), maintainPrecision(x1 * lf),
+            maintainPrecision(y0 * lf), maintainPrecision(y1 * lf),
+            maintainPrecision(z0 * lf), maintainPrecision(z1 * lf), &pl, &ph);
+        l += p->amplitude * pl;
+        h += p->amplitude * ph;
+    }
+    *lo = l; *hi = h;
+}
+
+void ssaDoublePerlinBound(const DoublePerlinNoise *dp, double x0, double x1,
+    double y0, double y1, double z0, double z1, double *lo, double *hi)
+{
+    const double f = 337.0 / 331.0;
+    double al, ah, bl, bh;
+    octave_ia(&dp->octA, x0, x1, y0, y1, z0, z1, &al, &ah);
+    octave_ia(&dp->octB, x0*f, x1*f, y0*f, y1*f, z0*f, z1*f, &bl, &bh);
+    double m = 1e-9 * (1 + fabs(al) + fabs(ah) + fabs(bl) + fabs(bh));
+    *lo = (al + bl - m) * dp->amplitude;
+    *hi = (ah + bh + m) * dp->amplitude;
+}
+
+/* which alive candidates of bp can be somewhere the climates are within
+ * [lo[k], hi[k]] (×10000, k = T,H,C,E,·,W; only the bits of 'known' are set) */
+uint32_t ssaPruneBox(const BiomePrune *bp, uint32_t alive, const double *lo,
+    const double *hi, int known)
+{
+    uint32_t out = 0;
+    for (uint32_t a = alive; a; a &= a - 1)
+    {
+        int i = __builtin_ctz(a), k;
+        const BiomeLeafInfo *bi = bp->b[i];
+        for (k = 0; k < 6; k++)
+            if (((known >> k) & 1) && (hi[k] < bi->hull[2*k] || lo[k] > bi->hull[2*k+1]))
+                break;
+        if (k < 6)
+            continue;
+        int j;
+        for (j = 0; j < bi->nlf; j++)
+        {
+            const int *r = bi->lf[j];
+            for (k = 0; k < 6; k++)
+                if (((known >> k) & 1) && (hi[k] < r[2*k] || lo[k] > r[2*k+1]))
+                    break;
+            if (k == 6)
+                break;
+        }
+        if (j < bi->nlf)
+            out |= 1u << i;
+    }
+    return out;
+}
+
+int sampleBiomeNoisePruned(const BiomeNoise *bn, int x, int y, int z,
+    uint64_t *dat, uint32_t sample_flags, const BiomePrune *bp, uint32_t alive)
+{
+    return pruned_impl(bn, x, y, z, dat, sample_flags, bp, alive, NULL, NULL);
+}
+
+/* SSA (bio): the same, the climate noises of bn built on demand: need(ctx, k)
+ * is called before climate[k] is read (k = NP_SHIFT, T, H, C, E, W) */
+int sampleBiomeNoisePrunedLz(const BiomeNoise *bn, int x, int y, int z,
+    uint64_t *dat, uint32_t sample_flags, const BiomePrune *bp, uint32_t alive,
+    void (*need)(void *, int), void *ctx)
+{
+    return pruned_impl(bn, x, y, z, dat, sample_flags, bp, alive, need, ctx);
+}
+#undef NEED
 #undef SDP
+
+/* ── SSA (23/12): the climate tree as a table ───────────────────────────────────
+ * The tree is a layout of boxes: temperature × humidity × continentalness × erosion × weirdness,
+ * each one at depth 0 and at depth 1, and a few cave biomes (their own depths). The limits of the
+ * boxes cut each climate into a few intervals; inside a cell of that grid, the boxes that hold the
+ * point are always the same, and one that holds it is nearer than any other of its depth: the leaf of
+ * a cell is looked for once (by the tree's search, the first time a point falls in it), then read.
+ *   - above the lowest / highest limit of a climate: every leaf is farther by the same amount at
+ *     least, and those that touch that limit by exactly that: as on the limit;
+ *   - the depth: the box at depth 0 (1) is the nearest leaf if it is nearer than depth 1 (0) and than
+ *     each cave leaf (their whole distances, computed), else the nearest of those. A tie, or no box around
+ *     the point: the tree is searched.
+ * The same leaf as get_resulting_node, ties included (the first one met, among equals). */
+#define BT_CUTS 40                      /* limits of a climate, at most (28) */
+#define BT_CAVE 16
+typedef struct {
+    const uint64_t *nodes;              /* set last: ready */
+    int ok, n[6], ncave;
+    int32_t low[6], high[6];            /* the lowest and the highest values of the leaves */
+    int32_t cut[6][BT_CUTS];            /* first integer of each interval but the first; then INT_MAX */
+    int32_t dep[2][2];
+    int32_t cave[BT_CAVE][12];
+    int cleaf[BT_CAVE];
+    uint32_t mul[6];
+    uint16_t *leaf[2];                  /* + 2; 0: not looked for yet, 1: search the tree */
+    uint8_t *one[2];                    /* 1 one leaf (of depth 0 / 1) holds the cell, 2 several, 0 not looked for yet */
+} BiomeTab;
+static BiomeTab g_btab[16];
+static volatile int g_btab_lock;
+
+static void btab_make(BiomeTab *B, const BiomeTree *bt)
+{
+    const TreeBoxes *tb = tree_boxes(bt);
+    memset(B, 0, sizeof(*B));
+    if (!tb || !tb->bounded || bt->len > 65000)
+        return;
+    int hd[2] = {0, 0};
+    for (uint32_t i = 0; i < bt->len; i++)
+    {
+        uint64_t node = bt->nodes[i];
+        if ((node >> 56) != 0xFF || tb_dummy(bt, node))
+            continue;                   /* not a leaf */
+        int32_t bx[12];
+        for (int k = 0; k < 6; k++)
+        {
+            int pi = (node >> 8*k) & 0xFF;
+            bx[2*k] = bt->param[2*pi]; bx[2*k+1] = bt->param[2*pi+1];
+        }
+        int c = tb_class(bx[8], bx[9]);
+        if (c == 2)
+        {
+            if (B->ncave == BT_CAVE) return;
+            B->cleaf[B->ncave] = (int)i;
+            memcpy(B->cave[B->ncave++], bx, sizeof(bx));
+            continue;
+        }
+        if (hd[c] && (B->dep[c][0] != bx[8] || B->dep[c][1] != bx[9])) return;
+        B->dep[c][0] = bx[8]; B->dep[c][1] = bx[9]; hd[c] = 1;
+        for (int k = 0; k < 6; k++)
+        {
+            if (k == 4) continue;
+            for (int s = 0; s < 2; s++)
+            {
+                int32_t v = s ? bx[2*k+1] + 1 : bx[2*k];
+                int j;
+                for (j = 0; j < B->n[k] && B->cut[k][j] != v; j++)
+                    ;
+                if (j < B->n[k]) continue;
+                if (B->n[k] >= BT_CUTS - 8) return;
+                for (j = B->n[k]++; j > 0 && B->cut[k][j-1] > v; j--)
+                    B->cut[k][j] = B->cut[k][j-1];
+                B->cut[k][j] = v;
+            }
+        }
+    }
+    if (!hd[0] || !hd[1]) return;
+    size_t n = 1;
+    for (int k = 5; k >= 0; k--)
+    {
+        if (k == 4) continue;
+        B->low[k] = B->cut[k][0]; B->high[k] = B->cut[k][B->n[k]-1] - 1;
+        /* intervals [cut j, cut j+1): n - 1; the first and the last limits: the outside, as the edge */
+        for (int j = 0; j + 1 < B->n[k]; j++) B->cut[k][j] = j + 2 < B->n[k] ? B->cut[k][j+1] : INT_MAX;
+        B->n[k] -= 1;
+        for (int j = B->n[k] - 1; j < BT_CUTS; j++) B->cut[k][j] = INT_MAX;
+        B->mul[k] = (uint32_t)n;
+        n *= B->n[k];
+    }
+    if (n > ((size_t)1 << 23)) return;
+    B->leaf[0] = (uint16_t*) calloc(n, sizeof(uint16_t));
+    B->leaf[1] = (uint16_t*) calloc(n, sizeof(uint16_t));
+    B->one[0] = (uint8_t*) calloc(n, 1);
+    B->one[1] = (uint8_t*) calloc(n, 1);
+    B->ok = B->leaf[0] && B->leaf[1] && B->one[0] && B->one[1];
+}
+
+static const BiomeTab *biome_tab(const BiomeTree *bt)
+{
+    int i;
+    for (i = 0; i < 16; i++)
+    {
+        const uint64_t *n = __atomic_load_n(&g_btab[i].nodes, __ATOMIC_ACQUIRE);
+        if (n == bt->nodes) return g_btab[i].ok ? &g_btab[i] : NULL;
+        if (!n) break;
+    }
+    if (i == 16) return NULL;
+    while (__atomic_exchange_n(&g_btab_lock, 1, __ATOMIC_ACQUIRE))
+        ;
+    for (i = 0; i < 16; i++)
+        if (!g_btab[i].nodes || g_btab[i].nodes == bt->nodes) break;
+    if (i < 16 && !g_btab[i].nodes)
+    {
+        btab_make(&g_btab[i], bt);
+        __atomic_store_n(&g_btab[i].nodes, bt->nodes, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&g_btab_lock, 0, __ATOMIC_RELEASE);
+    return i < 16 && g_btab[i].ok ? &g_btab[i] : NULL;
+}
+
+/* how many of the limits c[0 .. ] (INT_MAX past the last) are <= v */
+static inline int btab_pos(const int32_t *c, int n, int32_t v)
+{
+    int p = 0;
+#ifdef __AVX2__
+    const __m256i x = _mm256_set1_epi32(v);
+    for (int j = 0; j < n; j += 8)
+        p += 8 - __builtin_popcount((unsigned)_mm256_movemask_ps(_mm256_castsi256_ps(
+                 _mm256_cmpgt_epi32(_mm256_loadu_si256((const __m256i*)(c + j)), x))));
+#else
+    while (p < n && c[p] <= v) p++;
+#endif
+    return p;
+}
+
+static inline uint64_t btab_d2(int64_t v, int64_t lo, int64_t hi)
+{
+    int64_t a = v - hi, b = lo - v, d = a > 0 ? a : b > 0 ? b : 0;
+    return (uint64_t)(d * d);
+}
+
+/* is the cell `at` (which holds np) in one leaf only of depth class c? */
+static int btab_one(const BiomeTab *B, const BiomeTree *bt, int c, size_t at, const int64_t *np)
+{
+    uint8_t v = __atomic_load_n(&B->one[c][at], __ATOMIC_RELAXED);
+    if (v) return v == 1;
+    int64_t q[6];
+    for (int k = 0; k < 6; k++)         // (past the limits: as on them)
+        q[k] = k == 4 ? 0 : np[k] < B->low[k] ? B->low[k] : np[k] > B->high[k] ? B->high[k] : np[k];
+    int s = 0;
+    for (uint32_t i = 0; i < bt->len && s < 2; i++)
+    {
+        uint64_t node = bt->nodes[i];
+        if ((node >> 56) != 0xFF || tb_dummy(bt, node)) continue;
+        int in = 1;
+        for (int k = 0; k < 6 && in; k++)
+        {
+            int pi = (node >> 8*k) & 0xFF;
+            const int32_t lo = bt->param[2*pi], hi = bt->param[2*pi+1];
+            in = k == 4 ? tb_class(lo, hi) == c : q[k] >= lo && q[k] <= hi;
+        }
+        s += in;
+    }
+    __atomic_store_n(&B->one[c][at], (uint8_t)(s == 1 ? 1 : 2), __ATOMIC_RELAXED);
+    return s == 1;
+}
+
+/* the leaf of np, or -1: search the tree. one: not NULL, *one = no other leaf is as near (no tie) */
+static int btab_leaf_one(const uint64_t np[6], const BiomeTree *bt, int *one)
+{
+    const BiomeTab *B = biome_tab(bt);
+    if (!B) return -1;
+    size_t at = 0;
+    uint64_t out = 0;                   /* past the limits: the distance to the edge */
+    for (int k = 0; k < 6; k++)
+    {
+        if (k == 4) continue;
+        const int64_t v = (int64_t)np[k];
+        if (v < B->low[k] || v > B->high[k])
+        {
+            if (v < -1000000 || v > 1000000) return -1;
+            out += btab_d2(v, B->low[k], B->high[k]);
+        }
+        at += (size_t)B->mul[k] * btab_pos(B->cut[k], B->n[k] - 1, (int32_t)v);
+    }
+    const int64_t d = (int64_t)np[4];
+    if (d < -1000000 || d > 1000000) return -1;
+    const uint64_t d0 = btab_d2(d, B->dep[0][0], B->dep[0][1]), d1 = btab_d2(d, B->dep[1][0], B->dep[1][1]);
+    if (d0 == d1) return -1;
+    const int c = d1 < d0;
+    const uint64_t best = out + (c ? d1 : d0);
+    uint64_t near_ = best;              /* a cave leaf nearer than the box */
+    int cave = -1, tie = 0;
+    for (int i = 0; i < B->ncave; i++)
+    {
+        const int32_t *b = B->cave[i];
+        uint64_t s = btab_d2(d, b[8], b[9]);
+        for (int k = 0; k < 6 && s <= near_; k++)
+            if (k != 4) s += btab_d2((int64_t)np[k], b[2*k], b[2*k+1]);
+        if (s > near_) continue;
+        tie = s == near_;
+        near_ = s; cave = i;
+    }
+    if (cave >= 0)
+    {
+        if (tie) return -1;
+        if (one) *one = 1;
+        return B->cleaf[cave];
+    }
+    uint16_t *cell = &B->leaf[c][at];
+    uint16_t v = __atomic_load_n(cell, __ATOMIC_RELAXED);
+    if (one) *one = v != 1 && btab_one(B, bt, c, at, (const int64_t *)np);
+    if (v) return (int)v - 2;           /* (1: -1) */
+    /* the first time: at the depth of the box itself, searched in the tree */
+    uint64_t q[6];
+    memcpy(q, np, sizeof(q));
+    q[4] = (uint64_t)(int64_t)(c ? 10000 : 0);
+    int l = get_resulting_node(q, bt, 0, 0, -1, 0);
+    /* it must hold the point (brought back inside the limits) in the five other climates */
+    const uint64_t node = bt->nodes[l];
+    int in = 1;
+    for (int k = 0; k < 6 && in; k++)
+    {
+        int pi = (node >> 8*k) & 0xFF;
+        const int32_t lo = bt->param[2*pi], hi = bt->param[2*pi+1];
+        if (k == 4) { in = lo == B->dep[c][0] && hi == B->dep[c][1]; continue; }
+        const int p = btab_pos(B->cut[k], B->n[k] - 1, (int32_t)(int64_t)np[k]);
+        const int first = p == 0, last = p == B->n[k] - 1;
+        if (!first && !(lo <= B->cut[k][p-1])) in = 0;
+        if (!last && !(hi >= B->cut[k][p] - 1)) in = 0;
+        if (first && lo > B->low[k]) in = 0;
+        if (last && hi < B->high[k]) in = 0;
+    }
+    v = (uint16_t)(in ? l + 2 : 1);
+    __atomic_store_n(cell, v, __ATOMIC_RELAXED);
+    return (int)v - 2;
+}
+static inline int btab_leaf(const uint64_t np[6], const BiomeTree *bt) { return btab_leaf_one(np, bt, NULL); }
 
 ATTR(hot, flatten)
 int climateToBiome(int mc, const uint64_t np[6], uint64_t *dat)
@@ -2060,11 +3172,17 @@ int climateToBiome(int mc, const uint64_t np[6], uint64_t *dat)
         btree263_steps, &btree263_param[0][0], btree263_nodes, btree263_order,
         sizeof(btree263_nodes) / sizeof(uint64_t)
     };
+    static const BiomeTree btree264 = {
+        btree264_steps, &btree264_param[0][0], btree264_nodes, btree264_order,
+        sizeof(btree264_nodes) / sizeof(uint64_t)
+    };
 
     const BiomeTree *bt;
     int idx;
 
-    if (mc >= MC_26_3)
+    if (mc >= MC_26_4)
+        bt = &btree264;
+    else if (mc >= MC_26_3)
         bt = &btree263;
     else if (mc >= MC_26_2)
         bt = &btree262;
@@ -2078,6 +3196,19 @@ int climateToBiome(int mc, const uint64_t np[6], uint64_t *dat)
         bt = &btree192;
     else
         bt = &btree18;
+
+    idx = btab_leaf(np, bt);                    // SSA (23/12): the table first
+    if (idx >= 0)
+    {
+        if (dat)
+        {   // the leaf given stays, unless one is strictly nearer
+            int alt = (int) *dat;
+            if (alt != 0 && alt != idx && get_np_dist(np, bt, alt) <= get_np_dist(np, bt, idx))
+                idx = alt;
+            *dat = (uint64_t) idx;
+        }
+        return (bt->nodes[idx] >> 48) & 0xFF;
+    }
 
     if (dat)
     {
@@ -2103,9 +3234,58 @@ int climateToBiome(int mc, const uint64_t np[6], uint64_t *dat)
  * first version did, was NOT exact: a branch with no better leaf returns the
  * hint, which then lowers the bound to its own distance and hides an earlier
  * leaf at the same distance.) */
+/* grn_bound on the decoded boxes (tree_boxes) */
+static int grn_bound_tb(const uint64_t np[6], const BiomeTree *bt, const TreeBoxes *tb, int idx,
+    uint64_t *pds, int depth)
+{
+    if (bt->steps[depth] == 0)
+        return idx;
+    uint32_t step;
+    do
+    {
+        step = bt->steps[depth];
+        depth++;
+    }
+    while (idx+step >= bt->len);
+
+    uint64_t node = bt->nodes[idx];
+    uint16_t inner = node >> 48;
+    int leaf = -1;
+    uint32_t i, n;
+
+    for (i = 0, n = tb->nkid[idx]; i < n; i++)
+    {
+        uint64_t ds_inner = tb_node_lt(np, tb, inner, *pds);
+        if (ds_inner < *pds)
+        {
+            uint64_t ds_sub = *pds;
+            int leaf2 = grn_bound_tb(np, bt, tb, inner, &ds_sub, depth);
+            if (leaf2 >= 0)
+            {
+                uint64_t ds_leaf2 = (inner == leaf2) ? ds_inner : tb_node_lt(np, tb, leaf2, *pds);
+                if (ds_leaf2 < *pds)
+                {
+                    *pds = ds_leaf2;
+                    leaf = leaf2;
+                }
+            }
+        }
+        inner += step;
+        if (inner >= bt->len)
+            break;
+    }
+    return leaf;
+}
+
 static int grn_bound(const uint64_t np[6], const BiomeTree *bt, int idx,
     uint64_t *pds, int depth)
 {
+    if (depth == 0 && idx == 0)
+    {   // SSA (sh): on the decoded boxes
+        const TreeBoxes *tb = tree_boxes(bt);
+        if (tb)
+            return grn_bound_tb(np, bt, tb, idx, pds, depth);
+    }
     if (bt->steps[depth] == 0)
         return idx;
     uint32_t step;
@@ -2151,7 +3331,12 @@ static int grn_bound(const uint64_t np[6], const BiomeTree *bt, int idx,
 static int climateToBiomeHint(int mc, const uint64_t np[6], int *hint)
 {
     const BiomeTree *bt = ssa_btree(mc);
-    int idx = -1;
+    int idx = btab_leaf(np, bt);                // SSA (23/12): the table first
+    if (idx >= 0)
+    {
+        *hint = idx;
+        return (bt->nodes[idx] >> 48) & 0xFF;
+    }
     if (*hint >= 0 && (uint32_t)*hint < bt->len)
     {
         uint64_t ds = get_np_dist(np, bt, *hint) + 1;
@@ -2196,10 +3381,16 @@ static const BiomeTree *ssa_btree(int mc)
         btree263_steps, &btree263_param[0][0], btree263_nodes, btree263_order,
         sizeof(btree263_nodes) / sizeof(uint64_t)
     };
+    static const BiomeTree btree264 = {
+        btree264_steps, &btree264_param[0][0], btree264_nodes, btree264_order,
+        sizeof(btree264_nodes) / sizeof(uint64_t)
+    };
 
     const BiomeTree *bt;
 
-    if (mc >= MC_26_3)
+    if (mc >= MC_26_4)
+        bt = &btree264;
+    else if (mc >= MC_26_3)
         bt = &btree263;
     else if (mc >= MC_26_2)
         bt = &btree262;
@@ -2215,6 +3406,146 @@ static const BiomeTree *ssa_btree(int mc)
         bt = &btree18;
 
     return bt;
+}
+
+const SsaBiomeCells *ssaBiomeCells(int mc)
+{
+    static SsaBiomeCells C[64]; static signed char st[64]; static volatile int lock;
+    if (mc < MC_1_18 || mc >= 64) return NULL;
+    int s = __atomic_load_n(&st[mc], __ATOMIC_ACQUIRE);
+    if (!s)
+    {
+        while (__atomic_exchange_n(&lock, 1, __ATOMIC_ACQUIRE))
+            ;
+        if (!st[mc])
+        {
+            const BiomeTree *bt = ssa_btree(mc);
+            const BiomeTab *B = bt ? biome_tab(bt) : NULL;
+            if (B)
+            {
+                C[mc].mc = mc; C[mc].tab = B; C[mc].tree = bt;
+                for (int k = 0; k < 6; k++)
+                {
+                    C[mc].n[k] = k == 4 ? 0 : B->n[k] - 1;
+                    for (int i = 0; i < 48; i++)
+                        C[mc].cut[k][i] = i < C[mc].n[k] ? (float) B->cut[k][i] : INFINITY;
+                }
+            }
+            __atomic_store_n(&st[mc], (signed char)(B ? 1 : -1), __ATOMIC_RELEASE);
+        }
+        s = st[mc];
+        __atomic_store_n(&lock, 0, __ATOMIC_RELEASE);
+    }
+    return s > 0 ? &C[mc] : NULL;
+}
+
+int ssaBiomeOfCell(const SsaBiomeCells *S, const uint8_t idx[6], int one, int *leaf)
+{
+    const BiomeTab *B = (const BiomeTab *) S->tab;
+    const BiomeTree *bt = (const BiomeTree *) S->tree;
+    const size_t at = (size_t)B->mul[0] * idx[0] + (size_t)B->mul[1] * idx[1] + (size_t)B->mul[2] * idx[2]
+        + (size_t)B->mul[3] * idx[3] + (size_t)B->mul[5] * idx[5];
+    int v = __atomic_load_n(&B->leaf[0][at], __ATOMIC_RELAXED);
+    if (!v || (one && !__atomic_load_n(&B->one[0][at], __ATOMIC_RELAXED)))
+    {   // a point of the cell: the first value of each interval
+        int64_t np[6]; int o = 0;
+        for (int k = 0; k < 6; k++)
+            np[k] = k == 4 ? 0 : idx[k] ? B->cut[k][idx[k] - 1] : B->low[k];
+        v = btab_leaf_one((const uint64_t *) np, bt, one ? &o : NULL) + 2;
+    }
+    if (v < 2 || (one && B->one[0][at] != 1)) return -1;
+    if (leaf) *leaf = v - 2;
+    return (bt->nodes[v - 2] >> 48) & 0xFF;
+}
+
+/* SSA (23/12): the biome where the climates are v (T, H, C, E, ·, W, ×10000, each to CLIMATE_ERR), at the
+ * quart height y — what sampleBiomeNoise gives there — or -3 when v is not precise enough to say:
+ * every integer the climates can be truncated to is tried (two values where v is next to an integer; the
+ * depth: the spline moves by at most 20 × the error, 90 on its steep part, measured 14.3 and 61), and all must fall
+ * on the same leaf of the tree. For the depth, the two ends are enough when no leaf has a limit between
+ * them: the difference of the distances to two leaves is then monotonous.
+ * coarse: the search of the scales above 1:4 (*dat = 0).
+ * only: not NULL, the leaf (climateToBiome's *dat), and -3 too where another leaf is as near (where the search
+ * starts from would matter). */
+#define CLIMATE_ERR 0.05
+int ssaBiomeOfClimates(const BiomeNoise *bn, const float v[6], int y, int coarse, int *only)
+{
+    const BiomeTree *bt = ssa_btree(bn->mc);
+    if (!bt) return -3;
+    int64_t lo[6], hi[6];
+    for (int k = 0; k < 6; k++) {
+        if (k == 4) continue;
+        lo[k] = (int64_t)((double)v[k] - CLIMATE_ERR);
+        hi[k] = (int64_t)((double)v[k] + CLIMATE_ERR);
+    }
+    const float c = v[2] / 10000.0F, e = v[3] / 10000.0F, w = v[5] / 10000.0F;
+    float np_param[] = {
+        c, e, -3.0F * ( fabsf( fabsf(w) - 0.6666667F ) - 0.33333334F ), w,
+    };
+    double off = getSpline(bn->sp, np_param) + 0.015F;
+    float d = 1.0 - (y * 4) / 128.0 - 83.0/160.0 + off;
+    const double ed = (c > -0.19F && c < -0.09F ? 90 : 20) * CLIMATE_ERR + 0.05;
+    lo[4] = (int64_t)(10000.0 * d - ed);
+    hi[4] = (int64_t)(10000.0 * d + ed);
+    /* the depths where a leaf starts or ends */
+    static int edges[64][64], n_edges[64];
+    const int mc = bn->mc;
+    if (mc < 0 || mc >= 64) return -3;
+    int ne = __atomic_load_n(&n_edges[mc], __ATOMIC_ACQUIRE);
+    if (!ne) {
+        static int lock;
+        while (__atomic_exchange_n(&lock, 1, __ATOMIC_ACQUIRE))
+            ;
+        ne = n_edges[mc];
+        for (uint32_t i = 0; !ne || i < bt->len; i++) {
+            if (i >= bt->len) break;
+            int pi = (bt->nodes[i] >> 32) & 0xFF;
+            for (int s = 0; s < 2; s++) {
+                int x = bt->param[2*pi + s], q;
+                for (q = 0; q < ne && edges[mc][q] != x; q++)
+                    ;
+                if (q == ne && ne < 63) edges[mc][ne++] = x;
+                else if (q == ne) ne = 64;
+            }
+            if (ne >= 64) break;
+        }
+        __atomic_store_n(&n_edges[mc], ne, __ATOMIC_RELEASE);
+        __atomic_store_n(&lock, 0, __ATOMIC_RELEASE);
+    }
+    if (ne >= 64) return -3;
+    int every = coarse;                     /* every depth in between, not only the ends */
+    if (hi[4] - lo[4] > 1)
+        for (int q = 0; q < ne && !every; q++)
+            every = edges[mc][q] >= lo[4] && edges[mc][q] <= hi[4];
+    int dim[6], nd = 0;
+    for (int k = 0; k < 6; k++)
+        if (k != 4 && lo[k] != hi[k]) dim[nd++] = k;
+    if (nd > 2) return -3;
+    int64_t np[6];
+    for (int k = 0; k < 6; k++) np[k] = lo[k];
+    int leaf = -1, id = -1;
+    const int64_t step = every || hi[4] == lo[4] ? 1 : hi[4] - lo[4];
+    if ((hi[4] - lo[4]) / step > 4) return -3;
+    for (int m = 0; m < (1 << nd); m++) {
+        for (int q = 0; q < nd; q++) np[dim[q]] = (m >> q) & 1 ? hi[dim[q]] : lo[dim[q]];
+        for (np[4] = lo[4]; np[4] <= hi[4]; np[4] += step) {
+            if (coarse) {
+                uint64_t dat = 0;
+                int r = climateToBiome(mc, (const uint64_t *)np, &dat);
+                if (id >= 0 && r != id) return -3;
+                id = r;
+            } else {
+                int one = 0, l = btab_leaf_one((const uint64_t *)np, bt, only ? &one : NULL);
+                if (only && (l < 0 || !one)) return -3;
+                if (l < 0) l = get_resulting_node((const uint64_t *)np, bt, 0, 0, -1, 0);
+                int r = (bt->nodes[l] >> 48) & 0xFF;
+                if (leaf >= 0 && l != leaf && (step > 1 || only || r != id)) return -3;
+                leaf = l; id = r;
+            }
+        }
+    }
+    if (only) *only = leaf;
+    return id;
 }
 
 /* ── SSA (p93): climate noises with shared, on-demand octaves ─────────────
@@ -2297,6 +3628,17 @@ int climLazyGet(ClimLazy *cl, DoublePerlinNoise *view, uint64_t seed,
         nb = nmax - na;
         if (na > cl->tot) na = cl->tot;
         if (nb > cl->tot) nb = cl->tot;
+    }
+    while (cl->haveA < na && cl->haveB < nb && cl->haveA == cl->haveB)
+    {   // SSA (clim): octaves A and B of the same rank, two at a time
+        int k = cl->haveA, i = cl->idx[k];
+        Xoroshiro ra, rb;
+        xOctaveSeed(&ra, cl->xloA, cl->xhiA, cl->omin, i);
+        xOctaveSeed(&rb, cl->xloB, cl->xhiB, cl->omin, i);
+        xPerlinInitPair(&cl->octA[k], &ra, &cl->octB[k], &rb);
+        xOctaveSet(&cl->octA[k], cl->amp, cl->omin, cl->len, i);
+        xOctaveSet(&cl->octB[k], cl->amp, cl->omin, cl->len, i);
+        cl->haveA++; cl->haveB++;
     }
     while (cl->haveA < na)
     {
@@ -2394,8 +3736,15 @@ void genBiomeNoiseChunkSection(const BiomeNoise *bn, int out[4][4][4],
     }
 }
 
+/* SSA (23/12): the same grid by tiles of 8 x 8 cells (climbatch.inc.c, set by session_engine.c when it is
+ * loaded; NULL: one cell after the other). 0: it cannot, nothing written. */
+int (*ssaBiomeGrid)(const BiomeNoise *bn, int *out, Range r, int opt);
+int (*ssaBiomeLeaves)(const BiomeNoise *bn, int x, int z, int w, int h, int y, int *ids, int *leaves);
+
 static void genBiomeNoise3D(const BiomeNoise *bn, int *out, Range r, int opt)
 {
+    if (ssaBiomeGrid && bn->nptype < 0 && r.sx >= 4 && r.sz >= 4 && ssaBiomeGrid(bn, out, r, opt))
+        return;
     uint64_t dat = 0;
     uint64_t *p_dat = opt ? &dat : NULL;
     uint32_t flags = opt ? SAMPLE_NO_SHIFT : 0;
@@ -2455,6 +3804,7 @@ int genBiomeNoiseScaled(const BiomeNoise *bn, int *out, Range r, uint64_t sha)
                 {
                     int x4, z4, y4;
                     voronoiAccess3D(sha, r.x+i, r.y+k, r.z+j, &x4, &y4, &z4);
+                    y4 = ssaClampQuartY118(y4);     // (26.4) as the game's chunks
                     if (src)
                     {
                         x4 -= s.x; y4 -= s.y; z4 -= s.z;

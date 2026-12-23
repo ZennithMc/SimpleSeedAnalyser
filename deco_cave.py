@@ -972,7 +972,7 @@ def _pointed(pointed, d, thick):
     return P.state(pointed, {"vertical_direction": DIR_NAMES[d], "thickness": thick, "waterlogged": "false"})
 
 
-def _grow_speleothem(lv, start, tip, height, merged, base, pointed, repl):
+def _grow_speleothem(lv, start, tip, height, merged, base, pointed, repl, attached=False):
     if not _is_base(lv.get(*rel(start, opp(tip))), base, repl):
         return
     col = []
@@ -986,6 +986,8 @@ def _grow_speleothem(lv, start, tip, height, merged, base, pointed, repl):
     p = start
     for th in col:
         s = _pointed(pointed, tip, th)
+        if attached and p is start and P.has_prop(s, "attached"):         # (22/12) 26.4: base_block_transformer
+            s = P.with_prop(s, "attached", "true")
         s = P.with_prop(s, "waterlogged", "true" if P.fluid[lv.get(*p)] == 1 else "false")
         lv.set(*p, s)
         p = rel(p, tip)
@@ -1006,6 +1008,16 @@ def _column_scan(lv, p, rng, inside, edge):
     ceil = scan(1)
     floor = scan(-1)
     return (floor, ceil)
+
+
+def cluster_options(cfg, mc):
+    """(22/12) 26.4's placement_options → (mode: 0 floor and ceiling, 1 floor only, 2 ceiling only; water allowed;
+    attached); mode -1: up to 26.3."""
+    if mc < 36:
+        return -1, 1, 0
+    o = cfg.get("placement_options") or {}
+    return ({"floor_only": 1, "ceiling_only": 2}.get(o.get("placement_mode"), 0),
+            1 if o.get("allow_water_placement", True) else 0, 1 if o.get("base_block_transformer") == "set_attached" else 0)
 
 
 @feature("speleothem_cluster", "dripstone_cluster")
@@ -1033,6 +1045,15 @@ def speleothem_cluster(ctx, lv, rnd, pos, cfg):
     zr = c["radius"](rnd)
     base, pointed, repl = c["base"], c["pointed"], c["repl"]
     base_stone = tag(ctx, "minecraft:base_stone_overworld")
+    mode, water, att = cluster_options(cfg, ctx.w.mc)
+    fits = _empty_or_water if water else is_air
+
+    def room(p, d, want):
+        n = 0
+        while n < want and fits(lv.get(*p)):
+            n += 1
+            p = rel(p, d)
+        return n
 
     def sp_height(dx, dz, maxh):
         if rnd.next_float() > dens:
@@ -1071,10 +1092,15 @@ def speleothem_cluster(ctx, lv, rnd, pos, cfg):
                 f32(c["chance_max"] + f32(t * f32(f32(1.0) - c["chance_max"])))
             chance = float(chance)
             p = (pos[0] + dx, pos[1], pos[2] + dz)
-            col = _column_scan(lv, p, c["rng"], _empty_or_water, lambda s: not _empty_or_water(s))
+            col = _column_scan(lv, p, c["rng"], fits, lambda s: not _empty_or_water(s))
             if col is False:
                 continue
             floor, ceil = col
+            most = min(height, ceil - floor - 1) if mode > 0 and floor is not None and ceil is not None else height
+            if mode == 1:
+                ceil = None
+            elif mode == 2:
+                floor = None
             if ceil is None and floor is None:
                 continue
             want_pool = rnd.next_float() < wet
@@ -1086,7 +1112,7 @@ def speleothem_cluster(ctx, lv, rnd, pos, cfg):
             want_ct = rnd.next_double() < chance
             if ceil is not None and want_ct and bname(lv.get(p[0], ceil, p[2])) != "minecraft:lava":
                 replace_base((p[0], ceil, p[2]), c["thick"](rnd), UP)
-                mh = min(height, ceil - cfloor) if cfloor is not None else height
+                mh = min(height, ceil - cfloor) if cfloor is not None else most
                 ct_h = sp_height(dx, dz, mh)
             else:
                 ct_h = 0
@@ -1096,7 +1122,7 @@ def speleothem_cluster(ctx, lv, rnd, pos, cfg):
                 if ceil is not None:
                     gm_h = max(0, ct_h + (rnd.next_int(2 * c["hdiff"] + 1) - c["hdiff"]))
                 else:
-                    gm_h = sp_height(dx, dz, height)
+                    gm_h = sp_height(dx, dz, most)
             else:
                 gm_h = 0
             if ceil is not None and cfloor is not None and ceil - ct_h <= cfloor + gm_h:
@@ -1107,12 +1133,112 @@ def speleothem_cluster(ctx, lv, rnd, pos, cfg):
                 a_gm = bottom - 1 - cfloor
             else:
                 a_ct, a_gm = ct_h, gm_h
+            if mode >= 0:
+                if ceil is not None:
+                    a_ct = room((p[0], ceil - 1, p[2]), DOWN, a_ct)
+                if cfloor is not None:
+                    a_gm = room((p[0], cfloor + 1, p[2]), UP, a_gm)
             col_h = (ceil - cfloor - 1) if (ceil is not None and cfloor is not None) else None
             merge = rnd.next_bool() and a_ct > 0 and a_gm > 0 and col_h is not None and a_ct + a_gm == col_h
             if ceil is not None:
-                _grow_speleothem(lv, (p[0], ceil - 1, p[2]), DOWN, a_ct, merge, base, pointed, repl)
+                _grow_speleothem(lv, (p[0], ceil - 1, p[2]), DOWN, a_ct, merge, base, pointed, repl, att)
             if cfloor is not None:
-                _grow_speleothem(lv, (p[0], cfloor + 1, p[2]), UP, a_gm, merge, base, pointed, repl)
+                _grow_speleothem(lv, (p[0], cfloor + 1, p[2]), UP, a_gm, merge, base, pointed, repl, att)
+    return True
+
+
+@feature("crevasse")
+def crevasse(ctx, lv, rnd, pos, cfg):
+    """(22/12) 26.4: CrevasseFeature (the ice crevasse of the Ice Caves; the C one: world3d_native.c)."""
+    from deco_core import StateProvider, predicate, f32
+
+    def make():
+        return (int_provider(cfg["carve_depth"]), int_provider(cfg["fill_depth"]), predicate(cfg["carvable_blocks"], ctx),
+                predicate(cfg["acceptable_barrier"], ctx), StateProvider(cfg["fill_block"], ctx),
+                StateProvider(cfg["surface_block"], ctx))
+    depth_p, fill_p, carvable, barrier, fill_b, surf_b = _c(ctx, cfg, "crv", make)
+    x0, y0, z0 = pos
+    carve = depth_p(rnd)
+    if y0 <= MIN_Y_ + carve:
+        return False
+    n = int(cfg["max_length"]) // 2
+    yaw0 = f32(rnd.next_float() * f32(f32(math.pi) * 2))
+    fill = fill_p(rnd)
+    taper, turn, twist = f32(cfg["tapering"]), f32(cfg["turn_factor"]), f32(cfg["twistiness"])
+    air = P.id("minecraft:air")
+
+    def surface(x, y, z, rng):
+        y += rng // 2
+        above = is_air(lv.get(x, y + 1, z))
+        for yy in range(y, max(MIN_Y_, y - rng) - 1, -1):
+            s = lv.get(x, yy, z)
+            if above and carvable(lv, x, yy, z):
+                return yy, s
+            above = is_air(s)
+        return None
+    cols = {}                                             # (x, z) → (surface y, its block, bottom y)
+    for k in range(2):
+        yaw, acc, cx, cz, py = f32(yaw0 + f32(k * f32(math.pi))), f32(0.0), float(x0), float(z0), y0
+        for i in range(n):
+            cx += math.cos(yaw)                               # (the step first, then the turn: bytecode)
+            cz += math.sin(yaw)
+            td, tm = f32(rnd.next_gaussian()), rnd.next_float()
+            acc = f32(f32(acc * f32(0.5)) + f32(f32(td * f32(tm)) * twist))
+            yaw = f32(yaw + f32(acc * turn))
+            bx, bz = math.floor(cx), math.floor(cz)
+            s = surface(bx, py, bz, int(cfg["cursor_surface_search_range"]))
+            if s is None:
+                continue
+            t = f32(f32(1.0) - f32(f32(f32(i) / f32(n)) * taper))
+            r = max(f32(f32(f32(int(cfg["max_width"])) * f32(0.5)) * t), f32(0.5))
+            md, e = max(int(f32(f32(carve) * t)), 1), math.ceil(r)
+            for x in range(bx - e, bx + e + 1):
+                for z in range(bz - e, bz + e + 1):
+                    if (x - bx) ** 2 + (z - bz) ** 2 > f32(r * r) or (x, z) in cols:
+                        continue
+                    c = surface(x, s[0], z, int(cfg["column_surface_search_range"]))
+                    if c is None:
+                        continue
+                    d = 1
+                    while d < md and carvable(lv, x, c[0] - d, z):
+                        d += 1
+                    cols[x, z] = (c[0], c[1], c[0] - (d - 1))
+            py = s[0]
+    near = lambda c: [(c[0] + DIRS[d][0], c[1] + DIRS[d][2]) for d in HORIZONTAL]
+    steep = lambda c: any(q in cols and abs(cols[c][0] - cols[q][0]) > 1 for q in near(c))
+    if (x0, z0) not in cols or steep((x0, z0)):
+        return False
+    keep, todo = {(x0, z0)}, [(x0, z0)]
+    for c in todo:
+        for q in near(c):
+            if q in cols and q not in keep and not steep(q):
+                keep.add(q)
+                todo.append(q)
+    if len(keep) < int(cfg["min_footprint"]):
+        return False
+    cols = {c: cols[c] for c in sorted(keep)}
+    level = min(y0 - fill, min(c[0] for c in cols.values()) - 1)
+    for (x, z), (top, orig, bottom) in cols.items():
+        done = False
+        for y in range(top, bottom - 1, -1):
+            f = fill_b.get(lv, rnd, x, y, z)
+            wet = f is not None and f >= 0 and y <= level
+            if not wet and any(P.fluid[lv.get(qx, y, qz)] for qx, qz in near((x, z))):
+                break
+            put = f if wet else air
+            for q in near((x, z)):
+                if barrier(lv, q[0], y, q[1]) or (q in cols and cols[q][2] <= y <= cols[q][0]) \
+                        or bname(lv.get(q[0], y, q[1])) == bname(put):
+                    continue
+                lv.set(q[0], y, q[1], orig)
+            lv.set(x, y, z, put)
+            if wet and y == bottom and not barrier(lv, x, y - 1, z) and bname(lv.get(x, y - 1, z)) != bname(put):
+                lv.set(x, y - 1, z, orig)
+            done = True
+        if done:
+            f = surf_b.get(lv, rnd, x, top, z)
+            if f is not None and f >= 0:
+                lv.set(x, top, z, f)
     return True
 
 
@@ -1169,8 +1295,10 @@ def _sp_height(xz, radius, scale, blunt):
     return h / 0.384 * radius
 
 
-@feature("large_dripstone")
+@feature("large_dripstone", "large_speleothem")
 def large_dripstone(ctx, lv, rnd, pos, cfg):
+    """(19/12) 26.4: LargeSpeleothemFeature = LargeDripstoneFeature with its block a parameter (base_block:
+    dripstone_block, packed_ice for the large icicles of the ice caves), checked on the bytecode."""
     from deco_core import float_provider, unwrap, HM_WS_WG
     cfg = _speleo_cfg(cfg)
 
@@ -1181,13 +1309,13 @@ def large_dripstone(ctx, lv, rnd, pos, cfg):
                     hs=float_provider(cfg["height_scale"]), ratio=f32(cfg["max_column_radius_to_cave_height_ratio"]),
                     ct_b=float_provider(cfg["stalactite_bluntness"]), gm_b=float_provider(cfg["stalagmite_bluntness"]),
                     wind=float_provider(cfg["wind_speed"]), wmin_r=int(cfg["min_radius_for_wind"]),
-                    wmin_b=f32(cfg["min_bluntness_for_wind"]))
+                    wmin_b=f32(cfg["min_bluntness_for_wind"]), base=_block_of(cfg["base_block"]))
     c = _c(ctx, cfg, "ldr", make)
     repl = c["repl"]
     if not _empty_or_water(lv.get(*pos)):
         return False
     col = _column_scan(lv, pos, c["rng"], _empty_or_water,
-                       lambda s: _is_base(s, "minecraft:dripstone_block", repl) or bname(s) == "minecraft:lava")
+                       lambda s: _is_base(s, c["base"], repl) or bname(s) == "minecraft:lava")
     if col is False or col[0] is None or col[1] is None:
         return False
     floor, ceil = col
@@ -1255,7 +1383,7 @@ def large_dripstone(ctx, lv, rnd, pos, cfg):
         return False
 
     def place(d):
-        dblock = P.state("minecraft:dripstone_block")
+        dblock = P.state(c["base"])
         base_stone = tag(ctx, "minecraft:base_stone_overworld")
         for dx in range(-d.r, d.r + 1):
             for dz in range(-d.r, d.r + 1):

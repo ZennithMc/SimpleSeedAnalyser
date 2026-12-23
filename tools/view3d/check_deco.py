@@ -100,6 +100,8 @@ for b, (cx0, cz0) in spec["biomes"].items():
                 tot += int(msk.sum()); eq = msk & (a == m); ok += int(eq.sum())
                 for zz, xx in zip(*np.nonzero(msk & (a != m))):
                     k = (m[zz, xx].split(":")[1], a[zz, xx].split(":")[1]); diff[k] += 1
+                    if os.environ.get("ALL"):              # (22/12) every block that differs
+                        print("  ", cx * 16 + int(xx), y - 64, cz * 16 + int(zz), *k)
                     where.setdefault(k, (cx * 16 + xx, y - 64, cz * 16 + zz))
     gt += tot; go += ok
     print(f"{b:24s} {tot:6d} {100.0 * ok / max(1, tot):6.2f}%  terrain {t1 - t0:.1f}s deco {t2 - t1:.1f}s  " +

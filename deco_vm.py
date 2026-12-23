@@ -18,7 +18,7 @@ NBM = 768
 
 (IP_CONST, IP_UNIFORM, IP_BIASED, IP_CLAMPED, IP_TRAP, IP_WEIGHTED, IP_CLAMPED_NORMAL) = range(1, 8)
 (HP_CONST, HP_UNIFORM, HP_TRAP, HP_BIASED, HP_VBIASED, HP_WEIGHTED) = range(20, 26)
-(PR_TRUE, PR_NOT, PR_ALL, PR_ANY, PR_BITMAP, PR_FLAG, PR_INSIDE, PR_SURVIVE, PR_STURDY) = range(40, 49)
+(PR_TRUE, PR_NOT, PR_ALL, PR_ANY, PR_BITMAP, PR_FLAG, PR_INSIDE, PR_SURVIVE, PR_STURDY, PR_BELOW_HM) = range(40, 50)
 (SP_SIMPLE, SP_WEIGHTED, SP_ROTATED, SP_RANDINT, SP_RULE, SP_PY, SP_NOISE) = range(60, 67)
 (PM_COUNT, PM_IN_SQUARE, PM_HEIGHT_RANGE, PM_HEIGHTMAP, PM_BIOME, PM_RARITY, PM_SWD, PM_SRT, PM_BPF,
  PM_ENV_SCAN, PM_RANDOM_OFFSET, PM_NOISE_COUNT, PM_NOISE_THRESHOLD, PM_FIXED, PM_OFFSET, PM_EVERY_LAYER,
@@ -27,7 +27,7 @@ PF = 120
 (CF_PY, CF_ORE, CF_SCATTERED_ORE, CF_SIMPLE_BLOCK, CF_RANDOM_PATCH, CF_BLOCK_COLUMN, CF_RANDOM_SELECTOR,
  CF_SIMPLE_RANDOM, CF_RANDOM_BOOL, CF_WEIGHTED, CF_SEQUENCE, CF_SEAGRASS, CF_KELP, CF_SEA_PICKLE, CF_SPRING,
  CF_DISK, CF_VINES, CF_BAMBOO, CF_NONE, CF_TREE, CF_VEG_PATCH, CF_MULTIFACE, CF_SCULK,
- CF_POINTED, CF_CLUSTER) = range(130, 155)
+ CF_POINTED, CF_CLUSTER, CF_CREVASSE) = range(130, 156)
 (FP_CONST, FP_UNIFORM, FP_CLAMPED_NORMAL, FP_TRAP) = range(180, 184)
 (SV_TRUE, SV_BUSH, SV_SNOW, SV_SEAGRASS, SV_KELP, SV_PICKLE, SV_CANE, SV_CACTUS, SV_LILY, SV_MUSHROOM,
  SV_PROPAGULE, SV_STURDY_BELOW, SV_NOT_AIR_BELOW, SV_CACTUS_FLOWER, SV_BAMBOO, SV_DRIPLEAF, SV_SPORE) = range(17)
@@ -302,6 +302,8 @@ class DecoVM:
             r = (SV_CACTUS, nb((T("minecraft:supports_cactus") or (T("minecraft:sand") | {"minecraft:cactus"})) | {"minecraft:cactus"}), 0, 0)
         elif name == "minecraft:lily_pad":
             r = (SV_LILY, nb({"minecraft:ice"}), 0, 0)
+        elif name in ("minecraft:brown_mushroom", "minecraft:red_mushroom") and self.ctx.w.mc >= 36:
+            r = (SV_STURDY_BELOW, 0, 0, 0)                     # (22/12) 26.4
         elif name in ("minecraft:brown_mushroom", "minecraft:red_mushroom"):
             r = (SV_MUSHROOM, nb(T("minecraft:overrides_mushroom_light_requirement", "minecraft:mushroom_grow_block")), 0, 0)
         elif name == "minecraft:mangrove_propagule":
@@ -314,7 +316,7 @@ class DecoVM:
         elif name in ("minecraft:dead_bush", "minecraft:short_dry_grass", "minecraft:tall_dry_grass"):
             r = (SV_BUSH, nb(T("minecraft:supports_dry_vegetation", "minecraft:dry_vegetation_may_place_on",
                                "minecraft:dead_bush_may_place_on") or (T("minecraft:sand") | T("minecraft:terracotta") | veg)), 0, 0)
-        elif name == "minecraft:leaf_litter":
+        elif name in ("minecraft:leaf_litter", "minecraft:ice_crystal"):      # (22/12) + 26.4's crystals (facing up)
             r = (SV_STURDY_BELOW, 0, 0, 0)
         elif name.endswith("_carpet"):
             r = (SV_NOT_AIR_BELOW, 0, 0, 0)
@@ -424,7 +426,12 @@ class DecoVM:
                 if f == "minecraft:empty":             # (27/11) Fluids.EMPTY: no fluid at all
                     want.add((0, True))
                     continue
-                want.add((1 if "water" in f else 2, "flowing" not in f))
+                k = 1 if "water" in f else 2
+                if self.ctx.w.mc >= 36:                # (22/12) 26.4: as deco_core.predicate
+                    src = (o.get("state") or {}).get("source")
+                    want |= {(k, b) for b in (True, False) if src is None or b == (str(src).lower() == "true")}
+                else:
+                    want.add((k, "flowing" not in f))
             want = frozenset(want)
             b = self.bitmap(("fluids", want), lambda s, w=want: ((0, True) in w) if P.fluid[s] == 0
                             else (P.fluid[s], bool(P.fluid_src[s])) in w)
@@ -440,6 +447,8 @@ class DecoVM:
             return self.emit(PR_SURVIVE, dx, dy, dz, s)
         if t == "minecraft:has_sturdy_face":
             return self.emit(PR_STURDY, dx, dy, dz, DIR_NAMES.index(o["direction"]))
+        if t == "minecraft:below_heightmap":         # (19/12) 26.4: y < the heightmap's height there
+            return self.emit(PR_BELOW_HM, dc.HM_NAMES[o["heightmap"]])
         raise Unsupported(t)
 
     def _place_variants(self, s):
@@ -613,7 +622,7 @@ class DecoVM:
         if t == "minecraft:heightmap":
             return self.emit(PM_HEIGHTMAP, HM_NAMES[o["heightmap"]])
         if t == "minecraft:biome":
-            return self.emit(PM_BIOME)
+            return self.emit(PM_BIOME, 1 if self.ctx.w.mc >= 36 else 0)
         if t == "minecraft:rarity_filter":
             return self.emit(PM_RARITY, fbits(f32(1.0 / f32(int(o["chance"])))))
         if t == "minecraft:surface_water_depth_filter":
@@ -772,6 +781,13 @@ class DecoVM:
         c2 = dcv._speleo_cfg(cfg)
         pn = self._pointed(cfg)
         pointed = dcv._block_of(c2["pointed_block"])
+        mode, water, att = dcv.cluster_options(cfg, self.ctx.w.mc)            # (22/12) 26.4
+        ats = []
+        if att and P.has_prop(P.id(pointed), "attached"):
+            ats = [P.state(pointed, {"vertical_direction": DIR_NAMES[tip], "thickness": th, "waterlogged": wl,
+                                     "attached": "true"})
+                   for tip in (0, 1) for th in ("tip_merge", "tip", "frustum", "middle", "base") for wl in ("false", "true")]
+            self.refresh()
         return self.emit(CF_CLUSTER, pn, self.int_p(c2["height"]), self.float_p(c2["wetness"]),
                          self.float_p(c2["density"]), self.int_p(c2["radius"]),
                          self.int_p(c2["speleothem_block_layer_thickness"]), int(c2["floor_to_ceiling_search_range"]),
@@ -780,7 +796,23 @@ class DecoVM:
                          int(c2["max_distance_from_edge_affecting_chance_of_speleothem"]),
                          int(c2["max_distance_from_center_affecting_height_bias"]),
                          self.names_bitmap(self.ctx.tags.get("minecraft:base_stone_overworld", ())),
-                         self.block_index("minecraft:lava"), P.state("minecraft:water"), self.block_index(pointed))
+                         self.block_index("minecraft:lava"), P.state("minecraft:water"), self.block_index(pointed),
+                         mode, water, 1 if ats else 0, *ats)
+
+    def _crevasse(self, cfg):
+        """(22/12) 26.4: the ice crevasse in C, as deco_cave.crevasse."""
+        def bm(o):
+            if tname(o) != "minecraft:matching_block_tag" or o.get("offset"):
+                raise Unsupported("crevasse blocks")
+            return self.names_bitmap(self.ctx.tags.get(o["tag"].lstrip("#"), ()))
+        if int(cfg["max_length"]) // 2 + int(cfg["max_width"]) > 23:           # CRV_R
+            raise Unsupported("crevasse size")
+        fb = lambda k: fbits(f32(cfg[k]))
+        return self.emit(CF_CREVASSE, self.int_p(cfg["carve_depth"]), self.int_p(cfg["fill_depth"]),
+                         int(cfg["max_length"]), int(cfg["max_width"]), int(cfg["min_footprint"]),
+                         int(cfg["cursor_surface_search_range"]), int(cfg["column_surface_search_range"]),
+                         fb("tapering"), fb("turn_factor"), fb("twistiness"), bm(cfg["carvable_blocks"]),
+                         bm(cfg["acceptable_barrier"]), self.state_p(cfg["fill_block"]), self.state_p(cfg["surface_block"]))
 
     def _sculk(self, cfg):
         """(04/12) sculk_patch (SculkSpreader at world generation) in C, as deco_cave.sculk_patch."""
@@ -838,7 +870,8 @@ class DecoVM:
                     tg += [b, kind, prob if kind >= 2 else fbits(prob), state_of(e["state"])]
             if len(tg) // 4 > 16:
                 raise Unsupported("ore targets")
-            return self.emit(CF_ORE if t == "ore" else CF_SCATTERED_ORE, int(cfg["size"]),
+            new = 0x10000 if t == "ore" and self.ctx.w.mc >= 36 else 0        # (22/12) ORE_264
+            return self.emit(CF_ORE if t == "ore" else CF_SCATTERED_ORE, int(cfg["size"]) | new,
                              fbits(f32(cfg.get("discard_chance_on_air_exposure", 0.0))), len(tg) // 4, *tg)
         if t == "simple_block":
             sp = self.state_p(cfg["to_place"], place=True)
@@ -918,6 +951,8 @@ class DecoVM:
             return self._pointed(cfg)
         if t in ("speleothem_cluster", "dripstone_cluster"):
             return self._cluster(cfg)
+        if t == "crevasse":                                    # (22/12) 26.4
+            return self._crevasse(cfg)
         if t == "tree":
             return self._tree(cfg)
         if t in ("vegetation_patch", "waterlogged_vegetation_patch"):
@@ -1023,7 +1058,7 @@ class DecoVM:
                          1 if three else 0, int(sz.get("limit", 1)), int(sz.get("lower_size", 0)),
                          int(sz.get("upper_size", 1)), int(sz.get("middle_size", 1)), int(sz.get("upper_limit", 1)),
                          int(mch) if mch is not None else 0, 1 if mch is not None else 0,
-                         root, len(decos), *decos)
+                         root, 1 if self.ctx.w.mc >= 36 else 0, len(decos), *decos)
 
     def _tree_deco(self, d):
         k = tname(d).replace("minecraft:", "")

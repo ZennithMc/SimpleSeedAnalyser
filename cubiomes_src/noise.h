@@ -59,6 +59,11 @@ void octaveInitBeta(OctaveNoise *noise, uint64_t *seed, PerlinNoise *octaves,
         int octcnt, double lac, double lacMul, double persist, double persistMul);
 int xOctaveInit(OctaveNoise *noise, Xoroshiro *xr, PerlinNoise *octaves,
         const double *amplitudes, int omin, int len, int nmax);
+/* SSA (clim): two xPerlinInit at once (same results), and xOctaveInitOne in
+ * two parts (the octave's RNG, then its amplitude / lacunarity) */
+void xPerlinInitPair(PerlinNoise *a, Xoroshiro *xa, PerlinNoise *b, Xoroshiro *xb);
+void xOctaveSeed(Xoroshiro *pxr, uint64_t xlo, uint64_t xhi, int omin, int i);
+void xOctaveSet(PerlinNoise *octave, const double *amplitudes, int omin, int len, int i);
 void xOctaveInitOne(PerlinNoise *octave, uint64_t xlo, uint64_t xhi,
         const double *amplitudes, int omin, int len, int i);
 

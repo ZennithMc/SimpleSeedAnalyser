@@ -396,6 +396,7 @@ class View3DGL(QOpenGLWindow):
         self._frame_ts = collections.deque(maxlen=800)     # (11/12) F3: when each frame was drawn
         # (12/12) F3 + F4: the CPU's time per pass (same names as the GPU's) and counters, summed until read
         self._cpu_acc, self._cpu_frames, self._t_stamp = {}, 0, 0.0
+        self._out_acc, self.out_ms = {}, {}          # (q509) « outside the frame »: swap, events
         self.dbg = collections.Counter()
         self._uid = 0
         self.frameSwapped.connect(self._swapped)
@@ -1200,6 +1201,12 @@ class View3DGL(QOpenGLWindow):
 
     def paintGL(self):
         """(12/12) the frame, then the overlays over it (unless grabbed for a screenshot)."""
+        t_in = time.perf_counter()
+        sw = getattr(self, "_sw_t", None)          # (q509) F3: the swap → this frame (Qt's events)
+        if self.details and sw is not None:
+            oa = self._out_acc
+            oa["events"] = oa.get("events", 0.0) + t_in - sw
+        self._sw_t = None
         self._paint_frame()
         if self.ok and not self._no_hud:
             t = time.perf_counter()
@@ -1213,11 +1220,14 @@ class View3DGL(QOpenGLWindow):
                 self._cpu_acc["hud"] = self._cpu_acc.get("hud", 0.0) + time.perf_counter() - t
         if self.details and self.ok:
             self._cpu_frames += 1
+        self._pt1 = time.perf_counter()
 
     def take_cpu(self):
         """(12/12) F3 + F4: the CPU's ms per frame for each part since the last call, and the counters; reset."""
         n = max(1, self._cpu_frames)
         cpu = {k: v * 1000.0 / n for k, v in self._cpu_acc.items()}
+        self.out_ms = {k: v * 1000.0 / n for k, v in self._out_acc.items()}
+        self._out_acc = {}
         dbg = dict(self.dbg)
         self._cpu_acc, self._cpu_frames = {}, 0
         self.dbg.clear()
@@ -2364,6 +2374,13 @@ class View3DGL(QOpenGLWindow):
         return self.max_fps <= 0 or (self.vsync and self.max_fps >= self.refresh_rate() - 0.5)
 
     def _swapped(self):
+        now = time.perf_counter()                   # (q509) F3: the end of paintGL → the swap done
+        p1 = getattr(self, "_pt1", None)
+        if self.details and p1 is not None:
+            oa = self._out_acc
+            oa["swap"] = oa.get("swap", 0.0) + now - p1
+        self._pt1 = None
+        self._sw_t = now
         if self._swap_driven():
             self._frame_step(time.perf_counter())
 

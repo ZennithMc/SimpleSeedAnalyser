@@ -499,7 +499,11 @@ class LootTablesView(QWidget):
         ver = self.version()
         w = QWidget(); lay = QVBoxLayout(w); lay.setContentsMargins(0, 0, 0, 0); lay.setSpacing(2)
         if tid is None:
-            self.h_title.setText("—"); self.h_group.setText(""); self.h_pools.setText("")
+            self.h_title.setText("—"); self.h_group.setText("")      # (23/12: a removed label was still set here)
+            while self.pills.count():
+                it = self.pills.takeAt(0)
+                if it.widget():
+                    it.widget().deleteLater()
             self.area.setWidget(w)
             return
         g, n = table_label(tid)
@@ -542,6 +546,7 @@ class LootTableDialog(QDialog):
                  tables=None, compute=None):
         super().__init__(parent)
         self.setWindowTitle("Loot tables")
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)      # (23/12) not kept once closed
         from PySide6.QtGui import QGuiApplication
         scr = (parent.screen() if parent is not None else None) or QGuiApplication.primaryScreen()
         av = scr.availableGeometry()

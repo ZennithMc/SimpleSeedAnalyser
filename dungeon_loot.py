@@ -66,7 +66,7 @@ def chunk_dungeons(seed, mc, cx, cz, neighbours=True, bands=False):
             r = buf[16 * i:16 * i + 16]
             ch = [tuple(r[7 + 4 * j:10 + 4 * j]) + (r[10 + 4 * j],) for j in range(r[6])]
             out.append((r[0], r[1], r[2], r[3], r[4], r[5], ch))
-    elif 22 <= mc <= 35:
+    elif 22 <= mc <= 36:
         import prefeatures118 as pf
         import mineshaft118 as ms
         try:
@@ -151,7 +151,7 @@ def area(seed, mc, x1, z1, x2, z2):
     """(1.18+) the dungeons of the chunks of a block box, each chunk decorated alone
     (the map: as the 1.16 one): [(x, y, z, j, o, mob, chests)]."""
     seed, mc = int(seed), int(mc)
-    if not 22 <= mc <= 35:
+    if not 22 <= mc <= 36:
         return []
     import prefeatures118 as pf
     chunks = [(cx, cz) for cz in range(z1 >> 4, (z2 >> 4) + 1) for cx in range(x1 >> 4, (x2 >> 4) + 1)]

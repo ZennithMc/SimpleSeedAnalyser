@@ -134,6 +134,7 @@ class MapView(QWidget):
     picked = Signal(dict)                    # area drawn in pick mode (see start_pick)
     pickCancelled = Signal()
     measureChanged = Signal(bool)            # measuring tool on / off
+    areaTick = Signal()                      # (q517) a biome being counted: its card
     f116Checked = Signal(object, object)     # (10/10) [(Feat, ok, detail)] | None, error
 
     MEASURE = True                           # the ruler tool exists on this map
@@ -172,21 +173,13 @@ class MapView(QWidget):
         self._arrow_key = None
         # session overlays: condition zones and result markers (world coords)
         self.zones = []       # dict(shape="circle"/"rect", cx, cz, r | x1, z1, x2, z2, color, label, active)
-        self.markers = []     # dict(x, z, label, color[, num, detail])
-        self.hit_style = "detailed"   # how numbered markers are drawn: simple / detailed
-        self.legend = []      # detailed: dict(num, name, color, where) per active condition
-        self.legend_top = 12
-        # detailed legend = a switchboard: click a row to show / hide that
-        # condition on the map, keep the button down and slide over the rows to
-        # switch many at once (99-condition sessions), right-click = only this
-        # one, click the title = all / none, wheel = scroll a long list.
+        # (q518) what a clicked result shows: groups of conditions, their panel and card
+        from .hits_view import HitsView
+        self.hits = HitsView(self)
+        self.hit_style = "detailed"           # simple / detailed
+        self.legend_top = 12                  # where the panel starts (under the Hits switch)
         self.legend_hidden = set()            # condition numbers not drawn
-        self.legend_scroll = 0                # first row shown
-        self._legend_rows = []                # [(QRectF, num)] of the last paint
-        self._legend_box = None               # QRectF of the last paint
-        self._legend_head = None              # QRectF of the title (all / none)
-        self._legend_drag = None              # None or (show?: bool, touched: set)
-        self._legend_drag_last = None
+        self.legend_scroll = 0                # the panel's, in pixels
         self._pick = None     # None or dict(kind="circle"/"rect"/"point", start=(wx, wz), cur=(wx, wz))
         # measuring tool (ruler): polylines in world coords, kept until cleared
         self.measuring = False
@@ -195,6 +188,9 @@ class MapView(QWidget):
         self._mhover = None                   # cursor (world) for the live segment
         self._mpress = None                   # press position (click vs drag)
         self._mdbl = False
+        self.areas = []                       # (q517) biomes measured: biome_area.BiomeArea
+        self._area_btns = []                  # [(QRectF of the card's ×, area)] of the last paint
+        self.areaTick.connect(self.update)
         self.pin = None                       # (x, z, label) from "Paste seed + coordinates"
         self._struct_counts = {}              # structures drawn in the last paint (legend)
         if link is not None:
@@ -322,6 +318,8 @@ class MapView(QWidget):
     def tp_command(self, x, z, y=None):
         """/tp to (x, z) in the dimension shown (execute in … for the Nether / End)."""
         yy = "~" if y is None else str(y)
+        if int(self.world.mc) < 16:                 # (q524) before 1.13: no @s, no « execute in »
+            return f"/tp {x} {yy} {z}"
         if self.dim == -1:
             return f"/execute in minecraft:the_nether run tp @s {x} {yy} {z}"
         if self.dim == 1:
@@ -569,11 +567,13 @@ class MapView(QWidget):
         self._icon_hits_w = []
         self._chest_hits = []                 # (31/10) (sx, sy, key, structure x, z, chest)
         self._area_hits = []                  # (31/10) (x0, z0, x1, z1, key, x, z, plan | None)
+        self._paint_areas(p)
         self._paint_structures(p)
         self._paint_selected(p)
         self._paint_zones(p)
         self._paint_pin(p)
         self._paint_measures(p)
+        self._paint_area_cards(p)
         self._paint_struct_legend(p)
         self._paint_scale_bar(p)
         if getattr(self, "_pieces_shown", False):
@@ -719,6 +719,8 @@ class MapView(QWidget):
                 if fetch:
                     self._layer_full = False          # (15/11) a tile still missing: drawn again
                 self._paint_fallback(p, noise, s, tx, tz, target)
+        if not noise and self.engine.surface_exact(s, self.dim):  # (q504) exact surface: heavy
+            exact = True
         if not animating and fetch and not exact:                  # prefetch ring
             ring, _ = self._visible_tiles(s, ring=1)
             seen = set(tiles)
@@ -892,7 +894,9 @@ class MapView(QWidget):
         if self.engine.seed_view:
             return self.F116_SEED_BPP[key]
         if key == "dungeon" and int(self.world.mc) >= 22:
-            return self.F116_MODERN_BPP
+            import feature116
+            if not feature116.ready(self.world.mc):         # (22/12) older libraries: slow
+                return self.F116_MODERN_BPP
         if key == "lava_lake" and self.ov.get("f116_surface_only", False):
             return self.F116_SURF_BPP
         return self.F116_MAX_BPP[key]
@@ -1110,6 +1114,8 @@ class MapView(QWidget):
             lib = self._ui_lib(cw.STRUCTURE_DIM.get(key, 0))
             if key == "bastion":
                 got = ("bb", lib.variant_bb(key, x, z))
+            elif key == "fortress" and int(self.world.mc) < 11:
+                got = ("pieces", [])             # (q524) exact from 1.8 (checked piece counts)
             else:
                 got = ("pieces", lib.struct_pieces(key, x, z))
             if len(cache) > 4000:
@@ -1331,6 +1337,8 @@ class MapView(QWidget):
 
     def _draw_footprint(self, p: QPainter, key, x, z):
         """Real size of a structure: solid = exact, dashed = approximate."""
+        if not self.world.full:                  # (q524) sizes and rotations: from 1.16
+            return
         from .struct_boxes import footprint
         fp = footprint(key, x, z, self.world.seed, getattr(self.world, "mc", None))
         if fp is None:
@@ -2211,10 +2219,6 @@ class MapView(QWidget):
         self.zones = list(zones or [])
         self.update()
 
-    def set_markers(self, markers):
-        self.markers = list(markers or [])
-        self.update()
-
     def start_pick(self, kind="circle", origin=None):
         """Let the user draw an area on the map. kind: 'circle' (drag from the
         centre), 'rect' (drag a corner to the other) or 'point' (click).
@@ -2246,13 +2250,13 @@ class MapView(QWidget):
         return dict(kind="rect", x1=x1, z1=z1, x2=x2, z2=z2)
 
     def _paint_zones(self, p: QPainter):
-        if not (self.zones or self.markers or self._pick):
+        if not (self.zones or self.hits.groups or self._pick):
             return
         p.save()
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         f = p.font(); f.setPointSizeF(8.5); f.setBold(True); p.setFont(f)
-        # (19/10) Simple follows what was hidden in Detailed's legend
-        hid = self.legend_hidden if (self.legend or self.hit_style == "simple") else ()
+        # (19/10) Simple follows what was hidden in Detailed's panel
+        hid = self.legend_hidden if self.hits.groups else ()
         dm = self.dim                     # (18/10) the zones of the dimension shown
         items = [zn for zn in self.zones if int(zn.get("dim", 0) or 0) == dm
                  and (not hid or zn.get("num") not in hid or zn.get("active"))]
@@ -2273,11 +2277,14 @@ class MapView(QWidget):
             pen = QPen(c, 2.0 if active else 1.3)
             if zn.get("dashed"):
                 pen.setStyle(Qt.PenStyle.DashLine)
-            p.setPen(pen); p.setBrush(fill)
+            p.setPen(pen); p.setBrush(Qt.BrushStyle.NoBrush if zn.get("hollow") else fill)
             if zn["shape"] == "circle":
                 x, y = self.to_screen(zn["cx"], zn["cz"])
                 rr = max(2.0, zn["r"] / self.bpp)
                 p.drawEllipse(QPointF(x, y), rr, rr)
+                if zn.get("r_min"):                      # (q532) a ring of any size: its smallest one
+                    p.setPen(QPen(c, pen.widthF(), Qt.PenStyle.DashLine))
+                    p.drawEllipse(QPointF(x, y), max(2.0, zn["r_min"] / self.bpp), max(2.0, zn["r_min"] / self.bpp))
                 tl = QPointF(x - rr * 0.707, y - rr * 0.707)
             else:
                 x1, y1 = self.to_screen(zn["x1"], zn["z1"])
@@ -2289,6 +2296,10 @@ class MapView(QWidget):
                 tl = rect.topLeft()
             if zn.get("grid"):
                 self._paint_spiral_grid(p, zn)
+            if zn.get("points"):                         # (q520) a ring iterator's
+                p.setPen(QPen(QColor(8, 12, 20, 210), 1.4)); p.setBrush(c)
+                for wx, wz in zn["points"]:
+                    p.drawEllipse(QPointF(*self.to_screen(wx + 0.5, wz + 0.5)), 4, 4)
             lab = zn.get("label")
             if lab:
                 fm = p.fontMetrics()
@@ -2299,12 +2310,10 @@ class MapView(QWidget):
                 p.drawRoundedRect(box, 4, 4)
                 p.setPen(c)
                 p.drawText(box, Qt.AlignmentFlag.AlignCenter, lab)
-        if self.hit_style == "simple":
-            self._paint_hit_badges(p)
-        else:
-            self._paint_hit_markers(p)
-        if self.legend:
-            self._paint_legend(p)
+        self.hits.place_panel()
+        self.hits.paint(p)
+        self.hits.paint_panel(p)
+        self.hits.paint_card(p)
         if self._pick and self._pick.get("start") is None:
             hint = {"circle": "Drag to draw the radius" + ("" if self._pick["origin"] is None
                                                           else " (centred on the parent)"),
@@ -2372,241 +2381,11 @@ class MapView(QWidget):
             p.fillRect(QRect(sx, sy - 3, 1, 7), ink)
         p.restore()
 
-    # ── result overlay: numbered hits ───────────────────────────────────────
-    def _num_pill(self, p, cx, cy, num, color, h=16):
-        """'#n' pill centred on (cx, cy), in the condition's colour."""
-        txt = f"#{num}"
-        w = max(h, p.fontMetrics().horizontalAdvance(txt) + 9)
-        r = QRectF(cx - w / 2, cy - h / 2, w, h)
-        c = QColor(color)
-        p.setPen(QPen(QColor(0, 0, 0, 190), 1.2)); p.setBrush(c)
-        p.drawRoundedRect(r, h / 2, h / 2)
-        lum = 0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue()
-        p.setPen(QColor("#10131a") if lum > 150 else QColor("#ffffff"))
-        p.drawText(r, Qt.AlignmentFlag.AlignCenter, txt)
-        return r
-
-    def _hit_groups(self):
-        """Markers on screen, grouped when they (nearly) coincide."""
-        groups = []
-        # (19/10) Simple follows what was hidden in Detailed's legend
-        hid = self.legend_hidden if (self.legend or self.hit_style == "simple") else ()
-        for m in self.markers:
-            if hid and m.get("num") in hid:
-                continue
-            if int(m.get("dim", 0) or 0) != self.dim:      # (18/10) other dimension
-                continue
-            x, y = self.to_screen(m["x"], m["z"])
-            if not (-30 <= x <= self.width() + 30 and -30 <= y <= self.height() + 30):
-                continue
-            for g in groups:
-                if abs(g["x"] - x) <= 10 and abs(g["y"] - y) <= 10:
-                    g["items"].append(m)
-                    break
-            else:
-                groups.append(dict(x=x, y=y, items=[m]))
-        return groups
-
-    def _paint_hit_badges(self, p):
-        """Simple mode: a dot at the exact spot + small '#n' pills above it."""
-        f = p.font(); f.setPointSizeF(7.2); f.setBold(True); p.setFont(f)
-        for g in self._hit_groups():
-            x, y = g["x"], g["y"]
-            p.setPen(QPen(QColor(0, 0, 0, 200), 1)); p.setBrush(QColor("#ffffff"))
-            p.drawEllipse(QPointF(x, y), 2.6, 2.6)
-            items = sorted(g["items"], key=lambda m: m.get("num", 0))
-            ws = [max(16, p.fontMetrics().horizontalAdvance(f"#{m.get('num', '?')}") + 9) for m in items]
-            tot = sum(ws) + 2 * (len(ws) - 1)
-            cx = x - tot / 2
-            for m, w in zip(items, ws):
-                self._num_pill(p, cx + w / 2, y - 13, m.get("num", "?"), m.get("color", theme.ACCENT))
-                cx += w + 2
-
-    def _paint_hit_markers(self, p):
-        """Detailed mode: crosshair at the exact spot, a '#n' pill, and a label
-        '#n name / X … Z …' placed where it overlaps nothing (leader line)."""
-        groups = self._hit_groups()
-        f = p.font(); f.setPointSizeF(7.2); f.setBold(True); p.setFont(f)
-        for g in groups:                        # crosshairs first (under the labels)
-            x, y = g["x"], g["y"]
-            c = QColor(g["items"][0].get("color", theme.ACCENT))
-            p.setPen(QPen(QColor(0, 0, 0, 160), 3)); p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawEllipse(QPointF(x, y), 6, 6)
-            p.setPen(QPen(c, 1.8)); p.drawEllipse(QPointF(x, y), 6, 6)
-            for a, b in (((-10, 0), (-4, 0)), ((4, 0), (10, 0)), ((0, -10), (0, -4)), ((0, 4), (0, 10))):
-                p.drawLine(QPointF(x + a[0], y + a[1]), QPointF(x + b[0], y + b[1]))
-        if not any(m.get("label") or m.get("num") for g in groups for m in g["items"]):
-            return
-        fb = QFont(self.font()); fb.setPointSizeF(8); fb.setBold(True)
-        fd = theme.mono_font(7.5)
-        placed = [QRectF(g["x"] - 11, g["y"] - 11, 22, 22) for g in groups]
-        for g in sorted(groups, key=lambda g: (g["y"], g["x"])):
-            x, y = g["x"], g["y"]
-            items = sorted(g["items"], key=lambda m: m.get("num", 0))
-            lines = []
-            for m in items:
-                lines.append((m, m.get("label") or "", m.get("detail") or ""))
-            p.setFont(fb); fmb = p.fontMetrics()
-            p.setFont(fd); fmd = p.fontMetrics()
-            pill_w = 26
-            w = 12 + max(pill_w + 4 + max(fmb.horizontalAdvance(t) for _m, t, _d in lines),
-                         fmd.horizontalAdvance(lines[0][2]) + pill_w + 4)
-            row_h = 16
-            h = 8 + row_h * len(lines) + (13 if lines[0][2] else 0)
-            box = None
-            for k in range(40):                 # right / left of the spot, then further down
-                dy = (k // 4) * (h * 0.6 + 4)
-                for dx_sign, up in ((1, 1), (1, 0), (-1, 1), (-1, 0)):
-                    bx = x + 16 if dx_sign > 0 else x - 16 - w
-                    by = (y - h - 6 if up else y + 6) + (dy if not up else -dy)
-                    cand = QRectF(bx, by, w, h)
-                    if all(not cand.intersects(r) for r in placed) and \
-                            cand.left() > -w / 2 and cand.right() < self.width() + w / 2:
-                        box = cand
-                        break
-                if box is not None:
-                    break
-            if box is None:
-                box = QRectF(x + 16, y + 6, w, h)
-            placed.append(box.adjusted(-3, -3, 3, 3))
-            # leader line from the spot to the box
-            anchor = QPointF(box.left() if box.left() > x else box.right(),
-                             min(max(y, box.top() + 8), box.bottom() - 8))
-            p.setPen(QPen(QColor(0, 0, 0, 140), 3)); p.drawLine(QPointF(x, y), anchor)
-            p.setPen(QPen(QColor(theme.TEXT2), 1.2)); p.drawLine(QPointF(x, y), anchor)
-            # (08/10) lighter, so the map under the bubbles stays readable
-            bg = QColor(theme.BG1); bg.setAlpha(150)
-            ln = QColor(theme.LINE2); ln.setAlpha(170)
-            p.setPen(QPen(ln, 1)); p.setBrush(bg)
-            p.drawRoundedRect(box, 5, 5)
-            yy = box.top() + 4
-            for m, t, _d in lines:
-                p.setFont(fb)
-                self._num_pill(p, box.left() + 6 + pill_w / 2, yy + row_h / 2, m.get("num", "?"),
-                               m.get("color", theme.ACCENT), h=14)
-                p.setFont(fb); p.setPen(QColor(theme.TEXT))
-                p.drawText(QRectF(box.left() + 10 + pill_w, yy, w, row_h),
-                           Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, t)
-                yy += row_h
-            if lines[0][2]:
-                p.setFont(fd); p.setPen(QColor(theme.TEXT2))
-                p.drawText(QRectF(box.left() + 10 + pill_w, yy - 1, w, 13),
-                           Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, lines[0][2])
-
-    def _paint_legend(self, p):
-        """Detailed mode: every active condition, its number and where it was
-        satisfied (✓ container passed, — not located). Clickable: see
-        legend_hidden (hidden rows are dimmed, their zone / marker not drawn)."""
-        rows = self.legend
-        hid = self.legend_hidden
-        fb = QFont(self.font()); fb.setPointSizeF(8.5); fb.setBold(False)
-        fp = QFont(self.font()); fp.setPointSizeF(7.2); fp.setBold(True)
-        fd = theme.mono_font(7.5)
-        p.setFont(fb); fmb = p.fontMetrics()
-        p.setFont(fd); fmd = p.fontMetrics()
-        row_h = 18
-        top = self.legend_top
-        avail = max(row_h * 3, self.height() - top - 60)
-        nfit = max(1, int((avail - 48) // row_h))
-        scroll = max(0, min(self.legend_scroll, max(0, len(rows) - nfit)))
-        self.legend_scroll = scroll
-        shown = rows[scroll:scroll + nfit]
-        above, below = scroll, max(0, len(rows) - scroll - len(shown))
-        name_w = min(190, max(fmb.horizontalAdvance(r["name"]) for r in rows))
-        where_w = max(fmd.horizontalAdvance(r["where"]) for r in rows)
-        title = f"CONDITIONS · {len(rows) - len(hid & {r['num'] for r in rows})}/{len(rows)} shown"
-        p.setFont(fp)
-        w = max(10 + 30 + 6 + name_w + 12 + where_w + 10, p.fontMetrics().horizontalAdvance(title) + 60)
-        extra = (1 if above else 0) + (1 if below else 0)
-        h = 26 + row_h * (len(shown) + extra) + 4
-        box = QRectF(self.width() - w - 12, top, w, h)
-        self._legend_box = box
-        self._legend_rows = []
-        bg = QColor(theme.BG1); bg.setAlpha(235)
-        p.setPen(QPen(QColor(theme.LINE2), 1)); p.setBrush(bg)
-        p.drawRoundedRect(box, 8, 8)
-        self._legend_head = QRectF(box.left(), box.top(), w, 22)
-        p.setFont(fp); p.setPen(QColor(theme.TEXT3))
-        p.drawText(QRectF(box.left() + 10, box.top() + 5, w - 20, 16),
-                   Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, title)
-        p.setPen(QColor(theme.ACCENT))
-        p.drawText(QRectF(box.left() + 10, box.top() + 5, w - 20, 16),
-                   Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
-                   "all" if hid else "none")
-        y = box.top() + 24
-        if above:
-            p.setFont(fb); p.setPen(QColor(theme.TEXT3))
-            p.drawText(QRectF(box.left() + 46, y, w - 56, row_h),
-                       Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, f"▲ {above} more (wheel)")
-            y += row_h
-        for r in shown:
-            off = r["num"] in hid
-            rr = QRectF(box.left() + 4, y, w - 8, row_h)
-            self._legend_rows.append((rr, r["num"]))
-            p.setFont(fp)
-            p.setOpacity(0.35 if off else 1.0)
-            self._num_pill(p, box.left() + 10 + 15, y + row_h / 2, r["num"],
-                           theme.TEXT3 if off else r["color"], h=14)
-            p.setFont(fb)
-            p.setPen(QColor(theme.TEXT if (r["where"] != "—" and not off) else theme.TEXT3))
-            name = fmb.elidedText(r["name"], Qt.TextElideMode.ElideRight, int(name_w))
-            p.drawText(QRectF(box.left() + 46, y, name_w, row_h),
-                       Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, name)
-            p.setFont(fd); p.setPen(QColor(theme.TEXT2 if (r["where"] != "—" and not off) else theme.TEXT3))
-            p.drawText(QRectF(box.right() - 10 - where_w, y, where_w, row_h),
-                       Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, r["where"])
-            p.setOpacity(1.0)
-            y += row_h
-        if below:
-            p.setFont(fb); p.setPen(QColor(theme.TEXT3))
-            p.drawText(QRectF(box.left() + 46, y, w - 56, row_h),
-                       Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, f"▼ {below} more (wheel)")
-
-    # ── legend interaction ──────────────────────────────────────────────────
-    def _legend_hit(self, pos):
-        """'row' + num, 'head', 'box' (inside the legend) or None."""
-        if not self.legend or self._legend_box is None or not self._legend_box.contains(pos):
-            return None, None
-        for rr, num in self._legend_rows:
-            if rr.contains(pos):
-                return "row", num
-        if self._legend_head is not None and self._legend_head.contains(pos):
-            return "head", None
-        return "box", None
-
-    def _legend_set(self, num, show):
-        if show:
-            self.legend_hidden.discard(num)
-        else:
-            self.legend_hidden.add(num)
-
-    def _legend_press(self, e):
-        """True if the press was for the legend (then the map does not pan)."""
-        kind, num = self._legend_hit(e.position())
-        if kind is None:
-            return False
-        nums = [r["num"] for r in self.legend]
-        if e.button() == Qt.MouseButton.RightButton:
-            if kind == "row":                   # only this one (again: all)
-                others = set(nums) - {num}
-                if self.legend_hidden == others:
-                    self.legend_hidden = set()
-                else:
-                    self.legend_hidden = others
-        elif e.button() == Qt.MouseButton.LeftButton:
-            if kind == "head":
-                self.legend_hidden = set() if self.legend_hidden else set(nums)
-            elif kind == "row":
-                show = num in self.legend_hidden
-                self._legend_set(num, show)
-                self._legend_drag = (show, {num})
-                self._legend_drag_last = num
-        self.update()
-        return True
-
     def legend_reset(self):
+        """The conditions changed: nothing hidden, every group of the hits panel closed."""
         self.legend_hidden = set()
         self.legend_scroll = 0
+        self.hits.reset()
         self.update()
 
     def _draw_eye_badge(self, p: QPainter, x, z, eyes):
@@ -2947,7 +2726,7 @@ class MapView(QWidget):
             zoomed_out = self.bpp > _struct_limit(key)
             rows.append((key, struct_icons.label(key),
                          None if zoomed_out else self._struct_counts.get(key, 0)))
-            if key == "village":
+            if key == "village" and int(self.world.mc) >= 13:        # (q524) from 1.10
                 rows.append(("zombie_village", struct_icons.label("zombie_village"),
                              None if zoomed_out else self._struct_counts.get("zombie_village", 0)))
             if key == "igloo":
@@ -3106,6 +2885,159 @@ class MapView(QWidget):
         p.drawText(r, Qt.AlignmentFlag.AlignCenter, text)
         return r
 
+    # ── (q517) the size of a biome ──────────────────────────────────────────
+    def measure_biome(self, x, z, scale):
+        """Counts the biome patch at (x, z), at 1:scale, and outlines it (its own threads)."""
+        import threading
+        from .biome_area import BiomeArea
+        a = BiomeArea(self.world.key, self.engine.biome_y_on(self.dim), self.dim, x, z, scale)
+        self._shown_areas()                                      # (the other seeds' are dropped)
+        for b in [b for b in self.areas if (b.x, b.z, b.dim) == (a.x, a.z, a.dim)]:
+            self.remove_area(b)
+        self.areas.append(a)
+        last = [0.0]
+
+        def tick():
+            t = time.monotonic()
+            if t - last[0] > 0.12:
+                last[0] = t
+                self._area_tick()
+
+        def work():
+            a.run(tick)
+            self._area_tick()
+        threading.Thread(target=work, daemon=True, name="biome area").start()
+        self.update()
+        return a
+
+    def can_measure_biome(self, scale=4):
+        """Not where a dimension has one biome only; 1:1: the End's edges are known from 1.15."""
+        mc = int(self.world.mc)
+        # (q524) the End: several biomes from 1.13 (before 1.15 one per chunk: exact too)
+        return not (self.engine.seed_view or (self.dim == -1 and mc < 19) or (self.dim == 1 and mc < 16))
+
+    def _area_tick(self):
+        try:
+            self.areaTick.emit()
+        except RuntimeError:                                     # the map is gone
+            pass
+
+    def remove_area(self, a):
+        a.cancel.set()
+        if a in self.areas:
+            self.areas.remove(a)
+        self.update()
+
+    def clear_areas(self):
+        for a in list(self.areas):
+            self.remove_area(a)
+
+    def _shown_areas(self):
+        for a in [a for a in self.areas if a.world_key != self.world.key]:
+            self.remove_area(a)
+        return [] if self.engine.seed_view else [a for a in self.areas if a.dim == self.dim]
+
+    def _biome_colour(self, bid):
+        try:
+            r, g, b = cw.BIOME_COLORS[int(bid)][:3]
+            return QColor(int(r), int(g), int(b))
+        except Exception:
+            return QColor(theme.ACCENT)
+
+    def _paint_areas(self, p):
+        """The outlines: thick, white on dark, whatever the biome's colour."""
+        shown = [a for a in self._shown_areas() if a.masks]
+        if not shown:
+            return
+        x0, z0 = self.to_world(0, 0)
+        x1, z1 = self.to_world(self.width(), self.height())
+        p.save()
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        for a in shown:
+            lv, w = a.level(self.bpp), a.n * a.scale
+            todo = [(self.to_screen(t[0] * w, t[1] * w), a.path(t, lv)) for t in a.visible(x0, z0, x1, z1)]
+            for col, px in ((QColor(10, 14, 22, 215), 6.6), (QColor("#ffffff"), 3.4)):
+                pen = QPen(col, px)
+                pen.setCosmetic(True)
+                pen.setCapStyle(Qt.PenCapStyle.SquareCap)       # (15 times faster than round; the corners are square)
+                p.setPen(pen)
+                for (sx, sy), path in todo:
+                    p.save()
+                    p.translate(sx, sy)
+                    p.scale(1 / self.bpp, 1 / self.bpp)
+                    p.drawPath(path)
+                    p.restore()
+        p.restore()
+
+    def _paint_area_cards(self, p):
+        self._area_btns = []
+        shown = self._shown_areas()
+        if not shown:
+            return
+        num = lambda v: f"{int(v):,}".replace(",", "\u202f")
+        p.save()
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        fn, fb, fs = theme.ui_font(8.8, QFont.Weight.DemiBold), theme.num_font(13, QFont.Weight.Bold), theme.ui_font(8)
+        for a in shown:
+            x, y = self.to_screen(a.x + 0.5, a.z + 0.5)
+            if not (-260 < x < self.width() + 40 and -90 < y < self.height() + 90):
+                continue
+            name = self._biome_name(a.biome) if a.biome is not None else "Biome"
+            cut = a.state in ("cancelled", "big")
+            big = "Not counted" if a.state == "error" else (
+                ("over " if cut else "") + num(a.blocks) + " blocks")
+            if a.state == "run":
+                sub = "counting…"
+            elif a.state == "error":
+                sub = a.error[:60]
+            else:
+                sub = ("1:1 · every block" if a.scale == 1 else "1:4 · cells of 4 × 4 blocks")
+                if a.state == "big":
+                    sub = "stopped: too large"
+                elif a.box:
+                    sub += "  ·  {} × {}".format(*(num(v) for v in a.size()))
+                if a.read_y:
+                    sub += f"  ·  {a.read_y}"
+            w = max(QFontMetrics(fn).horizontalAdvance(name) + 62, QFontMetrics(fb).horizontalAdvance(big) + 26,
+                    QFontMetrics(fs).horizontalAdvance(sub) + 26)
+            h = 72
+            r = QRectF(x + 14, y - h - 12, w, h)
+            if r.top() < 44:
+                r.moveTop(y + 14)
+            if r.right() > self.width() - 8 - self.right_inset:
+                r.moveRight(x - 14)
+            p.setPen(Qt.PenStyle.NoPen)
+            for k in range(5):
+                p.setBrush(QColor(0, 0, 0, 16)); p.drawRoundedRect(r.adjusted(-k, 1 - k, k, 2 + k), 11 + k, 11 + k)
+            bg = QColor(theme.BG1); bg.setAlpha(244)
+            p.setPen(QPen(QColor(theme.LINE2), 1)); p.setBrush(bg); p.drawRoundedRect(r, 10, 10)
+            p.setPen(QPen(QColor(10, 14, 22, 215), 4)); p.setBrush(QColor("#ffffff"))     # the block asked for
+            p.drawEllipse(QPointF(x, y), 3.4, 3.4)
+            p.setPen(QPen(QColor(255, 255, 255, 120), 1)); p.setBrush(self._biome_colour(a.biome))
+            p.drawRoundedRect(QRectF(r.left() + 13, r.top() + 11, 12, 12), 3.5, 3.5)
+            left = Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft
+            p.setFont(fn); p.setPen(QColor(theme.TEXT))
+            p.drawText(QRectF(r.left() + 32, r.top() + 7, w, 20), left, name)
+            p.setFont(fb); p.setPen(QColor(theme.TEXT if a.state == "done" else theme.TEXT2))
+            p.drawText(QRectF(r.left() + 13, r.top() + 26, w, 24), left, big)
+            p.setFont(fs); p.setPen(QColor(theme.TEXT3))
+            p.drawText(QRectF(r.left() + 13, r.top() + 49, w, 16), left, sub)
+            b = QRectF(r.right() - 26, r.top() + 7, 20, 20)
+            hot = getattr(self, "_hover_pos", None) is not None and b.contains(self._hover_pos)
+            p.setPen(QPen(QColor(theme.TEXT if hot else theme.TEXT3), 1.6))
+            p.drawLine(b.topLeft() + QPointF(6, 6), b.bottomRight() - QPointF(6, 6))
+            p.drawLine(b.topRight() + QPointF(-6, 6), b.bottomLeft() + QPointF(6, -6))
+            self._area_btns.append((b, a))
+        p.restore()
+
+    def _biome_name(self, bid):
+        try:
+            from biome_catalog import biome_name_for
+            return biome_name_for(int(self.world.mc), int(bid))
+        except Exception:
+            return cw.BIOME_NAMES.get(bid, f"biome {bid}")
+
     # ── measuring tool ──────────────────────────────────────────────────────
     MEASURE_COLOR = "#ffd24a"
 
@@ -3132,6 +3064,10 @@ class MapView(QWidget):
     def _measure_point(self, pos, shift):
         x, z = self.to_world(pos.x(), pos.y())
         x, z = math.floor(x) + 0.5, math.floor(z) + 0.5      # block centres
+        if len(self._mcur) >= 3:                             # (q517) back on the first point: closes
+            fx, fy = self.to_screen(*self._mcur[0])
+            if math.hypot(pos.x() - fx, pos.y() - fy) <= 14:
+                return self._mcur[0]
         if shift and self._mcur:
             ax, az = self._mcur[-1]
             dx, dz = x - ax, z - az
@@ -3164,8 +3100,13 @@ class MapView(QWidget):
         halo = QPen(QColor(0, 0, 0, 160), 4.2); halo.setCapStyle(Qt.PenCapStyle.RoundCap)
         line = QPen(col, 2); line.setStyle(Qt.PenStyle.DashLine); line.setDashPattern([5, 3])
         f = theme.mono_font(8)
+        closed = lambda q: len(q) >= 4 and q[0] == q[-1]
         for pts, is_live in [(m, False) for m in self.measures] + ([(live, True)] if len(live) >= 1 else []):
             sp = [QPointF(*self.to_screen(x, z)) for x, z in pts]
+            if closed(pts):                                  # (q517) a closed shape: its area
+                tint = QColor(col); tint.setAlpha(46)
+                p.setPen(Qt.PenStyle.NoPen); p.setBrush(tint); p.drawPolygon(sp)
+                p.setBrush(Qt.BrushStyle.NoBrush)
             for pen in (halo, line):
                 p.setPen(pen)
                 for a, b in zip(sp, sp[1:]):
@@ -3173,6 +3114,18 @@ class MapView(QWidget):
             p.setPen(QPen(QColor(255, 255, 255), 1.2)); p.setBrush(col)
             for q in sp[:len(sp) - (1 if is_live and len(sp) > 1 else 0)]:
                 p.drawEllipse(q, 3.6, 3.6)
+            if is_live and len(self._mcur) >= 3:             # (q521) where it closes, and what it holds so far
+                on = closed(pts)
+                p.setBrush(col if on else Qt.BrushStyle.NoBrush); p.setPen(QPen(QColor(255, 255, 255), 2))
+                p.drawEllipse(sp[0], 8 if on else 6.5, 8 if on else 6.5)
+                if not on:
+                    tint = QColor(col); tint.setAlpha(26)
+                    p.setPen(Qt.PenStyle.NoPen); p.setBrush(tint); p.drawPolygon(sp)
+                    q = pts + [pts[0]]
+                    area = abs(sum(a[0] * b[1] - b[0] * a[1] for a, b in zip(q, q[1:]))) / 2
+                    x0 = sum(s_.x() for s_ in sp) / len(sp); y0 = sum(s_.y() for s_ in sp) / len(sp)
+                    self._label_pill(p, QPointF(x0, y0), f"{area:,.0f} blocks² if closed".replace(",", " "),
+                                     QColor(theme.TEXT2), QColor(theme.LINE2), theme.mono_font(7.5))
             # per-segment length (only when there is room for it)
             if len(pts) > 2 or not is_live:
                 for (a, b), (qa, qb) in zip(zip(pts, pts[1:]), zip(sp, sp[1:])):
@@ -3181,7 +3134,12 @@ class MapView(QWidget):
                     d = math.hypot(b[0] - a[0], b[1] - a[1])
                     self._label_pill(p, (qa + qb) / 2, _fmt_blocks(d), QColor(theme.TEXT2),
                                      QColor(theme.LINE2), theme.mono_font(7.5))
-            if len(pts) >= 2:
+            if closed(pts):
+                area = abs(sum(a[0] * b[1] - b[0] * a[1] for a, b in zip(pts, pts[1:]))) / 2
+                q = QPointF(sum(s_.x() for s_ in sp[:-1]) / (len(sp) - 1), sum(s_.y() for s_ in sp[:-1]) / (len(sp) - 1))
+                self._label_pill(p, q, f"Area {area:,.0f} blocks²   ·   around {self._plen(pts):,.0f}".replace(",", " "),
+                                 col, col, f)
+            elif len(pts) >= 2:
                 tot = self._plen(pts)
                 (ax, az), (bx, bz) = pts[0], pts[-1]
                 if len(pts) == 2:
@@ -3193,7 +3151,8 @@ class MapView(QWidget):
                 dy = -18 if end.y() > 40 else 20
                 self._label_pill(p, QPointF(end.x(), end.y() + dy), txt, col, col, f)
         if self.measuring:
-            hint = ("Measure — click: add a point · double-click / Enter / right-click: finish · "
+            hint = ("Measure — click: add a point · on the first point: close, for the area · "
+                    "double-click / Enter / right-click: finish · "
                     "Shift: straight · Backspace: undo · Esc: leave")
             if not self._mcur:
                 hint = "Measure — click on the map to start · Esc or M: leave the tool"
@@ -3325,8 +3284,13 @@ class MapView(QWidget):
             elif e.button() == Qt.MouseButton.RightButton:
                 self.cancel_pick()
             return
-        if self._legend_press(e):
+        if self.hits.press(e):
             return
+        if e.button() == Qt.MouseButton.LeftButton:          # (q517) the × of a biome's card
+            for b, a in self._area_btns:
+                if b.contains(e.position()):
+                    self.remove_area(a)
+                    return
         if self.measuring and e.button() == Qt.MouseButton.LeftButton:
             self._mpress = e.position()              # a click adds a point, a drag pans
         if e.button() == Qt.MouseButton.LeftButton:
@@ -3337,31 +3301,17 @@ class MapView(QWidget):
 
     def mouseMoveEvent(self, e):
         pos = e.position()
-        if self._legend_drag is not None:       # sliding over the rows, button down
-            kind, num = self._legend_hit(pos)
-            show, touched = self._legend_drag
-            if kind == "row":
-                # every row between the last one and this one (a fast slide
-                # skips rows between two mouse events)
-                idx = [n for _r, n in self._legend_rows]
-                last = self._legend_drag_last if self._legend_drag_last in idx else num
-                a, b = sorted((idx.index(last), idx.index(num)))
-                for n in idx[a:b + 1]:
-                    if n not in touched:
-                        touched.add(n)
-                        self._legend_set(n, show)
-                self._legend_drag_last = num
-                self.update()
+        if self.hits.slide(pos):                # hiding / showing rows, button down
             return
-        if self._drag is None and self.legend:
-            kind, _n = self._legend_hit(pos)
-            want = Qt.CursorShape.PointingHandCursor if kind in ("row", "head") else None
-            if want is not None:
-                if self.cursor().shape() != want:
-                    self.setCursor(want)
+        if self._drag is None and self._pick is None and self.hits.groups:
+            over = self.hits.hover(pos)
+            shape = self.cursor().shape()
+            if over:
+                if shape != Qt.CursorShape.PointingHandCursor:
+                    self.setCursor(Qt.CursorShape.PointingHandCursor)
                 self._readout.hide()
                 return
-            if self.cursor().shape() == Qt.CursorShape.PointingHandCursor:
+            if shape == Qt.CursorShape.PointingHandCursor:
                 self.setCursor(Qt.CursorShape.CrossCursor)
         if self._pick is not None and self._pick.get("start") is not None:
             self._pick["cur"] = self.to_world(pos.x(), pos.y())
@@ -3393,8 +3343,7 @@ class MapView(QWidget):
             self._hover_timer.start()
 
     def mouseReleaseEvent(self, e):
-        if self._legend_drag is not None:
-            self._legend_drag = None
+        if self.hits.release():
             return
         if self._pick is not None and self._pick.get("start") is not None \
                 and e.button() == Qt.MouseButton.LeftButton:
@@ -3413,6 +3362,8 @@ class MapView(QWidget):
                                          bool(e.modifiers() & Qt.KeyboardModifier.ShiftModifier))
                 if not self._mcur or pt != self._mcur[-1]:
                     self._mcur.append(pt)
+                    if len(self._mcur) >= 4 and pt == self._mcur[0]:
+                        self._measure_finish()               # closed
                 self._drag = None
                 self._vel = (0.0, 0.0)
                 self.setCursor(Qt.CursorShape.CrossCursor)
@@ -3441,7 +3392,7 @@ class MapView(QWidget):
                 self._vel = (0.0, 0.0)
 
     def mouseDoubleClickEvent(self, e):
-        if self._legend_press(e):               # a quick 2nd click on the legend
+        if self.hits.press(e):                  # a quick 2nd click on the panel
             return                              # switches again (no zoom)
         if self.measuring:                      # the 1st click placed the end point
             if e.button() == Qt.MouseButton.LeftButton:
@@ -3456,10 +3407,7 @@ class MapView(QWidget):
 
     def wheelEvent(self, e):
         d = e.angleDelta().y() or e.pixelDelta().y()
-        if d and self._legend_hit(e.position())[0] is not None:
-            step = max(1, abs(d) // 40)
-            self.legend_scroll = max(0, self.legend_scroll - step if d > 0 else self.legend_scroll + step)
-            self.update()
+        if d and self.hits.wheel(e, d):
             return
         if d:
             try:
@@ -3471,6 +3419,7 @@ class MapView(QWidget):
 
     def leaveEvent(self, _e):
         self._readout.hide()
+        self.hits.leave()
 
     def keyPressEvent(self, e):
         k = e.key()
@@ -3601,10 +3550,24 @@ class MapView(QWidget):
         if sh is not None:
             a_sh = m.addAction(struct_icons.icon("stronghold", 16), f"Stronghold details  ({sh[0]}, {sh[1]})…")
             a_all = m.addAction("All strongholds of this seed…")
+            if not self.world.full:                  # (q524) its rooms are known from 1.16
+                a_sh.setText(f"Stronghold  ({sh[0]}, {sh[1]})"); a_sh.setEnabled(False)
+                a_all.setVisible(False)
             m.addSeparator()
         a_clim = None
         if self.dim == 0 and self.world.mc >= cw.MC_VERSIONS["Java 1.18"]:   # (19/10)
             a_clim = m.addAction(f"Climate requirements of {self._biome_at(x, z)}…")
+        # (q517) the biome's size, with its outline
+        a_s1 = a_s4 = a_sc = None
+        if self.MEASURE and self.can_measure_biome():
+            sub = m.addMenu(icons.icon("biome_size", 16), f"Size of this {self._biome_at(x, z)}".replace("&", "&&"))
+            a_s1 = sub.addAction("1:1  —  exact, every block")
+            a_s1.setEnabled(self.can_measure_biome(1))
+            a_s4 = sub.addAction("1:4  —  fast, cells of 4 × 4 blocks")
+            if self._shown_areas():
+                sub.addSeparator()
+                a_sc = sub.addAction("Remove the outlines")
+        if a_clim is not None or a_s4 is not None:
             m.addSeparator()
         a1 = m.addAction(f"Copy coordinates   {x}, {z}")
         a2 = m.addAction("Copy /tp command" + {-1: "  (Nether)", 1: "  (End)"}.get(self.dim, ""))
@@ -3627,6 +3590,12 @@ class MapView(QWidget):
         act = m.exec(e.globalPos())
         if want_3d:
             self.open_3d(x, z)
+            return
+        if act is not None and act in (a_s1, a_s4):
+            self.measure_biome(x, z, 1 if act is a_s1 else 4)
+            return
+        if act is not None and act is a_sc:
+            self.clear_areas()
             return
         if act is not None and act is a_clim:
             self.show_biome_climate(x, z)
@@ -3716,18 +3685,46 @@ class MapView(QWidget):
             self._ui_libs[key] = lib
         return lib
 
-    def _biome_at(self, x, z):
+    def biome_read_y(self, x, z):
+        """(q504) The block y the map reads the biome of (x, z) at (Layers → Biomes at), or
+        None at the top (as before). Surface: the exact terrain when the map shows 1:1 tiles,
+        the approximate height otherwise (as the tiles)."""
+        by = self.engine.biome_y_on(self.dim)
+        if by[0] == "top":
+            return None
+        if by[0] == "fixed":
+            return int(by[1])
+        if self.engine.surface_exact(self._tile_scale(False), self.dim):
+            key = (self.world.key, "terrain")
+            eng = self._ui_libs.get(key)
+            if eng is None:
+                import terrain
+                eng = terrain.TerrainEngine(self.world.seed, self.world.mc, bool(self.world.key[2]))
+                self._ui_libs[key] = eng
+            y = eng.exact_y(x, z, caves=True)
+        else:
+            y = int(math.floor(self._ui_lib(0).approx_height(x, z)))
+        return max(-64, min(319, int(y)))
+
+    def _biome_at(self, x, z, with_y=False):
         dim = self.dim
         scale = 1 if (dim or self.world.mc >= cw.MC_VERSIONS["Java 1.18"]) else 4
+        y = None
         try:
-            bid = self._ui_lib(dim).get_biome_at(x, z, scale=scale, y=(0 if dim else 320))
+            y = self.biome_read_y(x, z)
+        except Exception:
+            y = None
+        try:
+            bid = self._ui_lib(dim).get_biome_at(x, z, scale=scale,
+                                                 y=(64 if dim else 320 if y is None else y))
         except Exception:
             return "?"
         try:                        # (17/10) the version's own name (Mountains in 1.16…)
             from biome_catalog import biome_name_for
-            return biome_name_for(int(self.world.mc), int(bid))
+            name = biome_name_for(int(self.world.mc), int(bid))
         except Exception:
-            return cw.BIOME_NAMES.get(bid, f"biome {bid}")
+            name = cw.BIOME_NAMES.get(bid, f"biome {bid}")
+        return f"{name} (Y {y})" if (with_y and y is not None) else name
 
     def _noise_at(self, x, z):
         noise = self.ov["noise"]
@@ -3769,7 +3766,7 @@ class MapView(QWidget):
         if self._hover_pos is None or not self.rect().contains(self._hover_pos.toPoint()):
             return
         x, z = (int(math.floor(v)) for v in self.to_world(self._hover_pos.x(), self._hover_pos.y()))
-        name = self._biome_at(x, z)
+        name = self._biome_at(x, z, with_y=True)
         extra = self._noise_at(x, z) if (self.ov["noise"] and self.dim == 0) else ""
         if self._end_height():              # (18/10) as cubiomes-viewer: « Y~n »
             try:

@@ -2109,6 +2109,543 @@ def sc_aurora():
     return img
 
 
+# ── (22/12) rings, sinkholes, islands: what the sessions look for ────────────
+def cherry_dots(img, pts, r=2):
+    for (x, y) in pts:
+        for dy in range(-r, r + 1):
+            for dx in range(-r, r + 1):
+                if dx * dx + dy * dy <= r * r + 1:
+                    px(img, x + dx, y + dy, "#f4a7c8" if (dx + 2 * dy) % 3 else "#ffd1e3")
+        px(img, x - 1, y - 1, "#ffe3ee")
+
+
+def cherry_ring(seed, R, w, inner="meadow", n=70):
+    """A plateau of cherry trees in a ring, cliffs down to the middle (a meadow, a lake, a dark forest…)."""
+    r, a = radial()
+    rr = r * (1 + 0.16 * (fbm(N, 13, seed) - 0.5) * 2)
+    h = 0.30 + 0.45 / (1 + np.exp(-(rr - (R - w)) * 1.3)) + 0.10 * fbm(N, 12, seed + 1)
+    h = h - 0.30 / (1 + np.exp(-(rr - (R + w)) * 0.9))
+    g = surface_biome(h, ["#5f9f3a", "#74b04a", "#8cc05c", "#9ccb68"], 0.25, 0.9)
+    img = land(h, g, sea=-1, shade_k=6)
+    cliff = (rr > R - w - 1.6) & (rr < R - w + 1.2)
+    img[cliff] = img[cliff] * 0.35 + C("#7d7468") * 0.65
+    if inner == "lake":
+        lake = rr < (R - w) * 0.55
+        img[lake] = water(np.where(lake, (rr / ((R - w) * 0.55) - 1) * 0.35, 0))[lake]
+        shore = (rr >= (R - w) * 0.55) & (rr < (R - w) * 0.55 + 1.2)
+        img[shore] = C("#d8cf96")
+    elif inner == "dark":
+        d = rr < R - w - 2
+        img[d] = (surface_biome(fbm(N, 5, seed + 4), ["#1f3d14", "#28501a", "#326022"], 0.25, 0.75))[d]
+        mushrooms_top(img, scatter(4, seed + 5, rr < R - w - 5, 7), big=True)
+    elif inner == "sinkhole":
+        s = rr < (R - w) * 0.62
+        dep = np.clip(1 - rr / ((R - w) * 0.62), 0, 1)
+        img[s] = bands(dep, ["#7d7d7d", "#606064", "#424248", "#26262c", "#0e0e14"])[s]
+    elif inner == "village":
+        rect(img, 24, 31, 41, 33, "#b08a5a")
+        rect(img, 31, 24, 33, 41, "#b08a5a")
+        for (x, y) in ((23, 25), (36, 24), (24, 36), (37, 36)):
+            rect(img, x, y, x + 5, y + 4, "#7a4a2a")
+            rect(img, x, y, x + 5, y + 2, "#a8743e")
+        rect(img, 31, 31, 33, 33, "#5a8ad8")
+    else:
+        trees(img, scatter(int(R / 2), seed + 6, rr < R - w - 3, 4))
+    cherry_dots(img, scatter(n, seed + 2, (rr > R - w + 2) & (rr < R + w), 4), 2)
+    return img
+
+
+@scene("cherry_ring", "Cherry ring", "Terrain", "cherry ring circle crater pink blossom grove closed")
+def sc_cherry_ring():
+    return cherry_ring(2011, 21, 7)
+
+
+@scene("cherry_ring_tiny", "Small cherry ring", "Terrain", "cherry ring circle crater small tiny pink")
+def sc_cherry_ring_tiny():
+    return cherry_ring(2021, 13, 5, n=40)
+
+
+@scene("cherry_ring_huge", "Huge cherry ring", "Terrain", "cherry ring circle crater huge massive giant pink")
+def sc_cherry_ring_huge():
+    return cherry_ring(2031, 29, 5, n=90)
+
+
+@scene("cherry_ring_lake", "Cherry ring with a lake", "Terrain", "cherry ring lake water crater pink")
+def sc_cherry_ring_lake():
+    return cherry_ring(2041, 23, 7, "lake")
+
+
+@scene("cherry_ring_dark", "Dark forest in a cherry ring", "Terrain", "cherry ring dark forest roofed mushrooms pink")
+def sc_cherry_ring_dark():
+    return cherry_ring(2051, 24, 6, "dark")
+
+
+@scene("cherry_ring_sinkhole", "Sinkhole in a cherry ring", "Terrain", "cherry ring sinkhole hole pit pink")
+def sc_cherry_ring_hole():
+    return cherry_ring(2061, 23, 7, "sinkhole")
+
+
+@scene("cherry_ring_village", "Village in a cherry ring", "Terrain", "cherry ring village houses pink")
+def sc_cherry_ring_village():
+    return cherry_ring(2071, 24, 6, "village")
+
+
+@scene("mountain_ring_sinkhole", "Sinkhole in a mountain ring", "Terrain", "mountain ring crown sinkhole hole pit peaks")
+def sc_mountain_ring_hole():
+    h, r = ring_terrain(2081, R=22, w=6)
+    g = surface_biome(h, ["#4c8c2c", "#5e9e3a", "#5f7a45", "#6a6a5e", "#77776b", "#838378", "#e8e8e8"], 0.15, 1.15)
+    img = land(h, g, sea=-1, shade_k=8)
+    rr = r * (1 + 0.2 * (fbm(N, 8, 2082) - 0.5))
+    s = rr < 9
+    img[s] = bands(np.clip(1 - rr / 9, 0, 1), ["#7d7d7d", "#606064", "#424248", "#26262c", "#0e0e14"])[s]
+    img[(rr >= 9) & (rr < 10.2)] = C("#8a6a44")
+    return img
+
+
+@scene("mountain_ring_village", "Village in a mountain ring", "Terrain", "mountain ring crown village houses peaks valley")
+def sc_mountain_ring_village():
+    h, r = ring_terrain(2091, R=23, w=6)
+    g = surface_biome(h, ["#4c8c2c", "#5e9e3a", "#5f7a45", "#6a6a5e", "#77776b", "#838378", "#e8e8e8"], 0.15, 1.15)
+    img = land(h, g, sea=-1, shade_k=8)
+    rect(img, 23, 31, 42, 33, "#b08a5a")
+    rect(img, 31, 23, 33, 42, "#b08a5a")
+    for (x, y) in ((23, 25), (36, 25), (25, 36), (37, 36)):
+        rect(img, x, y, x + 5, y + 4, "#7a4a2a")
+        rect(img, x, y, x + 5, y + 2, "#a8743e")
+    rect(img, 31, 31, 33, 33, "#5a8ad8")
+    return img
+
+
+@scene("mansion_ring", "Mansion in a mountain ring", "Terrain", "mountain ring crown woodland mansion dark forest peaks")
+def sc_mansion_ring():
+    h, r = ring_terrain(2101, R=23, w=6)
+    g = surface_biome(h, ["#22431a", "#2b5420", "#4a6040", "#6a6a5e", "#77776b", "#838378", "#e8e8e8"], 0.15, 1.15)
+    img = land(h, g, sea=-1, shade_k=8)
+    trees(img, scatter(40, 2102, (h < 0.4) & (r < 17), 3), "#1a3a12", "#2f5a20")
+    rect(img, 24, 26, 41, 38, "#4a3222")
+    rect(img, 26, 24, 34, 40, "#4a3222")
+    rect(img, 25, 27, 40, 37, "#6e4c32")
+    rect(img, 27, 25, 33, 39, "#7a5638")
+    for x in range(26, 40, 3):
+        px(img, x, 32, "#ffd070")
+    return img
+
+
+@scene("all_biomes_island", "Island with every biome", "Terrain", "island all biomes diverse variety big large survival")
+def sc_all_biomes():
+    h = island(2111, R=30, rough=0.35) + 0.04
+    a = fbm(N, 20, 2112) - 0.5
+    b = fbm(N, 20, 2113) - 0.5
+    ang = (np.arctan2(b, a) / (2 * math.pi) + 0.5) * 0.999
+    pal = ["#f2f6f8", "#2f6b4a", "#7cbd4a", "#f0a0c4", "#28501a", "#dccfa0", "#c8642a", "#b8b050", "#3fb52c"]
+    k = (ang * len(pal)).astype(int)
+    img = land(h, np.array([C(c) for c in pal])[k], beach="#e3d59a", deep=0.5, shade_k=9)
+    trees(img, scatter(30, 2114, (h > 0.08) & np.isin(k, (1, 2, 4, 8)), 4))
+    r = radial(28, 36)[0] * (1 + 0.5 * (fbm(N, 6, 2115) - 0.5))
+    mt = r < 8
+    img[mt] = bands(np.clip(1 - r / 8, 0, 1), ["#5f6a50", "#7a7a72", "#9a9a94", "#f4f8fa", "#ffffff"])[mt]
+    return img
+
+
+@scene("mushroom_near_land", "Mushroom island by the land", "Terrain", "mushroom fields island coast close near land mycelium")
+def sc_mushroom_near():
+    x, y = grid()
+    h = np.maximum(island(2121, R=14, cx=42, cy=34), 0.5 * (17 - x + 7 * (fbm(N, 12, 2122) - 0.5)) / 17 - 0.02)
+    left = x < 25
+    g = np.where(left[..., None], surface_biome(h, ["#6cb544", "#5ea33a", "#4f8f2f"], 0.0, 0.5),
+                 surface_biome(h, MYC, 0.0, 0.5))
+    img = land(h, g, beach="#d8c898", deep=0.6)
+    mushrooms_top(img, scatter(6, 2123, (h > 0.08) & ~left, 6), big=True)
+    trees(img, scatter(12, 2124, (h > 0.05) & left, 4))
+    return img
+
+
+@scene("mountain_island", "Mountain island", "Terrain", "island mountain peak snow ocean high cliffs")
+def sc_mountain_island():
+    r, a = radial()
+    h = island(2131, R=19) + 0.5 * np.exp(-(r / 9) ** 2) * (0.7 + 0.6 * fbm(N, 6, 2132))
+    g = surface_biome(h, ["#5e9e3a", "#4f8f2f", "#6a6a5e", "#83837a", "#f4f8fa", "#ffffff"], 0.0, 0.95)
+    img = land(h, g, beach="#8d8d86", deep=0.6, shade_k=11)
+    trees(img, scatter(12, 2133, (h > 0.06) & (h < 0.25), 4))
+    return img
+
+
+@scene("lava_lake_surface", "Lava lake on the surface", "Terrain", "lava lake surface pool fire plains")
+def sc_lava_surface():
+    img = topdown_biome(2141, ["#7cbd4a", "#6cb544", "#5ea33a"], None, k=5)
+    r, a = radial(32, 33)
+    rr = r * (1 + 0.5 * (fbm(N, 9, 2142) - 0.5))
+    img[rr < 13.5] = C("#7a7a7a")
+    lava = rr < 11.5
+    img[lava] = bands(fbm(N, 4, 2143), ["#c0320b", "#f05a00", "#ff8a10", "#ffc030"])[lava]
+    trees(img, scatter(16, 2144, rr > 19, 5))
+    return img
+
+
+@scene("sinkhole_flooded", "Flooded sinkhole", "Terrain", "sinkhole water deep lake hole blue cenote")
+def sc_flooded():
+    r, a = radial()
+    rr = r * (1 + 0.14 * (fbm(N, 10, 2151) - 0.5) * 2)
+    base = fbm(N, 20, 2152) * 0.4 + 0.4
+    img = land(base, surface_biome(base, ["#3f7f2c", "#4f8f2f", "#62a03c"], 0.3, 0.9), sea=-10, shade_k=10)
+    s = rr < 22
+    img[s] = bands(np.clip((22 - rr) / 7, 0, 1), ["#8a8a88", "#6c6c6e", "#525258"])[s]
+    w = rr < 17
+    img[w] = bands(np.clip((17 - rr) / 17, 0, 1), ["#3f76e4", "#2b55c7", "#1f3a9a", "#16246a", "#0c1440"])[w]
+    img[(rr >= 22) & (rr < 23.2)] = C("#8a6a44")
+    trees(img, scatter(26, 2153, rr > 25, 4))
+    return img
+
+
+def houses(img, pts, wall, roof, path=None, well=True):
+    """A small village from above around the middle: paths, houses (their roof lit on top), the well."""
+    if path:
+        rect(img, 10, 31, 54, 33, path)
+        rect(img, 31, 10, 33, 54, path)
+    for (x, y) in pts:
+        rect(img, x, y, x + 7, y + 6, wall)
+        rect(img, x, y, x + 7, y + 3, roof)
+        rect(img, x + 7, y + 1, x + 8, y + 7, shade(C(wall), 0.45))
+        rect(img, x + 1, y + 6, x + 8, y + 7, shade(C(wall), 0.45))
+    if well:
+        rect(img, 30, 30, 34, 34, "#8a8a8a")
+        rect(img, 31, 31, 33, 33, "#4a7ad8")
+
+
+VIL = ((18, 19), (38, 17), (16, 38), (39, 38), (24, 48), (46, 27))
+
+
+@scene("village_desert_top", "Desert village", "Structures", "desert village houses sand top view")
+def sc_v_desert():
+    img = topdown_biome(2201, ["#d8c898", "#e0d2a4", "#e8dcb2"], None, k=4)
+    houses(img, VIL, "#c8b078", "#efe3b8", "#b89a68")
+    for (x, y) in ((9, 12), (54, 50), (10, 54), (55, 12)):
+        rect(img, x, y, x + 2, y + 2, "#3f7a2c")
+    return img
+
+
+@scene("village_snowy_top", "Snowy village from above", "Structures", "snow snowy village houses cold top view")
+def sc_v_snow():
+    img = topdown_biome(2211, ["#e4ecf4", "#eff4f9", "#fbfdff"], None, k=4)
+    houses(img, VIL, "#6a4a30", "#d6e4f2", "#b8a888")
+    trees(img, scatter(10, 2212, None, 9), "#2a4a3a", "#e8f2f6")
+    return img
+
+
+@scene("village_savanna_top", "Savanna village", "Structures", "savanna acacia village houses top view")
+def sc_v_savanna():
+    img = topdown_biome(2221, ["#a8a04c", "#b4ac58", "#c0b864"], None, k=4)
+    houses(img, VIL, "#a8562c", "#d0743c", "#a88a58")
+    trees(img, scatter(10, 2222, None, 9), "#6a7a2a", "#8f9c3c")
+    return img
+
+
+@scene("village_four", "Four villages", "Structures", "village four quad 4 villages together top view")
+def sc_v_four():
+    img = topdown_biome(2231, ["#7cbd4a", "#6cb544", "#5ea33a"], None, k=4)
+    for ox, oy in ((4, 4), (38, 5), (5, 38), (37, 37)):
+        rect(img, ox + 9, oy, ox + 11, oy + 22, "#b08a5a")
+        rect(img, ox, oy + 10, ox + 22, oy + 12, "#b08a5a")
+        for (x, y) in ((1, 2), (14, 2), (1, 14), (14, 14)):
+            rect(img, ox + x, oy + y, ox + x + 6, oy + y + 5, "#7a4a2a")
+            rect(img, ox + x, oy + y, ox + x + 6, oy + y + 2, "#b07a42")
+        rect(img, ox + 9, oy + 10, ox + 11, oy + 12, "#4a7ad8")
+    return img
+
+
+@scene("village_outpost", "Village and outpost", "Structures", "village pillager outpost tower raid close")
+def sc_v_outpost():
+    img = topdown_biome(2241, ["#7cbd4a", "#6cb544", "#5ea33a"], None, k=4)
+    for (x, y) in ((6, 34), (17, 28), (8, 48), (21, 46)):
+        rect(img, x, y, x + 7, y + 6, "#7a4a2a")
+        rect(img, x, y, x + 7, y + 3, "#b07a42")
+    rect(img, 14, 34, 16, 54, "#b08a5a")
+    rect(img, 40, 9, 54, 23, "#3a2c20")
+    rect(img, 41, 10, 53, 22, "#5a4636")
+    rect(img, 44, 13, 50, 19, "#7c7c7c")
+    rect(img, 46, 15, 48, 17, "#e8e8e8")
+    for (x, y) in ((34, 28), (54, 32), (30, 10)):
+        rect(img, x, y, x + 4, y + 3, "#d8d0c0")
+    return img
+
+
+@scene("mansion_top", "Mansion from above", "Structures", "woodland mansion dark forest top view roof")
+def sc_mansion_top():
+    img = topdown_biome(2251, ["#1f4a16", "#28581c", "#326622"], None, k=6)
+    trees(img, scatter(60, 2252, None, 4), "#17380f", "#3a7026")
+    mushrooms_top(img, scatter(4, 2253, radial()[0] > 24, 9), big=True)
+    for (x0, y0, x1, y1, c) in ((12, 18, 52, 48, "#4a3020"), (13, 17, 51, 46, "#6e4a30"), (20, 12, 44, 40, "#4a3020"),
+                                (21, 11, 43, 38, "#83593a")):
+        rect(img, x0, y0, x1, y1, c)
+    rect(img, 21, 24, 43, 25, "#6e4a30")
+    rect(img, 13, 41, 51, 42, "#5c3d28")
+    return img
+
+
+@scene("two_mansions", "Double mansion", "Structures", "woodland mansion double two dark forest")
+def sc_two_mansions():
+    img = topdown_biome(2261, ["#1f4a16", "#28581c", "#326622"], None, k=6)
+    trees(img, scatter(60, 2262, None, 4), "#17380f", "#3a7026")
+    for (ox, oy) in ((5, 7), (33, 34)):
+        rect(img, ox, oy + 3, ox + 27, oy + 22, "#4a3020")
+        rect(img, ox + 1, oy + 2, ox + 26, oy + 20, "#6e4a30")
+        rect(img, ox + 6, oy, ox + 20, oy + 16, "#83593a")
+        for x in range(ox + 3, ox + 25, 4):
+            px(img, x, oy + 18, "#ffd070")
+    return img
+
+
+@scene("quad_huts", "Quad witch huts", "Structures", "witch hut quad four farm swamp")
+def sc_quad_huts():
+    img = topdown_biome(2271, ["#3c4a2a", "#465632", "#50623a"], None, k=4)
+    w = fbm(N, 12, 2272) < 0.46
+    img[w] = bands(fbm(N, 6, 2273), ["#2f4a4a", "#37565a", "#416468"])[w]
+    for (x, y) in ((12, 12), (42, 13), (13, 42), (41, 42)):
+        rect(img, x + 1, y + 1, x + 11, y + 11, "#1c2416")
+        rect(img, x, y, x + 10, y + 10, "#6a5236")
+        rect(img, x + 1, y + 1, x + 9, y + 9, "#86694a")
+        rect(img, x + 4, y + 4, x + 6, y + 6, "#8a4ac0")
+    for (x, y) in scatter(12, 2274, w, 5):
+        px(img, x, y, "#4f9a3a"); px(img, x + 1, y, "#4f9a3a")
+    return img
+
+
+@scene("monument_two", "Two monuments", "Structures", "ocean monument two double close guardian")
+def sc_two_monuments():
+    img = bands(fbm(N, 16, 2281), ["#16246a", "#1c2f80", "#223a98"])
+    for (x, y) in ((4, 6), (33, 31)):
+        rect(img, x, y, x + 27, y + 27, "#24645c")
+        rect(img, x + 2, y + 2, x + 25, y + 25, "#2f7f74")
+        rect(img, x + 7, y + 7, x + 20, y + 20, "#46a090")
+        rect(img, x + 11, y + 11, x + 16, y + 16, "#d8f2ea")
+        for dx, dy in ((2, 2), (22, 2), (2, 22), (22, 22)):
+            rect(img, x + dx, y + dy, x + dx + 3, y + dy + 3, "#9adfcf")
+    return img
+
+
+@scene("ancient_city_top", "Ancient city from above", "Underground", "ancient city deep dark sculk top view plan")
+def sc_ancient_top():
+    img = bands(fbm(N, 8, 2291), ["#0a1018", "#0d1620", "#101c28"])
+    s = fbm(N, 7, 2292) > 0.58
+    img[s] = bands(fbm(N, 3, 2293), ["#062a34", "#0a4450", "#0f6a78"])[s]
+    rect(img, 4, 30, 60, 35, "#2c323c")
+    rect(img, 4, 32, 60, 33, "#5a6472")
+    rect(img, 26, 22, 38, 43, "#3a424e")
+    rect(img, 28, 25, 36, 28, "#12d8e0")
+    for (x, y, w, h) in ((8, 12, 12, 10), (44, 11, 13, 12), (9, 44, 11, 11), (43, 43, 12, 10), (24, 6, 13, 9), (25, 50, 12, 9)):
+        rect(img, x, y, x + w, y + h, "#3a424e")
+        rect(img, x + 2, y + 2, x + w - 2, y + h - 2, "#1a2028")
+        px(img, x + w // 2, y + h // 2, "#60e8f0")
+    return img
+
+
+@scene("mineshaft_top", "Mineshaft plan", "Underground", "mineshaft tunnels rails plan top view corridor")
+def sc_mineshaft_top():
+    img = bands(fbm(N, 6, 2301), ["#4a4a4e", "#545458", "#5e5e62"])
+    for (x0, y0, x1, y1) in ((6, 30, 60, 34), (18, 6, 22, 58), (42, 12, 46, 52), (18, 48, 46, 52), (22, 12, 46, 16)):
+        rect(img, x0, y0, x1, y1, "#2a2018")
+        if x1 - x0 > y1 - y0:
+            for x in range(x0, x1):
+                px(img, x, y0 + 1, "#9a8a70" if x % 2 else "#6a4a2a"); px(img, x, y0 + 2, "#9a8a70" if x % 2 else "#6a4a2a")
+            for x in range(x0 + 3, x1, 7):
+                rect(img, x, y0, x + 1, y1, "#b08a50")
+        else:
+            for y in range(y0, y1):
+                px(img, x0 + 1, y, "#9a8a70" if y % 2 else "#6a4a2a"); px(img, x0 + 2, y, "#9a8a70" if y % 2 else "#6a4a2a")
+            for y in range(y0 + 3, y1, 7):
+                rect(img, x0, y, x1, y + 1, "#b08a50")
+    rect(img, 28, 24, 37, 40, "#2a2018")
+    rect(img, 30, 26, 35, 38, "#3c2e20")
+    rect(img, 50, 29, 54, 33, "#c89030")
+    return img
+
+
+@scene("heart_lake", "Heart-shaped lake", "Terrain", "heart love lake water shape forest")
+def sc_heart():
+    x, y = grid()
+    u = (x - 31.5) / 20 + 0.07 * (fbm(N, 7, 2311) - 0.5)
+    v = (30 - y) / 20 + 0.07 * (fbm(N, 7, 2314) - 0.5)
+    v = v - 0.15                                                # y² + x² = 1 with y - |x|^(2/3): a heart
+
+    def heart(k):
+        a, b = u / k, v / k + 0.1
+        return a * a + (b * 1.05 - 0.75 * np.abs(a) ** (2 / 3) + 0.25) ** 2
+    f = heart(1.0) - 1
+    base = fbm(N, 20, 2312) * 0.4 + 0.4
+    img = land(base, surface_biome(base, ["#4f8f2f", "#5ea33a", "#6cb544"], 0.3, 0.9), sea=-10, shade_k=8)
+    e = heart(1.09) < 1
+    img[e] = C("#d8cf96")
+    d = f < 0
+    img[d] = water(np.clip(f, -0.9, 0) * 0.40)[d]
+    trees(img, scatter(34, 2313, heart(1.3) > 1, 4))
+    return img
+
+
+@scene("crescent_island", "Crescent island", "Terrain", "island crescent moon bay beach tropical")
+def sc_crescent():
+    a = island(2321, R=23, cx=31, cy=32, rough=0.18)
+    b = island(2322, R=17, cx=41, cy=32, rough=0.15)
+    h = a - np.clip(b + 0.10, 0, 1) * 2.2
+    img = land(h, surface_biome(h, ["#5fae3a", "#4f9a30", "#3f8626"], 0.0, 0.45), beach="#eddfa8", beach_w=0.06, deep=0.7,
+               cols=["#0e3f8a", "#1a63b8", "#2f8ad8", "#4fb4e8", "#86d8f0"])
+    trees(img, scatter(18, 2323, h > 0.12, 4), "#1f6a1f", "#58b83a")
+    return img
+
+
+@scene("river_ring", "Island in a river", "Terrain", "river ring circle island moat forest")
+def sc_river_ring():
+    r, a = radial()
+    rr = r * (1 + 0.2 * (fbm(N, 11, 2331) - 0.5) * 2)
+    base = fbm(N, 20, 2332) * 0.4 + 0.4
+    img = land(base, surface_biome(base, ["#4f8f2f", "#5ea33a", "#6cb544"], 0.3, 0.9), sea=-10, shade_k=8)
+    x, y = grid()
+    path = 32 + 5 * np.sin(x / 9)
+    riv = ((np.abs(rr - 19) < 3.2) | ((np.abs(y - path) < 3) & (rr > 18)))
+    e = ((np.abs(rr - 19) < 4.4) | ((np.abs(y - path) < 4.2) & (rr > 18))) & ~riv
+    img[e] = C("#cfc48a")
+    img[riv] = bands(fbm(N, 6, 2333), ["#2b55c7", "#3566d6", "#3f76e4"])[riv]
+    trees(img, scatter(22, 2334, rr < 14, 3), "#1f4f17", "#357a26")
+    trees(img, scatter(16, 2335, (rr > 25) & (np.abs(y - path) > 7), 6))
+    return img
+
+
+@scene("four_biomes", "Where four biomes meet", "Terrain", "biomes corner border four desert snow badlands jungle")
+def sc_four_biomes():
+    x, y = grid()
+    u = x - 32 + 9 * (fbm(N, 14, 2341) - 0.5) * 2
+    v = y - 32 + 9 * (fbm(N, 14, 2342) - 0.5) * 2
+    base = fbm(N, 14, 2343)
+    pals = (["#e6eef5", "#f3f8fc", "#ffffff"], ["#dccb94", "#e6d8a6", "#efe3b6"], ["#2d8a1f", "#35a024", "#46b832"],
+            ["#a8481e", "#c05a26", "#d6763a"])
+    k = (u > 0).astype(int) + 2 * (v > 0).astype(int)
+    img = np.zeros((N, N, 3))
+    for i, p in enumerate(pals):
+        img[k == i] = surface_biome(base, p, 0.3, 0.7)[k == i]
+    img = img * hillshade(base, 5)[..., None]
+    trees(img, scatter(9, 2344, k == 0, 6), "#2a4a3a", "#e8f2f6")
+    trees(img, scatter(26, 2345, k == 2, 3), "#17601a", "#4fc83a")
+    for (px_, py_) in scatter(6, 2346, k == 1, 7):
+        rect(img, px_, py_, px_ + 1, py_ + 2, "#3f7a2c")
+    return np.clip(img, 0, 255)
+
+
+@scene("dappled_top", "Dappled forest from above", "Biomes", "dappled forest autumn red orange yellow poplar")
+def sc_dappled():
+    img = topdown_biome(2351, ["#b87a3a", "#c4863f", "#d09248"], None, k=4)
+    r = np.random.default_rng(2352)
+    for (x, y) in scatter(60, 2353, None, 5):
+        c, hi = (("#c03028", "#e05040"), ("#e08a28", "#f4ac48"), ("#e8c838", "#f8e070"), ("#d06024", "#ec8440"))[int(r.integers(4))]
+        rect(img, x, y + 1, x + 4, y + 5, shade(C(c), 0.45))
+        rect(img, x - 1, y - 1, x + 3, y + 3, c)
+        rect(img, x - 1, y - 1, x + 1, y + 1, hi)
+    return img
+
+
+@scene("pale_garden_top", "Pale garden from above", "Biomes", "pale garden grey trees creaking heart")
+def sc_pale_top():
+    img = topdown_biome(2361, ["#6a7068", "#747a72", "#7e847c"], None, k=4)
+    for (x, y) in scatter(60, 2362, None, 5):
+        rect(img, x, y + 1, x + 5, y + 5, "#4a504c")
+        rect(img, x - 1, y - 1, x + 3, y + 3, "#a8aea8")
+        rect(img, x - 1, y - 1, x + 1, y + 1, "#d0d6d0")
+    for (x, y) in ((20, 24), (43, 38)):
+        px(img, x, y, "#ff8a1a"); px(img, x + 1, y, "#ff8a1a")
+    return img
+
+
+@scene("eroded_badlands", "Eroded badlands", "Landscapes", "badlands eroded pillars hoodoo mesa red")
+def sc_eroded():
+    img = sky("#5a9ae0", "#f0d8b8")
+    lay = ["#8f3d2f", "#a25426", "#985e44", "#d2b2a1", "#ba8524", "#a25426", "#8f3d2f", "#985e44"]
+    ridge(img, 46, 6, 14, 2371, "#c88a68")
+    r = np.random.default_rng(2372)
+    for x0, w, h in ((5, 5, 34), (14, 4, 22), (22, 7, 44), (33, 4, 28), (41, 6, 38), (51, 4, 20), (57, 5, 32)):
+        for y in range(58 - h, 58):
+            t = (y - (58 - h)) / h
+            ww = w * (0.35 + 0.65 * min(1, t * 2.2))
+            for x in range(int(x0 + w / 2 - ww / 2), int(x0 + w / 2 + ww / 2) + 1):
+                c = C(lay[(y // 3) % len(lay)])
+                px(img, x, y, c * (0.72 if x > x0 + w * 0.6 else 1.08 if x < x0 + w * 0.3 else 1.0))
+    rect(img, 0, 57, N, N, "#bf6722")
+    for x in range(0, N, 3):
+        px(img, x + int(r.integers(3)), 58 + int(r.integers(5)), "#a85418")
+    return np.clip(img, 0, 255)
+
+
+@scene("ravine_top", "Ravine from above", "Terrain", "ravine canyon crack lava top view deep")
+def sc_ravine_top():
+    base = fbm(N, 20, 2381) * 0.4 + 0.4
+    img = land(base, surface_biome(base, ["#4f8f2f", "#5ea33a", "#6cb544"], 0.3, 0.9), sea=-10, shade_k=8)
+    x, y = grid()
+    c = 32 + 10 * np.sin(x / 13) + 4 * np.sin(x / 5)
+    w = 6.5 * np.sin(np.clip((x - 4) / 56, 0, 1) * math.pi) ** 0.6
+    d = np.abs(y - c)
+    hole = d < w
+    dep = np.clip(1 - d / np.maximum(w, 0.1), 0, 1)
+    img[hole] = bands(dep, ["#8a8a88", "#66666a", "#444448", "#26262a", "#121216"])[hole]
+    lava = hole & (dep > 0.78) & (x > 24) & (x < 44)
+    img[lava] = bands(fbm(N, 3, 2382), ["#c0320b", "#ff6a00", "#ffb000"])[lava]
+    img[(d >= w) & (d < w + 1.2) & (w > 0.5)] = C("#8a6a44")
+    trees(img, scatter(22, 2383, d > 10, 5))
+    return img
+
+
+@scene("ice_ring", "Ring of ice peaks", "Terrain", "ice ring frozen peaks snow lake cold circle")
+def sc_ice_ring():
+    h, r = ring_terrain(2391, R=20, w=7, valley_lake=True)
+    h = h - 0.05
+    g = surface_biome(h, ["#c8dcf0", "#a8c8f4", "#8fb6f8", "#b8d2fa", "#e8f2fc", "#ffffff"], 0.0, 1.1)
+    return land(h, g, sea=0.0, shade_k=8, beach="#e8f0f8", deep=0.25, cols=["#4a78c8", "#6a98e0", "#8ab4f0", "#a8ccf8", "#c8e0fc"])
+
+
+@scene("jungle_ring", "Jungle crater", "Terrain", "jungle ring crater circle temple green")
+def sc_jungle_ring():
+    h, r = ring_terrain(2401, R=20, w=7)
+    g = surface_biome(h, ["#2d8a1f", "#35a024", "#3a9a2a", "#5a8a44", "#77776b", "#8f8f84"], 0.15, 1.2)
+    img = land(h, g, sea=-1, shade_k=8)
+    trees(img, scatter(60, 2402, h < 0.55, 3), "#17601a", "#4fc83a")
+    rect(img, 27, 28, 37, 37, "#4a5a44")
+    rect(img, 28, 27, 36, 35, "#6f7f66")
+    rect(img, 30, 29, 34, 33, "#8a9a80")
+    return img
+
+
+@scene("fortress_bastion", "Fortress and bastion", "Nether", "nether fortress bastion close speedrun")
+def sc_fort_bastion():
+    img = bands(fbm(N, 7, 2411), ["#4a1414", "#5a1a1a", "#6a2020"])
+    lava = fbm(N, 13, 2412) < 0.40
+    img[lava] = bands(fbm(N, 4, 2413), ["#c0320b", "#f05a00", "#ff8a10", "#ffc030"])[lava]
+    for (x0, y0, x1, y1) in ((4, 13, 40, 18), (18, 4, 23, 40), (4, 33, 30, 38)):
+        rect(img, x0, y0 + 1, x1 + 1, y1 + 1, "#14060a")
+        rect(img, x0, y0, x1, y1, "#3a141c")
+        rect(img, x0 + 1, y0 + 1, x1 - 1, y1 - 1, "#54202a")
+    rect(img, 15, 10, 26, 21, "#3a141c")
+    rect(img, 17, 12, 24, 19, "#6a2a36")
+    rect(img, 39, 39, 61, 61, "#121016")
+    rect(img, 40, 40, 60, 60, "#2e2a34")
+    rect(img, 44, 44, 56, 56, "#46404e")
+    rect(img, 48, 48, 52, 52, "#f8d040")
+    return img
+
+
+@scene("end_cities_two", "Twin End cities", "End", "end city two double ship elytra")
+def sc_two_cities():
+    img = sky("#07040f", "#1a0f2c")
+    stars(img, 40, 2421, 44)
+    for (x0, h) in ((12, 30), (44, 24)):
+        rect(img, x0 - 5, 54 - h, x0 + 5, 54, "#8a5a8a")
+        rect(img, x0 + 2, 54 - h, x0 + 5, 54, "#6a426c")
+        rect(img, x0 - 7, 52 - h, x0 + 7, 55 - h, "#c8a0c8")
+        rect(img, x0 - 7, 40, x0 + 7, 42, "#c8a0c8")
+        for y in range(56 - h, 52, 5):
+            rect(img, x0 - 2, y, x0, y + 2, "#f0d8ff")
+    stamp(img, ["......p......", "......w......", ".....www.....", "p....www....p", ".pppppppppp..", "..pppppppp..."], 29, 24,
+          dict(p="#a870a8", w="#e8dcf0"))
+    rect(img, 0, 54, N, N, "#d8d49c")
+    rect(img, 0, 57, N, N, "#b8b480")
+    return img
+
+
 # ── write ────────────────────────────────────────────────────────────────────
 def render_all():
     os.makedirs(OUT, exist_ok=True)
@@ -2119,6 +2656,11 @@ def render_all():
         im.save(os.path.join(OUT, key + ".png"), optimize=True)
         index.append(dict(key=key, title=title, category=cat, tags=tags))
         pics.append((title, im))
+    try:                                       # (22/12) « Real seeds » (true worlds, not drawn here): kept
+        with open(os.path.join(OUT, "index.json"), encoding="utf-8") as f:
+            index += [g for g in json.load(f) if g["category"] == "Real seeds"]
+    except (OSError, ValueError):
+        pass
     with open(os.path.join(OUT, "index.json"), "w", encoding="utf-8") as f:
         json.dump(index, f, indent=1)
     return pics

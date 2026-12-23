@@ -406,6 +406,11 @@ class SearchRunner(QObject):
                 self._prof_live = (rows, total)
 
         run_conds = p["conditions"]
+        try:                                            # (q504) biomes of another version: left out
+            import custom_search as _cs4
+            run_conds = _cs4.for_version(run_conds, p["mc"])
+        except Exception:
+            pass
         run_start, run_count = self._run_start, self._run_count      # this run's
         if p.get("job") is None and p["seed_list"] is None and p.get("gpu") in ("auto", "cpu", "plan"):
             import gpu_planner as gp
@@ -554,6 +559,10 @@ class SearchRunner(QObject):
         p = self.params or {}
         if self.state not in ("running", "pausing", "paused", "stopping", "done") or self._planning:
             return ""
+        if p.get("job") is None:                         # (q523)
+            many = cs.too_many_conditions(p.get("conditions") or [])
+            if many:
+                return many
         if p.get("gpu") == "cpu" or p.get("seed_list") is not None or p.get("job") is not None:
             return ""
         modes = self._engine_modes

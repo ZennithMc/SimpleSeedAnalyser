@@ -43,6 +43,12 @@ def _save_icon_style(style):
         pass
 
 
+# (q524) the first game version of a structure (the tips of what an older world lacks)
+_FIRST = {"desert_pyramid": "1.3", "jungle_temple": "1.3", "swamp_hut": "1.4", "monument": "1.8", "igloo": "1.9",
+          "end_city": "1.9", "mansion": "1.11", "ocean_ruin": "1.13", "shipwreck": "1.13",
+          "buried_treasure": "1.13", "pillager_outpost": "1.14", "ruined_portal": "1.16",
+          "ruined_portal_nether": "1.16", "bastion": "1.16", "ancient_city": "1.19", "trail_ruins": "1.20",
+          "trial_chambers": "1.21", "abandoned_camp": "26.3", "dungeon": "1.16"}
 LANDMARKS = [("__spawn", "Spawn", "spawn"), ("__strongholds", "Strongholds", "stronghold"),
              ("__origin", "Origin (0, 0)", "origin_cross")]
 SURFACE = ["village", "pillager_outpost", "desert_pyramid", "jungle_temple", "swamp_hut",
@@ -362,6 +368,15 @@ class LayersPanel(QWidget):
             def put(self, wd):
                 self.addWidget(wd, self.n // 2, self.n % 2)
                 self.n += 1
+                self.__dict__.setdefault("all", []).append(wd)
+
+            def repack(self, shown):               # (q524) no holes where chips are hidden
+                self.n = 0
+                for wd in self.__dict__.get("all", []):
+                    self.removeWidget(wd)
+                    if shown(wd):
+                        self.addWidget(wd, self.n // 2, self.n % 2)
+                        self.n += 1
 
         # ── landmarks & structures ──────────────────────────────────────
         self._lm_box, lml = _box()
@@ -428,11 +443,10 @@ class LayersPanel(QWidget):
         lay.addWidget(section_title("Features"))
         for key, tip in (("dungeon", "The dungeons that really generate: SSA rebuilds the terrain (caves,\n"
                                      "ravines, lakes / geodes, mineshafts) like Minecraft, block for block.\n"
-                                     "1.16 / 1.17: shown from 4 blocks/pixel; near a village / outpost (not\n"
-                                     "modelled) they are marked « ? ». 1.18+: from 2 blocks/pixel (heavier,\n"
-                                     "they appear progressively). Right-click one: the loot of its chests."),
+                                     "Shown from 4 blocks/pixel. 1.16 / 1.17: near a village / outpost (not\n"
+                                     "modelled) they are marked « ? ». Right-click one: the loot of its chests."),
                          ("lava_lake", "The lava lakes that really generate, with their real top lava Y\n"
-                                       "(surface ones dropped to the ground) — exact 1.16.1 terrain.\n"
+                                       "(surface ones on the ground), from the exact terrain.\n"
                                        "Shown from 2 blocks/pixel (4 with « Surface »), shape + Y from 0.75.")):
             tg = self._toggle(key, struct_icons.label(key), key)
             tg.setToolTip(tip)
@@ -445,8 +459,7 @@ class LayersPanel(QWidget):
             lrow.addWidget(tg)
             self.f116_surf = QCheckBox("Surface")
             self.f116_surf.setChecked(bool(self.map.ov.get("f116_surface_only", False)))
-            self.f116_surf.setToolTip("Only the surface lava lakes (the game placed them at Y ≥ 63, then\n"
-                                      "they drop to the ground). Off: every lava lake.")
+            self.f116_surf.setToolTip("Only the lava lakes placed on the ground. Off: every lava lake.")
             self.f116_surf.setVisible(tg.isChecked())
 
             def _surf(on):
@@ -598,6 +611,9 @@ class LayersPanel(QWidget):
 
         # ── crunchiness of the seed (classic UI's heatmap, 27/09) ──────
         from .crunch_view import CrunchView, DelayedTipTitle, GradientLegend
+        self._crunch_box, cbl = _box()             # (q524) gone before 1.18
+        lay.addWidget(self._crunch_box)
+        _lay0, lay = lay, cbl
         lay.addWidget(DelayedTipTitle(section_title("Crunchiness"),
             "Each cell: one octave (streams A, B) of a climate noise, |y − 0.5| of its\n"
             "lattice offset. Score: the weighted mean of these octave offsets —\n"
@@ -613,6 +629,7 @@ class LayersPanel(QWidget):
         lay.addWidget(self.crunch_line)
         lay.addWidget(GradientLegend())
         lay.addSpacing(12); lay.addWidget(hline()); lay.addSpacing(10)
+        lay = _lay0
 
         # ── display ────────────────────────────────────────────────────
         lay.addWidget(section_title("Display"))
@@ -628,6 +645,39 @@ class LayersPanel(QWidget):
         bed.clicked.connect(self.open_biome_palettes)
         brow.addWidget(bed)
         lay.addLayout(brow)
+        # (q504) the height the biomes are read at (1.18+ Overworld: biomes in 3D)
+        lay.addSpacing(6)
+        lay.addWidget(body("Biomes at"))
+        yrow = QHBoxLayout(); yrow.setSpacing(6)
+        self.by_seg = Segmented(["Top", "Fixed Y", "Surface"], "Top")
+        for lb, tip in (("Top", "The biomes at the top of the world (Y 320), as always: the cave "
+                                "biomes are never there."),
+                        ("Fixed Y", "The biomes at this height (e.g. 0 or -40: the cave biomes)."),
+                        ("Surface", "Each column at its terrain height: the cave biomes show where "
+                                    "they reach the surface. Exact terrain at 1:1 (slower), "
+                                    "approximate height further out (as the search's « Surface »).")):
+            self.by_seg.buttons[lb].setToolTip(tip)
+        self.by_seg.changed.connect(lambda _v: self._on_biome_y())
+        yrow.addWidget(self.by_seg, 1)
+        from PySide6.QtWidgets import QSpinBox
+        self.by_y = QSpinBox(); self.by_y.setRange(-64, 319); self.by_y.setPrefix("Y ")
+        self.by_y.setValue(0); self.by_y.setKeyboardTracking(False)
+        self.by_y.setToolTip("The height the biomes are read at")
+        self.by_y.valueChanged.connect(lambda _v: self._on_biome_y())
+        lay.addLayout(yrow)
+        # (q505) the Y on its own line: beside the three buttons it made the panel wider than its
+        # 304 px (everything in it then overflowed to the right)
+        self.by_y_row = QWidget()
+        yr2 = QHBoxLayout(self.by_y_row); yr2.setContentsMargins(0, 2, 0, 0); yr2.setSpacing(6)
+        yr2.addWidget(self.by_y)
+        yr2.addStretch(1)
+        self.by_y_row.setVisible(False)
+        lay.addWidget(self.by_y_row)
+        self.by_note = body("", muted=True, small=True)
+        self.by_note.setVisible(False)
+        lay.addWidget(self.by_note)
+        world.changed.connect(self._sync_biome_y)
+        self.map.overlayChanged.connect(self._sync_biome_y)
         lay.addSpacing(8)
         self.size = LabeledSlider("Icon size", 12, 40, self.map.icon_px, "{:.0f} px")
         self.size.changed.connect(self._on_size)
@@ -655,7 +705,7 @@ class LayersPanel(QWidget):
         self.dim_seg.set_value({0: "Overworld", -1: "Nether", 1: "End"}[d])
         self.dim_seg.blockSignals(False)
         self._lm_box.setVisible(d == 0)
-        self._f116_box.setVisible(d == 0)
+        self._f116_box.setVisible(d == 0 and self.world.structure_available("dungeon"))
         for k, w in self._sboxes.items():
             w.setVisible(k == d)
         # (18/10) the End has its height view (Approx height = the islands'
@@ -676,6 +726,7 @@ class LayersPanel(QWidget):
     def _crunch_refresh(self):
         modern = self.world.mc >= cw.MC_VERSIONS["Java 1.18"]
         self.crunch.setEnabled(modern)
+        self._crunch_box.setVisible(modern)
         if modern:
             self.crunch.set_seed(self.world.seed, self.world.large_biomes)
         self._crunch_info()
@@ -737,6 +788,8 @@ class LayersPanel(QWidget):
         if ed is not None and ed.isVisible():
             ed.raise_(); ed.activateWindow()
             return
+        if ed is not None:                       # (23/12) the closed one is not kept
+            ed.deleteLater()
         from .palette_editor import PaletteEditor
         cur_noise = self.noise.currentText()
         modern = self.world.mc >= cw.MC_VERSIONS["Java 1.18"]
@@ -847,6 +900,33 @@ class LayersPanel(QWidget):
         if want in palette_names() and self.palette.currentText() != want:
             self.palette.setCurrentText(want)
 
+    def _on_biome_y(self):
+        mode = {"Top": "top", "Fixed Y": "fixed", "Surface": "surface"}.get(self.by_seg.value(), "top")
+        self.by_y_row.setVisible(mode == "fixed")
+        self.map.engine.set_biome_y(mode, self.by_y.value())
+        self._sync_biome_y()
+        self.map.update()
+
+    def _sync_biome_y(self, *_):
+        """(q504) Biomes at: 1.18+ Overworld only (before, and in the Nether / End, one biome
+        per column); Surface needs the rebuilt libcubiomes."""
+        ok = self.world.mc >= cw.MC_VERSIONS["Java 1.18"] and self.map.dim == 0
+        self.by_seg.setEnabled(ok)
+        self.by_y.setEnabled(ok)
+        try:
+            surf = hasattr(cw.get_lib()._lib, "ssa_map_surface_biomes")
+        except Exception:
+            surf = False
+        self.by_seg.buttons["Surface"].setEnabled(ok and (surf or self.by_seg.value() == "Surface"))
+        note = ""
+        if not ok:
+            note = ("Biomes have a height from Java 1.18 (Overworld)." if self.map.dim == 0 else
+                    "Overworld only.")
+        elif self.by_seg.value() == "Surface" and not surf:
+            note = "Surface needs the rebuilt libcubiomes (py tools/build_native.py --cubiomes)."
+        self.by_note.setText(note)
+        self.by_note.setVisible(bool(note) and self.by_seg.value() != "Top")
+
     def _on_palette(self, name):
         if not hasattr(self, "_era_palette"):
             self._era_palette = dict(self.ERA_PALETTE)
@@ -885,22 +965,35 @@ class LayersPanel(QWidget):
                 continue
             ok = self.world.structure_available(key)
             cb.setEnabled(ok)
-            cb.setToolTip("" if ok else f"Not generated in {self.world.version_name}")
+            if not hasattr(cb, "_tip_on"):                 # (q524) its own tip comes back
+                cb._tip_on = cb.toolTip()
+            first = _FIRST.get(key)
+            cb.setToolTip(cb._tip_on if ok else ("Not shown before Java 1.16." if key in ("desert_well", "lava_lake", "dungeon") else
+                                                 "Shown from Java 1.13." if key == "end_gateway" else
+                                                 f"Not in the game before Java {first}." if first else
+                                                 f"Not generated in {self.world.version_name}"))
+            cb.setVisible(ok or self.world.full)           # an old world lists only what it has
+        gone = {cb for cb in self.boxes.values() if cb.isHidden()}
+        for sb in self._sboxes.values():
+            sb.layout().repack(lambda w: w not in gone)
+        self._f116_box.setVisible(self.map.dim == 0 and self.world.structure_available("dungeon"))
         modern = self.world.mc >= cw.MC_VERSIONS["Java 1.18"]
         m = self.noise.model()
         # (10/10) "Approx height" also before 1.18 (cubiomes mapApproxHeight:
         # biome depth / scale + surface noise, like cubiomes-viewer's height map)
         # (10/10 bis) "Exact Y" in 1.16 too: the exact 1.16.1 terrain (terrain116)
         v116 = int(self.world.mc) in (19, 20)
-        pre_ok = ("Off", "Approx height") + (("Exact Y",) if v116 else ())
+        pre_ok = ("Off",) + (("Approx height",) if self.world.mc >= 10 else ()) + (("Exact Y",) if v116 else ())
         for i, name in enumerate(NOISE_CHOICES):
-            if name not in pre_ok:
-                m.item(i).setEnabled(modern)
+            m.item(i).setEnabled(modern or name in pre_ok)      # (q527) both ways: Approx height stayed
+                                                                # greyed after a visit to 1.0 – 1.6
         if not modern and self.noise.currentText() not in pre_ok:
             self.noise.setCurrentText("Off")
         self.noise.setToolTip("" if modern else
                               ("1.16: Approx height and Exact Y (the exact 1.16.1 terrain);\n"
                                "the climate noises exist from Java 1.18." if v116 else
+                               "The heights and the climate noises are not made for\n"
+                               "worlds before Java 1.7." if self.world.mc < 10 else
                                "Before 1.18: Approx height only (the climate noises\n"
                                "and Exact Y exist from Java 1.18, noise-based generation)."))
         if self.noise.currentText() in CLIMATE:

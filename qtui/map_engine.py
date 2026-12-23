@@ -140,7 +140,7 @@ def _dungeon_pool():
             n = max(1, min(4, (os.cpu_count() or 2) // 2))
             _DUNGEON_POOL = ProcessPoolExecutor(max_workers=n, mp_context=mp.get_context("spawn"))
             import atexit
-            atexit.register(lambda: _DUNGEON_POOL.shutdown(wait=False, cancel_futures=True))
+            atexit.register(lambda q=_DUNGEON_POOL: q.shutdown(wait=False, cancel_futures=True))
         return _DUNGEON_POOL
 
 
@@ -156,11 +156,12 @@ def loot_pool():
             from concurrent.futures import ProcessPoolExecutor
             _LOOT_POOL = ProcessPoolExecutor(max_workers=1, mp_context=mp.get_context("spawn"))
             import atexit
-            atexit.register(lambda: _LOOT_POOL.shutdown(wait=False, cancel_futures=True))
+            atexit.register(lambda q=_LOOT_POOL: q.shutdown(wait=False, cancel_futures=True))
         return _LOOT_POOL
 
 
 _LOC_POOL = None
+LOC_GEN = 0            # (q514) +1 each time the locating helpers are stopped (loc_pool_stop)
 
 
 def loc_pool_workers():
@@ -177,23 +178,62 @@ def _loc_pool():
         if _LOC_POOL is None:
             import multiprocessing as mp
             from concurrent.futures import ProcessPoolExecutor
+            from custom_search import loc_worker_init
             _LOC_POOL = ProcessPoolExecutor(max_workers=loc_pool_workers(),
-                                            mp_context=mp.get_context("spawn"))
+                                            mp_context=mp.get_context("spawn"),
+                                            initializer=loc_worker_init)
         return _LOC_POOL
+
+
+def loc_pool_stop():
+    """(q514) Stops the locating helpers NOW (their processes are ended: one seed can take
+    20 s and more in a whole-world session). What they were given fails with a broken /
+    cancelled future; LOC_GEN tells it apart from a real crash. New ones start on demand."""
+    global _LOC_POOL, LOC_GEN
+    with _EYE_POOL_LOCK:
+        pool, _LOC_POOL = _LOC_POOL, None
+        LOC_GEN += 1
+    if pool is None:
+        return
+    try:
+        procs = list((getattr(pool, "_processes", None) or {}).values())
+    except Exception:
+        procs = []
+    try:
+        pool.shutdown(wait=False, cancel_futures=True)
+    except Exception:
+        pass
+    for p in procs:
+        try:
+            p.terminate()
+        except Exception:
+            pass
+
+
+def helpers_reset():
+    """(q519) Large biomes switched: new helper processes. They take the world type from the
+    environment when they START: ticked then unticked, the ones already there kept the other
+    type — every result « no longer matches », judged in Large Biomes."""
+    global _EYE_POOL, _DUNGEON_POOL, _LOOT_POOL
+    loc_pool_stop()
+    with _EYE_POOL_LOCK:
+        old = (_EYE_POOL, _DUNGEON_POOL, _LOOT_POOL)
+        _EYE_POOL = _DUNGEON_POOL = _LOOT_POOL = None
+    for q in old:
+        if q is not None:
+            try:
+                q.shutdown(wait=False)             # (what it was given is finished first)
+            except Exception:                      # noqa: BLE001
+                pass
 
 
 def shutdown_eye_pool():
     """Called when the window closes: stop the helper processes cleanly (no
     'leaked semaphore' warnings at exit)."""
-    global _EYE_POOL, _LOC_POOL
+    global _EYE_POOL
     with _EYE_POOL_LOCK:
         pool, _EYE_POOL = _EYE_POOL, None
-        lpool, _LOC_POOL = _LOC_POOL, None
-    if lpool is not None:                 # (18/10) don't wait for a long location
-        try:
-            lpool.shutdown(wait=False, cancel_futures=True)
-        except Exception:
-            pass
+    loc_pool_stop()                       # (q514) ended, not left to finish after SSA has closed
     if pool is not None:
         try:
             pool.shutdown(wait=True, cancel_futures=True)
@@ -500,6 +540,8 @@ class MapEngine(QObject):
         self.tile_ver += 1
 
     def min_scale(self, dim=0) -> int:
+        if dim == 1 and self.world.mc < cw.MC_VERSIONS["Java 1.15"]:
+            return 16                       # (q524) one biome per chunk, no zoom (read in the jars)
         if dim in (-1, 1):                  # Nether / End noise: 1:1 in every version
             return 1
         return 1 if self.world.mc >= cw.MC_VERSIONS["Java 1.18"] else 4
@@ -523,8 +565,55 @@ class MapEngine(QObject):
             self.failed.clear()
 
     # ── biome tiles ─────────────────────────────────────────────────────────
+    # (q504) the height the biomes are read at (Layers → Biomes at): ("top", 320) as before,
+    # ("fixed", y), or ("surface", None) — each column at its terrain height: exact (terrain
+    # library) at 1:1, approximate (as the search's « Surface ») further out. 1.18+ Overworld.
+    biome_y = ("top", 320)
+
+    def set_biome_y(self, mode, y=None):
+        by = ("fixed", int(y)) if mode == "fixed" else ("surface", None) if mode == "surface" \
+            else ("top", 320)
+        if by != self.biome_y:
+            self.biome_y = by
+            self.tiles.clear()
+            self.previews.clear()
+            self.tile_ver += 1
+
+    def biome_y_on(self, dim=0):
+        """The biome height in use here, ("top", 320) where the setting does nothing."""
+        if dim or self.world.mc < cw.MC_VERSIONS["Java 1.18"]:
+            return ("top", 320)
+        return self.biome_y
+
+    def surface_exact(self, scale, dim=0):
+        """Tiles of this scale read at the exact surface (heavy: 1:1 only)."""
+        return scale == 1 and self.biome_y_on(dim)[0] == "surface"
+
+    def _bk(self, dim=0):
+        by = self.biome_y_on(dim)
+        return "b" if by[0] == "top" else f"b|{by[0]}|{by[1]}"
+
+    @staticmethod
+    def _gen_ids(lib, wk, by, gx, gz, n, scale, still=None):
+        """The biome ids of n x n cells (int32), read at the height by."""
+        if by[0] == "fixed":
+            return np.frombuffer(lib.gen_biomes_region(gx, gz, n, n, scale, y=by[1]),
+                                 dtype=np.int32).reshape(n, n)
+        if by[0] == "surface":
+            ys = None
+            if scale == 1:                      # zoomed in: the exact terrain surface
+                ys = _exact_grid_par(wk, gx, gz, n, 1, True, still)
+                if ys is None:
+                    return None                 # left the screen meanwhile
+            ids = lib.gen_biomes_surface(gx, gz, n, n, scale, ys)
+            if ids is not None:
+                return ids
+        y = 64 if getattr(lib, "_dim", 0) else 320          # (q517) a height of the Nether / End
+        return np.frombuffer(lib.gen_biomes_region(gx, gz, n, n, scale, y=y),
+                             dtype=np.int32).reshape(n, n)
+
     def tile(self, scale, tx, tz, priority=5, fetch=True, dim=0):
-        key = (self.epoch, "b", self.palette, scale, tx, tz, dim)
+        key = (self.epoch, self._bk(dim), self.palette, scale, tx, tz, dim)
         pm = self.tiles.get(key)
         if pm is not None:
             self.tiles.move_to_end(key)
@@ -534,21 +623,24 @@ class MapEngine(QObject):
         self._want(key)
         if key not in self.pending:
             self.pending.add(key)
-            wk, pal = self.world.key, self.palette
+            wk, pal, by = self.world.key, self.palette, self.biome_y_on(dim)
 
-            def job(key=key, wk=wk, pal=pal):
+            def job(key=key, wk=wk, pal=pal, by=by):
                 if not self._still_wanted(key):
                     self.bus.skipped.emit(key)
                     return
                 # (22/10) the biome ids of a tile are kept (uint8, 64 KB): a
                 # palette change / the palette editor's live preview only
                 # recolours them instead of generating the biomes again
-                ck = (wk, scale, tx, tz, dim)
+                ck = (wk, scale, tx, tz, dim) + ((by,) if by[0] != "top" else ())
                 ids = self._ids.get(ck)
                 if ids is None:
                     lib = _thread_lib(wk, dim)
-                    ids = np.frombuffer(lib.gen_biomes_region(tx * TILE, tz * TILE, TILE, TILE, scale),
-                                        dtype=np.int32).reshape(TILE, TILE)
+                    ids = self._gen_ids(lib, wk, by, tx * TILE, tz * TILE, TILE, scale,
+                                        lambda: self._still_wanted(key))
+                    if ids is None:
+                        self.bus.skipped.emit(key)
+                        return
                     if ids.min() >= 0 and ids.max() < 256:
                         self._ids[ck] = ids.astype(np.uint8)
                         while len(self._ids) > self.MAX_IDS:
@@ -564,13 +656,12 @@ class MapEngine(QObject):
             # exact tile replaces it when ready.
             ps = scale * 4
             if ps in SCALES and key not in self.previews:
-                def pjob(key=key, wk=wk, pal=pal, ps=ps):
+                def pjob(key=key, wk=wk, pal=pal, ps=ps, by=by):
                     if key in self.tiles or not self._still_wanted(key):
                         return
                     lib = _thread_lib(wk, dim)
                     n = TILE // 4
-                    ids = np.frombuffer(lib.gen_biomes_region(tx * n, tz * n, n, n, ps),
-                                        dtype=np.int32).reshape(n, n)
+                    ids = self._gen_ids(lib, wk, by, tx * n, tz * n, n, ps)
                     lut = biome_lut(pal)
                     self.bus.preview.emit(key, _pixmap_from_rgb(lut[np.clip(ids, 0, len(lut) - 1)]))
                 self.pool.start(_Job(pjob), priority + 3)
@@ -578,7 +669,7 @@ class MapEngine(QObject):
 
     def preview(self, scale, tx, tz, dim=0):
         """Quick coarse version of a biome tile still generating (or None)."""
-        return self.previews.get((self.epoch, "b", self.palette, scale, tx, tz, dim))
+        return self.previews.get((self.epoch, self._bk(dim), self.palette, scale, tx, tz, dim))
 
     def _on_preview(self, key, img):
         if key[0] != self.epoch or key[2] != self.palette or key in self.tiles:
@@ -589,7 +680,7 @@ class MapEngine(QObject):
         self.tileReady.emit()
 
     def cached_tile(self, scale, tx, tz, dim=0):
-        return self.tiles.get((self.epoch, "b", self.palette, scale, tx, tz, dim))
+        return self.tiles.get((self.epoch, self._bk(dim), self.palette, scale, tx, tz, dim))
 
     def _on_tile(self, key, img):
         self.pending.discard(key)
@@ -842,7 +933,7 @@ class MapEngine(QObject):
             self.pool.start(_Job(job), 2)
         return None
 
-    # ── (10/10) 1.16 dungeons / lava lakes, per 512-block block ──────────────
+    # ── (10/10) dungeons / lava lakes (22/12: 1.17 and later in C too), per 512-block block ──────────────
     FEAT_BLOCK = 256         # (10/10 bis) exact terrain: ~1 s of one core per block
 
     def features116(self, kind: str, bx: int, bz: int, fetch=True):
@@ -896,16 +987,14 @@ class MapEngine(QObject):
             if kd[0] != self.epoch:          # another seed / version since: dropped
                 return
             try:
-                if int(mc) >= 22:            # (30/10) 1.18+: Python, in a helper process
+                if int(mc) >= 22 and not f116.ready(mc):       # (30/10) 1.18+ with an older library: Python,
                     dun = _dungeon_pool().submit(f116.modern_dungeons, mc, seed, bx * B, bz * B,
                                                  bx * B + B - 1, bz * B + B - 1).result()
                     lak, cols = (), {}
                 else:
                     dun, lak = f116.features_exact(mc, seed, bx * B, bz * B, bx * B + B - 1,
                                                    bz * B + B - 1, threads=1)
-                    if int(mc) not in f116.VERSIONS:      # 1.17: the dungeons only
-                        lak = ()
-                    cols = {(f.ox, f.oz): f116.lake_columns(seed, f) for f in lak}
+                    cols = {(f.ox, f.oz): f116.lake_columns(seed, f, mc) for f in lak}
             except Exception:
                 dun, lak, cols = (), (), {}
             self.bus.structures.emit(kd, (list(dun), {}))
@@ -943,6 +1032,8 @@ class MapEngine(QObject):
     # ── stronghold pieces (zoomed-in map, 03/10) ────────────────────────────
     def stronghold_pieces(self, x, z, fetch=True):
         """Every piece of the stronghold at (x, z), final Y (helper process)."""
+        if not self.world.full:                  # (q524) known from 1.16
+            return None
         key = (self.epoch, int(x), int(z))
         v = self.sh_pieces.get(key)
         if v is not None or not fetch or key in self.pieces_pending:
@@ -965,7 +1056,7 @@ class MapEngine(QObject):
     def jigsaw_pieces(self, key, x, z, fetch=True):
         """[(x0, z0, x1, z1, kind, y0, y1)] of the village / outpost at (x, z),
         None until computed (1.18+, not in the structure-seed view)."""
-        if self.seed_view:
+        if self.seed_view or not self.world.full:            # (q524) layouts: from 1.16
             return None
         k = (self.epoch, "jig", key, int(x), int(z))
         v = self.sh_pieces.get(k)
@@ -1063,7 +1154,7 @@ class MapEngine(QObject):
     def mineshaft_chests(self, x, z, fetch=True):
         """(31/10) [(x, y, z, table)] of a mineshaft's chest minecarts (they need the
         terrain: seconds), None until computed. One at a time."""
-        if self.seed_view:
+        if self.seed_view or not self.world.full:
             return None
         k = (self.epoch, "msc", int(x), int(z))
         v = self.sh_pieces.get(k)
@@ -1104,6 +1195,8 @@ class MapEngine(QObject):
             except Exception:
                 out["strongholds"] = []
             self.bus.landmarks.emit(epoch, dict(out))
+            if wk[1] < cw.MC_FULL:                # (q524) the eyes: from 1.16
+                return
             # eyes + top Y of every stronghold (≈ 5 ms each, 128 → < 1 s),
             # published by rings so the nearest ones show up first
             try:

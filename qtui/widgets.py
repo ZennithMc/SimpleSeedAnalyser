@@ -2,8 +2,8 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QEvent, QObject, Qt, Signal
-from PySide6.QtWidgets import (QAbstractSlider, QApplication, QButtonGroup, QFrame, QHBoxLayout, QLabel, QPushButton, QSlider,
-                               QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QAbstractSlider, QApplication, QButtonGroup, QFrame, QHBoxLayout, QLabel, QProgressBar, QPushButton,
+                               QSlider, QVBoxLayout, QWidget)
 
 
 def section_title(text: str) -> QLabel:
@@ -142,6 +142,52 @@ class Segmented(QWidget):
     def set_value(self, v: str):
         if v in self.buttons:
             self.buttons[v].setChecked(True)
+
+
+class BusyBar(QProgressBar):
+    """(q513) A QProgressBar whose busy mode, setRange(0, 0), moves only while its window is in
+    front, and really stops. Two costs of Qt's own busy bar (the 3D view lost half its frames,
+    Ed 20/12): its animation draws the whole chain of parents again ~30 times a second, on the
+    3D view's thread; and with a style sheet it goes on after setRange(0, 1000) + setValue(0),
+    because Qt only stops it when it paints a filled part.
+    maximum() is 0 in busy mode whether it moves or not (what the pages test)."""
+
+    def __init__(self, parent=None):
+        self._want = False                  # busy asked for
+        super().__init__(parent)
+
+    def _halt(self):
+        from PySide6.QtCore import QAbstractAnimation
+        for a in self.findChildren(QAbstractAnimation, options=Qt.FindChildOption.FindDirectChildrenOnly):
+            a.stop()
+
+    def _show_busy(self):
+        if self.window().isActiveWindow():
+            if QProgressBar.maximum(self) != 0:
+                QProgressBar.setRange(self, 0, 0)
+        elif QProgressBar.maximum(self) == 0:
+            QProgressBar.setRange(self, 0, 1000)
+            QProgressBar.setValue(self, 0)
+            self._halt()
+
+    def setRange(self, lo, hi):
+        self._want = lo == 0 and hi == 0
+        if self._want:
+            self._show_busy()
+            return
+        was = QProgressBar.maximum(self) == 0
+        QProgressBar.setRange(self, lo, hi)
+        if was:
+            self._halt()
+
+    def maximum(self):
+        return 0 if self._want else QProgressBar.maximum(self)
+
+    def event(self, e):
+        r = super().event(e)
+        if self._want and e.type() in (QEvent.Type.WindowActivate, QEvent.Type.WindowDeactivate, QEvent.Type.Show):
+            self._show_busy()
+        return r
 
 
 class EasySlider(QSlider):

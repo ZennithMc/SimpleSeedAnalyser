@@ -367,7 +367,10 @@ int getMineshafts(int mc, uint64_t seed, int cx0, int cz0, int cx1, int cz1,
             else
             {
                 skipNextN(&s, 1);
-                if unlikely(nextDouble(&s) < 0.004)
+                /* (q524) up to 1.6 the game's odds are 1 % (1.0 – 1.3: nextInt(100) == 0;
+                 * 1.4 – 1.6: nextDouble() < 0.01), read in the jars */
+                if unlikely(mc <= MC_1_3 ? nextInt(&s, 100) == 0
+                                         : nextDouble(&s) < (mc <= MC_1_6 ? 0.01 : 0.004))
                 {
                     int d = i;
                     if (-i > d) d = -i;
@@ -658,6 +661,15 @@ Pos locateBiome(
         z >>= 2;
         radius >>= 2;
         uint64_t dat = 0;
+        // SSA (23/12): the area read by tiles of 8 x 8 cells first (ssaBiomeLeaves); what depends
+        // on the order (two leaves equally near) or is too close to a limit, one by one as before
+        const int w = 2*radius + 1;
+        int *fast = ssaBiomeLeaves && w > 4 && w <= 1024 ? (int*) malloc(2 * w * w * sizeof(int)) : NULL;
+        if (fast && !ssaBiomeLeaves(&g->bn, x-radius, z-radius, w, w, y, fast, fast + w*w))
+        {
+            free(fast);
+            fast = NULL;
+        }
 
         for (j = -radius; j <= radius; j++)
         {
@@ -665,7 +677,15 @@ Pos locateBiome(
             {
                 // emulate order-dependent biome generation MC-241546
                 //int id = getBiomeAt(g, 4, x+i, y, z+j);
-                int id = sampleBiomeNoise(&g->bn, NULL, x+i, y, z+j, &dat, 0);
+                const int at = (j+radius)*w + i+radius;
+                int id;
+                if (fast && fast[at] >= 0)
+                {
+                    id = fast[at];
+                    dat = (uint64_t) fast[w*w + at];
+                }
+                else
+                    id = sampleBiomeNoise(&g->bn, NULL, x+i, y, z+j, &dat, SAMPLE_SSA_SCATTERED);
                 if (!id_matches(id, validB, validM))
                     continue;
 
@@ -677,6 +697,7 @@ Pos locateBiome(
                 found++;
             }
         }
+        free(fast);
     }
     else
     {
@@ -734,6 +755,8 @@ Pos locateBiome(
 }
 
 
+static const BiomePrune *maskPrune(int mc, uint64_t b, uint64_t m);
+
 int areBiomesViable(
     const Generator *g, int x, int y, int z, int rad,
     uint64_t validB, uint64_t validM, int approx)
@@ -760,15 +783,45 @@ int areBiomesViable(
 
     if (g->mc >= MC_1_18)
     {
+        // SSA (mon): the pruned sampler with the valid biomes as candidates, same dat
+        // chain: -2 = none of them can be there (the area fails), else the same biome;
+        // scattered Perlin (same values)
+        const BiomePrune *bp = (g->dim == DIM_OVERWORLD && g->bn.nptype == -1) ?
+            maskPrune(g->mc, validB, validM) : NULL;
+        // (23/12) the area by tiles of 8 x 8 cells first (see locateBiome): a cell surely not valid
+        // ends it; the cells left undecided are read one by one, in the same order as before
+        int fast[2 * 20 * 20];
+        int tiles = bp && ssaBiomeLeaves && sx > 4 && sz > 4 && sx <= 20 && sz <= 20;
+        for (int tj = 0; tiles && tj < sz; tj += 8)
+            for (int ti = 0; tiles && ti < sx; ti += 8)
+            {
+                int part[2 * 64];
+                const int w = sx - ti < 8 ? sx - ti : 8, h = sz - tj < 8 ? sz - tj : 8;
+                tiles = ssaBiomeLeaves(&g->bn, x1 + ti, z1 + tj, w, h, y, part, part + w*h);
+                for (i = 0; tiles && i < w*h; i++)
+                {
+                    const int at = (tj + i / w) * sx + ti + i % w;
+                    fast[at] = part[i];
+                    fast[sx*sz + at] = part[w*h + i];
+                    if (part[i] >= 0 && !id_matches(part[i], validB, validM))
+                        goto L_no;
+                }
+            }
         for (i = 0; i < sx; i++)
         {
             uint64_t dat = 0;
             for (j = 0; j < sz; j++)
             {
-                if (g->mc >= MC_1_18)
-                    id = sampleBiomeNoise(&g->bn, NULL, x1+i, y, z1+j, &dat, 0);
+                if (tiles && fast[j*sx + i] >= 0)
+                {
+                    dat = (uint64_t) fast[sx*sz + j*sx + i];
+                    continue;
+                }
+                if (bp)
+                    id = sampleBiomeNoisePruned(&g->bn, x1+i, y, z1+j, &dat,
+                        SAMPLE_SSA_SCATTERED, bp, (1u << bp->n) - 1);
                 else
-                    id = getBiomeAt(g, 4, x1+i, y, z1+j);
+                    id = sampleBiomeNoise(&g->bn, NULL, x1+i, y, z1+j, &dat, SAMPLE_SSA_SCATTERED);
                 if (id < 0 || !id_matches(id, validB, validM))
                     goto L_no;
             }
@@ -996,11 +1049,24 @@ void findFittest(const Generator *g, Pos *pos, uint64_t *fitness, double maxrad,
     volatile float rad = (float) step, ang = 0.0f;
     const float inc = (float) step, mr = (float) maxrad;
     Pos p = *pos;
+    const int old_dist = g->mc <= MC_1_21_1;
     while (rad <= mr)
     {
         int x = p.x + (int)(sin((double) ang) * (double) rad);
         int z = p.z + (int)(cos((double) ang) * (double) rad);
-        uint64_t fit = calcFitness(g, x, z);
+        /* (SSA spawn) calcFitness = (its distance term) + ds, ds >= 0: a point whose
+         * distance term alone is not below the best cannot replace it — no noise */
+        uint64_t a = (int64_t)x*x, b = (int64_t)z*z, lb;
+        if (old_dist)
+        {
+            double s = (double)(a + b) / (2500 * 2500);
+            lb = (uint64_t)(s*s * 1e8);
+        }
+        else
+        {
+            lb = a + b;
+        }
+        uint64_t fit = lb >= *fitness ? lb : calcFitness(g, x, z);
         // Then update pos and fitness if combined total is lower/better
         if (fit < *fitness)
         {
@@ -1340,7 +1406,10 @@ int isViableFeatureBiome(int mc, int structureType, int biomeID)
 
     case Mansion:
         if (mc <= MC_1_10) return 0;
-        return biomeID == dark_forest || biomeID == dark_forest_hills;
+        // SSA (18/12): Java 1.21.5 (25w02a) « Woodland Mansions can now generate in
+        // Pale Garden biome » (ShowMe7: none were found there)
+        return biomeID == dark_forest || biomeID == dark_forest_hills ||
+               (mc >= MC_1_21_5 && biomeID == pale_garden);
 
     case Fortress:
         return (biomeID == nether_wastes || biomeID == soul_sand_valley ||
@@ -1369,6 +1438,108 @@ int isViableFeatureBiome(int mc, int structureType, int biomeID)
     return 0;
 }
 
+
+/* SSA (vil): ≤ 1.17, the cells of L_DEEP_OCEAN_256 kept while the structure checks
+ * run. A single cell at 1:4 asks that layer three times (the biome branch, then the
+ * hills and the river noise, both from it), each time with the whole stack above,
+ * and the checks of one seed ask nearby cells again. A layer's cell is a function of
+ * its position and of the layers above it only, so a cell is taken from here when the
+ * layer and every layer above it are the same (seed, salt, function, version). Only
+ * while isViableStructurePos runs (its getMap is swapped back afterwards, like the
+ * viable-biome layers): the biome GPU code reads the stack's functions. */
+#define VDO_N 4096
+#define VDO_MAXL 40
+typedef struct { int x, z, v; uint32_t gen; } VdoCell;
+typedef struct {
+    const Layer *l; int n; uint32_t gen;
+    uint64_t ss[VDO_MAXL], st[VDO_MAXL]; const void *fn[VDO_MAXL]; int mc[VDO_MAXL];
+    VdoCell c[VDO_N];
+} VdoCache;
+static __thread VdoCache *g_vdo[1];
+
+static VdoCache *vdo_ctx(int slot, const Layer *l, mapfunc_t *orig)
+{
+    if (!g_vdo[slot] && !(g_vdo[slot] = (VdoCache*) calloc(1, sizeof(VdoCache))))
+        return NULL;
+    VdoCache *C = g_vdo[slot];
+    const Layer *st[VDO_MAXL];
+    int ns = 0, n = 0, same = (C->l == l);
+    uint64_t ss[VDO_MAXL], sa[VDO_MAXL]; const void *fn[VDO_MAXL]; int mc[VDO_MAXL];
+    st[ns++] = l;
+    while (ns > 0)
+    {
+        const Layer *a = st[--ns];
+        if (n == VDO_MAXL)
+            return NULL;
+        ss[n] = a->startSeed; sa[n] = a->startSalt; mc[n] = a->mc;
+        fn[n] = (a == l) ? (const void*) orig : (const void*) a->getMap;
+        n++;
+        if (a->p2) { if (ns == VDO_MAXL) return NULL; st[ns++] = a->p2; }
+        if (a->p)  { if (ns == VDO_MAXL) return NULL; st[ns++] = a->p; }
+    }
+    if (same && C->n == n)
+    {
+        for (int i = 0; i < n && same; i++)
+            same = C->ss[i] == ss[i] && C->st[i] == sa[i] && C->fn[i] == fn[i] && C->mc[i] == mc[i];
+    }
+    else
+    {
+        same = 0;
+    }
+    if (!same)
+    {
+        C->l = l; C->n = n;
+        memcpy(C->ss, ss, n * sizeof(*ss)); memcpy(C->st, sa, n * sizeof(*sa));
+        memcpy(C->fn, fn, n * sizeof(*fn)); memcpy(C->mc, mc, n * sizeof(*mc));
+        if (++C->gen == 0)
+        {   // wrapped: no cell may look current
+            memset(C->c, 0, sizeof(C->c));
+            C->gen = 1;
+        }
+    }
+    return C;
+}
+
+static inline uint32_t vdo_slot(int x, int z)
+{
+    uint32_t h = ((uint32_t)x * 0x9E3779B1u) ^ ((uint32_t)z * 0x85EBCA6Bu);
+    h ^= h >> 15;
+    return h & (VDO_N - 1);
+}
+
+static inline int vdo_map(int slot, mapfunc_t *orig, const Layer * l, int * out, int x, int z, int w, int h)
+{
+    VdoCache *C = ((int64_t)w * h <= 1024) ? vdo_ctx(slot, l, orig) : NULL;
+    if (C)
+    {
+        int all = 1;
+        for (int j = 0; j < h && all; j++)
+            for (int i = 0; i < w; i++)
+            {
+                const VdoCell *e = &C->c[vdo_slot(x+i, z+j)];
+                if (e->gen != C->gen || e->x != x+i || e->z != z+j) { all = 0; break; }
+                out[j*w + i] = e->v;
+            }
+        if (all)
+            return 0;
+    }
+    int err = orig(l, out, x, z, w, h);
+    if (!err && C)
+    {
+        for (int j = 0; j < h; j++)
+            for (int i = 0; i < w; i++)
+            {
+                VdoCell *e = &C->c[vdo_slot(x+i, z+j)];
+                e->x = x+i; e->z = z+j; e->v = out[j*w + i]; e->gen = C->gen;
+            }
+    }
+    return err;
+}
+
+static int mapDeepOceanVC(const Layer * l, int * out, int x, int z, int w, int h)
+{
+    return vdo_map(0, mapDeepOcean, l, out, x, z, w, h);
+}
 
 static int mapViableBiome(const Layer * l, int * out, int x, int z, int w, int h)
 {
@@ -1557,6 +1728,140 @@ static const BiomePrune *viablePrune(int mc, int stype, int variant)
 
 /* getBiomeAt(g, scale, x, y, z) for scale 0 or 4 in the 1.18+ overworld, or
  * -1 (none) when the biome is proven not to be one of the viable ones */
+/* SSA (17/12): the candidates viableBiomeAt prunes with (session_engine.c pre-tests
+ * structure biomes with them before setting up the seed's biome noise) */
+/* SSA (mon): the BiomePrune of a set of biomes given as id masks (id_matches),
+ * built once per (mc, masks), shared by all threads; NULL when not possible */
+static struct { int mc; uint64_t b, m; signed char st; const BiomePrune *bp; } g_mprune[16];
+static const BiomePrune *maskPrune(int mc, uint64_t b, uint64_t m)
+{
+    if (mc < MC_1_18 || mc >= 64)
+        return NULL;
+    for (int k = 0; k < 16; k++)
+    {
+        signed char st = __atomic_load_n(&g_mprune[k].st, __ATOMIC_ACQUIRE);
+        if (!st)
+            break;
+        if (g_mprune[k].mc == mc && g_mprune[k].b == b && g_mprune[k].m == m)
+            return st > 0 ? g_mprune[k].bp : NULL;
+    }
+    while (__atomic_exchange_n(&g_vprune_lock, 1, __ATOMIC_ACQUIRE))
+        ;
+    const BiomePrune *res = NULL;
+    int k;
+    for (k = 0; k < 16; k++)
+    {
+        if (!g_mprune[k].st)
+            break;
+        if (g_mprune[k].mc == mc && g_mprune[k].b == b && g_mprune[k].m == m)
+            break;
+    }
+    if (k < 16 && g_mprune[k].st)
+    {
+        res = g_mprune[k].st > 0 ? g_mprune[k].bp : NULL;
+    }
+    else if (k < 16)
+    {
+        int ids[BPRUNE_MAX], n = 0, ok = 1;
+        for (int i = 0; i < 256 && ok; i++)
+        {
+            if (!isOverworld(mc, i))
+                continue;
+            int in = i < 64 ? (int)((b >> i) & 1) : (i >= 128 && i < 192) ? (int)((m >> (i-128)) & 1) : 0;
+            if (!in)
+                continue;
+            if (n == BPRUNE_MAX)
+                ok = 0;
+            else
+                ids[n++] = i;
+        }
+        BiomePrune *bp = (BiomePrune*) malloc(sizeof(BiomePrune));
+        if (bp && ok && n > 0 && setupBiomePrune(bp, mc, ids, n))
+        {
+            res = bp;
+        }
+        else
+        {
+            free(bp);
+        }
+        g_mprune[k].mc = mc; g_mprune[k].b = b; g_mprune[k].m = m; g_mprune[k].bp = res;
+        __atomic_store_n(&g_mprune[k].st, (signed char)(res ? 1 : -1), __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&g_vprune_lock, 0, __ATOMIC_RELEASE);
+    return res;
+}
+
+const BiomePrune *getViableBiomePrune(int mc, int stype, int variant)
+{
+    return viablePrune(mc, stype, variant);
+}
+
+/* SSA (vil): getBiomeAt(g, scale, x, y, z) of a 1 x 1 cell ≤ 1.17 (genArea of the
+ * scale's entry layer), in a buffer kept per thread instead of a 20 kB calloc per
+ * call (the 1:4 stack needs ~4 900 ints), its size computed once per entry layer.
+ * The layers write every cell they read (genArea clears its own output), as the
+ * engine's ≤ 1.17 biome buffer (q495) relies on. */
+static __thread int *g_l17_buf;
+static __thread size_t g_l17_cap;
+static __thread const Layer *g_l17_en;
+static __thread size_t g_l17_len;
+static __thread int g_l17_mc, g_l17_scale;
+static __thread uint32_t g_l17_fl;
+
+static int l17_biome_at(const Generator *g, int scale, int x, int y, int z)
+{
+    if (!(g->mc >= MC_B1_8 && g->mc <= MC_1_17 && g->dim == DIM_OVERWORLD))
+        return getBiomeAt(g, scale, x, y, z);
+    const Layer *en = getLayerForScale(g, scale);
+    if (!en)
+        return getBiomeAt(g, scale, x, y, z);
+    size_t len;
+    if (en == g_l17_en && g->mc == g_l17_mc && g->flags == g_l17_fl && scale == g_l17_scale)
+    {
+        len = g_l17_len;
+    }
+    else
+    {
+        len = getMinCacheSize(g, scale, 1, 1, 1);
+        g_l17_en = en; g_l17_mc = g->mc; g_l17_fl = g->flags; g_l17_scale = scale; g_l17_len = len;
+    }
+    if (len == 0)
+        return getBiomeAt(g, scale, x, y, z);
+    if (len > g_l17_cap)
+    {
+        int *p = (int*) realloc(g_l17_buf, len * sizeof(int));
+        if (!p)
+            return getBiomeAt(g, scale, x, y, z);
+        g_l17_buf = p; g_l17_cap = len;
+    }
+    int err = genArea(en, g_l17_buf, x, z, 1, 1);
+    return err == 0 ? g_l17_buf[0] : none;
+}
+
+/* SSA (vil): getBiomeAt of one cell, ≤ 1.17 with the per-thread buffer and the
+ * L_DEEP_OCEAN_256 cells kept (mapDeepOceanVC) — same result; for the callers that
+ * own their generator (one thread), as isViableStructurePos */
+int ssaBiomeAtOld(Generator *g, int scale, int x, int y, int z)
+{
+    if (!(g->mc >= MC_B1_8 && g->mc <= MC_1_17 && g->dim == DIM_OVERWORLD))
+        return getBiomeAt(g, scale, x, y, z);
+    mapfunc_t *ld = g->ls.layers[L_DEEP_OCEAN_256].getMap;
+    if (ld == mapDeepOcean)
+        g->ls.layers[L_DEEP_OCEAN_256].getMap = mapDeepOceanVC;
+    int id = l17_biome_at(g, scale, x, y, z);
+    g->ls.layers[L_DEEP_OCEAN_256].getMap = ld;
+    return id;
+}
+
+/* SSA (23/12): the biome noise of the seed built on demand (session_engine's env_bn) for the structure
+ * tests of one generator: isViableStructurePos(ssaLazyViable's g, …) builds only the climates it reads.
+ * Only for the types whose test is viableBiomeAt alone. Per thread. */
+static __thread struct { const Generator *g; const BiomeNoise *bn; void (*need)(void *, int); void *ctx; } g_vlazy;
+void ssaLazyViable(const Generator *g, const BiomeNoise *bn, void (*need)(void *, int), void *ctx)
+{
+    g_vlazy.g = g; g_vlazy.bn = bn; g_vlazy.need = need; g_vlazy.ctx = ctx;
+}
+
 static int viableBiomeAt(Generator *g, int stype, int variant, int scale,
     int x, int y, int z)
 {
@@ -1566,12 +1871,181 @@ static int viableBiomeAt(Generator *g, int stype, int variant, int scale,
         const BiomePrune *bp = viablePrune(g->mc, stype, variant);
         if (bp)
         {
-            int id = sampleBiomeNoisePruned(&g->bn, x, y, z, NULL, SAMPLE_SSA_SCATTERED, bp,
-                (1u << bp->n) - 1);
+            int id = g == g_vlazy.g ?
+                sampleBiomeNoisePrunedLz(g_vlazy.bn, x, y, z, NULL, SAMPLE_SSA_SCATTERED, bp,
+                    (1u << bp->n) - 1, g_vlazy.need, g_vlazy.ctx) :
+                sampleBiomeNoisePruned(&g->bn, x, y, z, NULL, SAMPLE_SSA_SCATTERED, bp,
+                    (1u << bp->n) - 1);
             return id == -2 ? none : id;
         }
+        if (g == g_vlazy.g)                     // (no pruning for it: the whole noise)
+        {
+            for (int k = 0; k < NP_MAX; k++) g_vlazy.need(g_vlazy.ctx, k);
+            return sampleBiomeNoise(g_vlazy.bn, NULL, x, y, z, NULL, 0);
+        }
     }
-    return getBiomeAt(g, scale, x, y, z);
+    return l17_biome_at(g, scale, x, y, z);
+}
+
+
+/* (q524) Villages up to 1.9: the game lays the village out from its well, refuses every
+ * piece whose surroundings are not all village biomes, and keeps the village only when it
+ * has more than two pieces besides the roads (« Valid »). The layout below is the game's
+ * (StructureVillagePieces, the same from 1.0 to 1.9.4, read in each jar), stopped as soon
+ * as the answer is known. */
+typedef struct { int x0, z0, x1, z1; } VBox;
+typedef struct {
+    Generator *g; uint64_t rng;
+    VBox box[512]; int n;                       /* every piece */
+    struct { VBox b; int dir; } road[256]; int nroad;       /* roads still to follow */
+    int cls[9], weight[9], limit[9], count[9], nw, last;    /* the pieces left to place */
+    int houses;                                 /* pieces that are not roads */
+    int wx, wz;
+} OldVil;
+
+static int ov_ni(OldVil *v, int n) { return nextInt(&v->rng, n); }
+static int ov_range(OldVil *v, int lo, int hi) { return lo >= hi ? lo : ov_ni(v, hi - lo + 1) + lo; }
+static VBox ov_box(int x, int z, int w, int d, int dir)
+{
+    VBox b;
+    switch (dir) {
+    case 2:  b = (VBox){ x, z-d+1, x+w-1, z }; break;
+    case 1:  b = (VBox){ x-d+1, z, x, z+w-1 }; break;
+    case 3:  b = (VBox){ x, z, x+d-1, z+w-1 }; break;
+    default: b = (VBox){ x, z, x+w-1, z+d-1 }; break;
+    }
+    return b;
+}
+static int ov_hits(const OldVil *v, VBox b)
+{
+    for (int i = 0; i < v->n; i++) {
+        VBox o = v->box[i];
+        if (o.x1 >= b.x0 && o.x0 <= b.x1 && o.z1 >= b.z0 && o.z0 <= b.z1) return 1;
+    }
+    return 0;
+}
+static int ov_biomes(OldVil *v, VBox b)
+{
+    int x = (b.x0 + b.x1) / 2, z = (b.z0 + b.z1) / 2;
+    int dx = b.x1 - b.x0, dz = b.z1 - b.z0, r = (dx > dz ? dx : dz) / 2 + 4;
+    int x0 = (x - r) >> 2, z0 = (z - r) >> 2, w = ((x + r) >> 2) - x0 + 1, h = ((z + r) >> 2) - z0 + 1;
+    Range q = {4, x0, z0, w, h, 0, 1};
+    int *ids = allocCache(v->g, q), ok = ids && genBiomes(v->g, ids, q) == 0;
+    for (int i = 0; ok && i < w * h; i++) ok = isViableFeatureBiome(v->g->mc, Village, ids[i]);
+    free(ids);
+    return ok;
+}
+/* a house (or a torch) at (x, z): its box, or 0 */
+static int ov_house(OldVil *v, int x, int z, int dir, VBox *out)
+{
+    static const signed char W[9][2] = { {5,5}, {5,9}, {9,6}, {4,5}, {9,11}, {13,9}, {7,9}, {10,7}, {9,12} };
+    if (abs(x - v->wx) > 112 || abs(z - v->wz) > 112) return 0;
+    int tot = 0, some = 0, got = 0;
+    for (int i = 0; i < v->nw; i++) {
+        if (v->limit[i] > 0 && v->count[i] < v->limit[i]) some = 1;
+        tot += v->weight[i];
+    }
+    if (!some || tot <= 0) return 0;
+    VBox b;
+    for (int t = 0; t < 5 && !got; t++) {
+        int k = ov_ni(v, tot);
+        for (int i = 0; i < v->nw; i++) {
+            if ((k -= v->weight[i]) >= 0) continue;
+            int c = v->cls[i];
+            if (!(v->limit[i] == 0 || v->count[i] < v->limit[i]) || (c == v->last && v->nw > 1)) break;
+            b = ov_box(x, z, W[c][0], W[c][1], dir);
+            if (ov_hits(v, b)) continue;
+            switch (c) {                         /* what its constructor draws */
+            case 0: next(&v->rng, 1); break;
+            case 3: next(&v->rng, 1); ov_ni(v, 3); break;
+            case 5: for (int j = 0; j < 4; j++) ov_ni(v, v->g->mc >= MC_1_9 ? 10 : 5); break;
+            case 6: for (int j = 0; j < 2; j++) ov_ni(v, v->g->mc >= MC_1_9 ? 10 : 5); break;
+            }
+            v->last = c;
+            if (++v->count[i] >= v->limit[i] && v->limit[i] != 0) {
+                for (int j = i; j + 1 < v->nw; j++) {
+                    v->cls[j] = v->cls[j+1]; v->weight[j] = v->weight[j+1];
+                    v->limit[j] = v->limit[j+1]; v->count[j] = v->count[j+1];
+                }
+                v->nw--;
+            }
+            got = 1;
+            break;
+        }
+    }
+    if (!got) {                                  /* a torch */
+        b = ov_box(x, z, 3, 2, dir);
+        if (ov_hits(v, b)) return 0;
+    }
+    if (!ov_biomes(v, b) || v->n >= 512) return 0;
+    v->box[v->n++] = b;
+    v->houses++;
+    *out = b;
+    return 1;
+}
+static void ov_road(OldVil *v, int x, int z, int dir)
+{
+    if (abs(x - v->wx) > 112 || abs(z - v->wz) > 112) return;
+    for (int len = 7 * ov_range(v, 3, 5); len >= 7; len -= 7) {
+        VBox b = ov_box(x, z, 3, len, dir);
+        if (ov_hits(v, b)) continue;
+        if (ov_biomes(v, b) && v->n < 512 && v->nroad < 256) {
+            v->box[v->n++] = b;
+            v->road[v->nroad].b = b; v->road[v->nroad++].dir = dir;
+        }
+        return;
+    }
+}
+int ssaOldVillageValid(Generator *g, int chunkX, int chunkZ)
+{
+    static const int WE[9] = { 4, 20, 20, 3, 15, 3, 3, 15, 8 };
+    static const int LO[9] = { 2, 0, 0, 2, 0, 1, 2, 0, 0 }, HI[9] = { 4, 1, 2, 5, 2, 4, 4, 1, 3 };
+    OldVil *v = (OldVil *)calloc(1, sizeof(OldVil));
+    if (!v) return 1;
+    v->g = g; v->last = -1;
+    uint64_t s;
+    setSeed(&s, g->seed);
+    int64_t a = (int64_t)nextLong(&s), b = (int64_t)nextLong(&s);
+    setSeed(&v->rng, (uint64_t)((int64_t)chunkX * (uint64_t)a) ^ (uint64_t)((int64_t)chunkZ * (uint64_t)b) ^ g->seed);
+    skipNextN(&v->rng, 1);
+    for (int i = 0; i < 9; i++) {
+        int lim = ov_range(v, LO[i], HI[i]);
+        if (lim) { v->cls[v->nw] = i; v->weight[v->nw] = WE[i]; v->limit[v->nw++] = lim; }
+    }
+    ov_ni(v, 4);
+    int x = v->wx = chunkX * 16 + 2, z = v->wz = chunkZ * 16 + 2;
+    v->box[v->n++] = (VBox){ x, z, x + 5, z + 5 };
+    v->houses = 1;
+    ov_road(v, x - 1, z + 1, 1);
+    ov_road(v, x + 6, z + 1, 3);
+    ov_road(v, x + 1, z - 1, 2);
+    ov_road(v, x + 1, z + 6, 0);
+    while (v->nroad && v->houses <= 2) {
+        int k = ov_ni(v, v->nroad), dir = v->road[k].dir, any = 0;
+        VBox r = v->road[k].b, h;
+        for (int i = k; i + 1 < v->nroad; i++) v->road[i] = v->road[i+1];
+        v->nroad--;
+        int len = r.x1 - r.x0 > r.z1 - r.z0 ? r.x1 - r.x0 + 1 : r.z1 - r.z0 + 1;
+        for (int side = 0; side < 2; side++)
+            for (int n = ov_ni(v, 5); n < len - 8; n += 2 + ov_ni(v, 5)) {
+                int ok = (dir == 0 || dir == 2)
+                    ? ov_house(v, side ? r.x1 + 1 : r.x0 - 1, r.z0 + n, side ? 3 : 1, &h)
+                    : ov_house(v, r.x0 + n, side ? r.z1 + 1 : r.z0 - 1, side ? 0 : 2, &h);
+                if (!ok) continue;
+                n += h.x1 - h.x0 > h.z1 - h.z0 ? h.x1 - h.x0 + 1 : h.z1 - h.z0 + 1;
+                any = 1;
+            }
+        for (int side = 0; side < 2; side++)
+            if (any && ov_ni(v, 3) > 0) {
+                if (dir == 2 || dir == 0)
+                    ov_road(v, side ? r.x1 + 1 : r.x0 - 1, dir == 2 ? r.z0 : r.z1 - 2, side ? 3 : 1);
+                else
+                    ov_road(v, dir == 3 ? r.x1 - 2 : r.x0, side ? r.z1 + 1 : r.z0 - 1, side ? 0 : 2);
+            }
+    }
+    int ok = v->houses > 2;
+    free(v);
+    return ok;
 }
 
 int isViableStructurePos(int structureType, Generator *g, int x, int z, uint32_t flags)
@@ -1625,7 +2099,7 @@ int isViableStructurePos(int structureType, Generator *g, int x, int z, uint32_t
             sampleX = (chunkX * 4) + 2;
             sampleZ = (chunkZ * 4) + 2;
         }
-        id = getBiomeAt(g, 4, sampleX, sampleY, sampleZ);
+        id = l17_biome_at(g, 4, sampleX, sampleY, sampleZ);
         return isViableFeatureBiome(g->mc, structureType, id);
     }
     else if (g->dim == DIM_END)
@@ -1644,13 +2118,14 @@ int isViableStructurePos(int structureType, Generator *g, int x, int z, uint32_t
         // End biomes vary only on a per-chunk scale (1:16)
         // voronoi pre-1.15 shouldn't matter for End Cities as the check will
         // be near the chunk center
-        id = getBiomeAt(g, 16, chunkX, 0, chunkZ);
+        id = l17_biome_at(g, 16, chunkX, 0, chunkZ);
         return isViableFeatureBiome(g->mc, structureType, id) ? id : 0;
     }
 
     // Overworld
 
     Layer lbiome, lshore, *entry = 0;
+    mapfunc_t *ldeep = 0;
     int data[2] = { structureType, g->mc };
 
     if (g->mc <= MC_1_17)
@@ -1658,6 +2133,9 @@ int isViableStructurePos(int structureType, Generator *g, int x, int z, uint32_t
         lbiome = g->ls.layers[L_BIOME_256];
         lshore = g->ls.layers[L_SHORE_16];
         entry = g->entry;
+        ldeep = g->ls.layers[L_DEEP_OCEAN_256].getMap;
+        if (ldeep == mapDeepOcean)              // SSA (vil): their cells kept, see mapDeepOceanVC
+            g->ls.layers[L_DEEP_OCEAN_256].getMap = mapDeepOceanVC;
 
         g->ls.layers[L_BIOME_256].data = (void*) data;
         g->ls.layers[L_BIOME_256].getMap = mapViableBiome;
@@ -1714,6 +2192,27 @@ int isViableStructurePos(int structureType, Generator *g, int x, int z, uint32_t
     case Jungle_Pyramid:
     case Swamp_Hut:
 L_feature:
+        if (g->mc <= MC_1_12)
+        {   /* (q524) up to 1.12: the biome of block (8, 8) of the chunk (read in the jars);
+             * 1.3: the place is chosen on the 1:4 biome — desert or jungle, not the jungle
+             * hills — and block (8, 8) says which temple (jungle, else the pyramid) */
+            if (g->mc <= MC_1_3)
+            {
+                g->ls.layers[L_BIOME_256] = lbiome;
+                g->ls.layers[L_SHORE_16] = lshore;
+                id = l17_biome_at(g, 4, chunkX * 4 + 2, 0, chunkZ * 4 + 2);
+                if (id != desert && id != desert_hills && id != jungle)
+                    goto L_not_viable;
+                id = l17_biome_at(g, 1, chunkX * 16 + 8, 0, chunkZ * 16 + 8);
+                if ((id == jungle) != (structureType == Jungle_Pyramid))
+                    goto L_not_viable;
+                goto L_viable;
+            }
+            id = l17_biome_at(g, 1, chunkX * 16 + 8, 0, chunkZ * 16 + 8);
+            if (id < 0 || !isViableFeatureBiome(g->mc, structureType, id))
+                goto L_not_viable;
+            goto L_viable;
+        }
         if (g->mc <= MC_1_15)
         {
             g->entry = &g->ls.layers[L_VORONOI_1];
@@ -1754,9 +2253,9 @@ L_feature:
     case Village:
         if (g->mc <= MC_1_17)
         {
-            if (g->mc == MC_1_15)
-            {   // exclusively in MC_1_15, villages used the same biome check
-                // as other structures
+            if (g->mc >= MC_1_13 && g->mc <= MC_1_15)
+            {   // from 1.13 to 1.15 villages use the same biome check as the
+                // other structures (q524: 1.13 and 1.14 too, read in the jars)
                 g->entry = &g->ls.layers[L_VORONOI_1];
                 sampleX = chunkX * 16 + 9;
                 sampleZ = chunkZ * 16 + 9;
@@ -1767,7 +2266,7 @@ L_feature:
                 sampleX = chunkX * 4 + 2;
                 sampleZ = chunkZ * 4 + 2;
             }
-            id = getBiomeAt(g, 0, sampleX, 0, sampleZ);
+            id = l17_biome_at(g, 0, sampleX, 0, sampleZ);
             if (id < 0 || !isViableFeatureBiome(g->mc, structureType, id))
                 goto L_not_viable;
             if (flags && (uint32_t) id != flags)
@@ -1778,8 +2277,9 @@ L_feature:
                 // check at block (2, 2) in the starting chunk
                 sampleX = chunkX * 16 + 2;
                 sampleZ = chunkZ * 16 + 2;
-                id = getBiomeAt(g, 1, sampleX, 0, sampleZ);
-                if (id < 0 || !isViableFeatureBiome(g->mc, structureType, id))
+                g->ls.layers[L_BIOME_256] = lbiome;       /* (q524) the game's own answer */
+                g->ls.layers[L_SHORE_16] = lshore;
+                if (!ssaOldVillageValid(g, chunkX, chunkZ))
                     goto L_not_viable;
             }
             viable = id; // biome for viablility, useful for further analysis
@@ -1876,20 +2376,29 @@ L_feature:
             goto L_not_viable;
         else if (g->mc == MC_1_8)
         {   // In 1.8 monuments require only a single deep ocean block.
-            id = getBiomeAt(g, 1, chunkX * 16 + 8, 0, chunkZ * 16 + 8);
+            id = l17_biome_at(g, 1, chunkX * 16 + 8, 0, chunkZ * 16 + 8);
             if (id < 0 || !isDeepOcean(id))
                 goto L_not_viable;
         }
         else if (g->mc <= MC_1_17)
         {   // Monuments require two viability checks with the ocean layer
             // branch => worth checking for potential deep ocean beforehand.
+            /* (q524) one of the four 1:16 cells the 1:4 centre comes from: one alone could
+             * be shallow and the centre deep (the smoothing), and the monument was missed */
+            int deep = 0;
             g->entry = &g->ls.layers[L_SHORE_16];
-            id = getBiomeAt(g, 0, chunkX, 0, chunkZ);
-            if (id < 0 || !isDeepOcean(id))
+            for (int k = 0; k < 4 && !deep; k++)
+            {
+                id = l17_biome_at(g, 0, chunkX + (k & 1), 0, chunkZ + (k >> 1));
+                deep = id >= 0 && isDeepOcean(id);
+            }
+            if (!deep)
                 goto L_not_viable;
         }
-        sampleX = chunkX * 16 + 8;
-        sampleZ = chunkZ * 16 + 8;
+        /* (q524) from 1.13 the game measures from block (9, 9) of the chunk, not (8, 8): with
+         * (8, 8) the 29-block test read one row of cells too many (read in the jars, 26.3 too) */
+        sampleX = chunkX * 16 + (g->mc >= MC_1_13 ? 9 : 8);
+        sampleZ = chunkZ * 16 + (g->mc >= MC_1_13 ? 9 : 8);
         if (g->mc >= MC_1_9 && g->mc <= MC_1_17)
         {   // check for deep ocean center
             if (!areBiomesViable(g, sampleX, 63, sampleZ, 16, g_monument_biomes2, 0, approx))
@@ -1900,6 +2409,12 @@ L_feature:
             id = viableBiomeAt(g, Monument, 6, 4, sampleX>>2, 36>>2, sampleZ>>2);
             if (!isDeepOcean(id))
                 goto L_not_viable;
+        }
+        if (g->mc <= MC_1_17)
+        {   /* (q524) the wide test allows shallow water and rivers: without the filters that
+             * stop the generator where the ocean of this structure is absent */
+            g->ls.layers[L_BIOME_256] = lbiome;
+            g->ls.layers[L_SHORE_16] = lshore;
         }
         if (areBiomesViable(g, sampleX, 63, sampleZ, 29, g_monument_biomes1, 0, approx))
             goto L_viable;
@@ -1979,6 +2494,7 @@ L_not_viable:
     {
         g->ls.layers[L_BIOME_256] = lbiome;
         g->ls.layers[L_SHORE_16] = lshore;
+        g->ls.layers[L_DEEP_OCEAN_256].getMap = ldeep;
         g->entry = entry;
     }
     return viable;
@@ -2049,9 +2565,46 @@ int getSurfaceHeight(
 void sampleNoiseColumnEnd(double column[], const SurfaceNoise *sn,
         const EndNoise *en, int x, int z, int colymin, int colymax);
 
+/* (q524) End cities up to 1.12: the game's ground search reads the column one block further
+ * in Z and answers one block too high (ChunkPrimer.findGroundBlockIdx, read in the jars), and
+ * in 1.9 / 1.10 the rotation comes from the structure's own random. The lowest of the four
+ * corners (0: no ground), up to y 4 * cells. */
+int ssaEndCityGroundOld(const Generator *g, const SurfaceNoise *sn, int chunkX, int chunkZ, int cells)
+{
+    enum { Y0 = 14 };
+    uint64_t rng;
+    if (g->mc <= MC_1_10)
+    {
+        setSeed(&rng, g->seed);
+        uint64_t a = nextLong(&rng), b = nextLong(&rng);
+        setSeed(&rng, (uint64_t)(int64_t)chunkX * a ^ (uint64_t)(int64_t)chunkZ * b ^ g->seed);
+        skipNextN(&rng, 1);
+    }
+    else
+        setSeed(&rng, chunkX + chunkZ * 10387313ULL);
+    int rot = nextInt(&rng, 4), low = 1 << 20;
+    int dx = rot == 1 || rot == 2 ? -5 : 5, dz = rot == 2 || rot == 3 ? -5 : 5;
+    for (int k = 0; k < 4; k++)
+    {
+        double c[4][24];
+        int x = chunkX * 16 + 7 + (k & 1 ? dx : 0), z = chunkZ * 16 + 8 + (k & 2 ? dz : 0);
+        for (int i = 0; i < 4; i++)
+            sampleNoiseColumnEnd(c[i], sn, &g->en, (x >> 3) + (i >> 1), (z >> 3) + (i & 1), Y0, cells);
+        int h = getSurfaceHeight(c[0], c[1], c[2], c[3], Y0, cells, 4, (x & 7) / 8.0, (z & 7) / 8.0);
+        h = h > 0 ? h + 1 : 0;
+        if (h < low) low = h;
+    }
+    return low;
+}
+
 int isViableEndCityTerrain(const Generator *g, const SurfaceNoise *sn,
         int blockX, int blockZ)
 {
+    if (g->mc <= MC_1_12)
+    {
+        int h = ssaEndCityGroundOld(g, sn, blockX >> 4, blockZ >> 4, 18);
+        return h >= 60 ? h : 0;
+    }
     const EndNoise *en = &g->en;
     int chunkX = blockX >> 4;
     int chunkZ = blockZ >> 4;
@@ -2151,6 +2704,7 @@ STRUCT(PieceEnv)
     int typlast;
     int nmax;
     int ntyp[PIECE_COUNT];
+    int wide;           // (q524) End cities up to 1.12: the boxes are one block wider
 };
 
 typedef int (piecefunc_t)(PieceEnv *env, Piece *current, int depth);
@@ -2546,12 +3100,13 @@ Piece *addEndCityPiece(PieceEnv *env, Piece *prev, int rot, int px, int py, int 
         pos = prev->pos;
     p->bb0 = p->bb1 = p->pos = pos;
     p->bb1.y += info[typ].sy;
+    const int bsx = info[typ].sx + env->wide, bsz = info[typ].sz + env->wide;
     switch (rot)
     {
-    case 0: p->bb1.x += info[typ].sx; p->bb1.z += info[typ].sz; break; // 0
-    case 1: p->bb0.x -= info[typ].sz; p->bb1.z += info[typ].sx; break; // 90
-    case 2: p->bb0.x -= info[typ].sx; p->bb0.z -= info[typ].sz; break; // 180
-    case 3: p->bb1.x += info[typ].sz; p->bb0.z -= info[typ].sx; break; // 270
+    case 0: p->bb1.x += bsx; p->bb1.z += bsz; break; // 0
+    case 1: p->bb0.x -= bsz; p->bb1.z += bsx; break; // 90
+    case 2: p->bb0.x -= bsx; p->bb0.z -= bsz; break; // 180
+    case 3: p->bb1.x += bsz; p->bb0.z -= bsx; break; // 270
     default: UNREACHABLE();
     }
     if (prev)
@@ -2758,8 +3313,25 @@ int genFatTower(PieceEnv *env, Piece *current, int depth)
 
 int getEndCityPieces(Piece *list, uint64_t seed, int chunkX, int chunkZ)
 {
+    return ssaEndCityPieces(list, MC_NEWEST, seed, chunkX, chunkZ);
+}
+
+/* (q524) the same for a version: up to 1.12 the pieces follow the structure's own random (one
+ * draw later than now), and in 1.11 / 1.12 the rotation is drawn apart (read in the jars) */
+int ssaEndCityPieces(Piece *list, int mc, uint64_t seed, int chunkX, int chunkZ)
+{
     uint64_t rng = chunkGenerateRnd(seed, chunkX, chunkZ);
-    int rot = nextInt(&rng, 4);
+    int rot;
+    if (mc <= MC_1_12)
+        skipNextN(&rng, 1);
+    if (mc == MC_1_11 || mc == MC_1_12)
+    {
+        uint64_t r;
+        setSeed(&r, chunkX + chunkZ * 10387313ULL);
+        rot = nextInt(&r, 4);
+    }
+    else
+        rot = nextInt(&rng, 4);
     int ship = 0, n = 0;
     PieceEnv env;
     memset(&env, 0, sizeof(env));
@@ -2767,6 +3339,7 @@ int getEndCityPieces(Piece *list, uint64_t seed, int chunkX, int chunkZ)
     env.n = &n;
     env.rng = &rng;
     env.ship = &ship;
+    env.wide = mc <= MC_1_12;
     Piece *base = NULL;
     int x = chunkX * 16 + 8, z = chunkZ * 16 + 8;
     base = addEndCityPiece(&env, base, rot, x, 0, z, BASE_FLOOR);
@@ -3353,8 +3926,9 @@ int monteCarloBiomes(
     // (06/11, SSA) every cell was sampled without an early decision — small areas,
     // e.g. a single block or cell: the exact fraction decides. Before, ret stayed 1
     // and an area of one or a few cells matched ANY biome.
-    if (i == n && ret == 1 && m > 0)
-        ret = x / m >= coverage - 1e-9;
+    // (23/12) No cell at all (a circle smaller than the cells of the scale): no, it matched anything too.
+    if (i == n && ret == 1)
+        ret = m > 0 && x / m >= coverage - 1e-9;
     if (buf)
         free(buf);
     return ret;
@@ -3896,6 +4470,56 @@ int checkForBiomes(
     int trials = n;
     struct touple { int i, x, y, z; } *buf = NULL;
 
+    // SSA (23/12): the Nether (1.16+: the same biomes at every height) and the End by tiles of 8 x 8 cells,
+    // spread over the area; the answer is that of all the cells, as below
+    const int end = dim == DIM_END && g->mc >= MC_1_9 && (r.scale == 4 || r.scale == 16);
+    if ((end || (dim == DIM_NETHER && ssaNetherGrid && g->mc >= MC_1_16_1 && r.scale >= 4))
+        && r.sx * r.sz >= 8 && !(filter->flags & BF_APPROX))
+    {
+        // a few cells first: they often settle it (a tile costs as much as 6 of them)
+        for (i = 0; i < 4; i++)
+        {
+            static const double fx[4] = {0.5, 0.0, 0.999, 0.25}, fz[4] = {0.5, 0.0, 0.75, 0.999};
+            const int X = r.x + (int)(fx[i] * r.sx), Z = r.z + (int)(fz[i] * r.sz);
+            if (end && i == 2) break;               // (an End cell costs a third of a tile)
+            id = end ? getBiomeAt(g, r.scale, X, r.y, Z)
+                     : getNetherBiome(&g->nn, X * (r.scale / 4), 0, Z * (r.scale / 4), NULL);
+            if (id < 128) info->b |= (1ULL << id);
+            else info->m |= (1ULL << (id-128));
+            if ((info->b & info->bexc) || (info->m & info->mexc))
+                goto L_end; // encountered an excluded biome
+            if (!(info->bexc|info->mexc)
+                && ((info->bany|info->many) == 0 || (info->b & info->bany) || (info->m & info->many))
+                && (info->b & info->breq) == info->breq && (info->m & info->mreq) == info->mreq)
+                goto L_end; // all conditions met
+        }
+        const int tx = (r.sx + 7) / 8, tz = (r.sz + 7) / 8;
+        const int64_t nt = (int64_t)tx * tz;
+        int64_t step = (int64_t)(nt * 0.618034) | 1, a = nt, b = step, at = 0;
+        while (b) { int64_t c = a % b; a = b; b = c; }
+        if (a != 1) step = 1;
+        for (int64_t t = 0; t < nt && !(stop && *stop); t++, at = (at + step) % nt)
+        {
+            int part[256];                          // (genBiomes: 64 and its own room)
+            const int ox = 8 * (int)(at % tx), oz = 8 * (int)(at / tx);
+            Range q = {r.scale, r.x + ox, r.z + oz, r.sx - ox < 8 ? r.sx - ox : 8, r.sz - oz < 8 ? r.sz - oz : 8, r.y, 1};
+            if (end) { if (genBiomes(g, part, q)) continue; }
+            else ssaNetherGrid(&g->nn, part, q);
+            for (i = 0; i < q.sx * q.sz; i++)
+            {
+                if (part[i] < 128) info->b |= (1ULL << part[i]);
+                else info->m |= (1ULL << (part[i]-128));
+            }
+            if ((info->b & info->bexc) || (info->m & info->mexc))
+                break; // encountered an excluded biome
+            if (!(info->bexc|info->mexc)
+                && ((info->bany|info->many) == 0 || (info->b & info->bany) || (info->m & info->many))
+                && (info->b & info->breq) == info->breq && (info->m & info->mreq) == info->mreq)
+                break; // all conditions met
+        }
+        goto L_end;
+    }
+
     if (r.scale == 4 && r.sx * r.sz > 64 && dim == DIM_OVERWORLD)
     {
         // Do a gradient descent to find the min/max of some climate parameters
@@ -4310,6 +4934,11 @@ int testExclusion(Layer *layer, int *cache, int x, int z, const BiomeFilter *bf)
     return (bf->biomeToExclM & (1ULL << (id-128))) != 0;
 }
 
+/* (SSA bio) set by getBiomeCenters around its tile loop: this layer is
+ * already seeded with this seed (nothing else touches the layers meanwhile) */
+static __thread const Layer *g_cfb_seeded_entry;
+static __thread uint64_t g_cfb_seeded_seed;
+
 int checkForBiomesAtLayer(
         LayerStack        * g,
         Layer             * entry,
@@ -4476,7 +5105,8 @@ L_has_proto_mushroom:
     swapMap(fd+8, filter, l+L_SPECIAL_1024,   mapFilterSpecial);
 
     ret = 0;
-    setLayerSeed(entry, seed);
+    if (!(g_cfb_seeded_entry == entry && g_cfb_seeded_seed == seed))
+        setLayerSeed(entry, seed);
     err = entry->getMap(entry, ids, x, z, w, h);
     if (err == 0)
     {
@@ -4654,8 +5284,29 @@ int floodFillGen(struct locate_info_t *info, int i, int j, Pos *p)
 }
 
 
+static int getBiomeCentersImpl(Pos *pos, int *siz, int nmax, Generator *g, Range r,
+    int match, int minsiz, int tol, volatile char *stop, const int64_t *disk);
+
 int getBiomeCenters(Pos *pos, int *siz, int nmax, Generator *g, Range r,
     int match, int minsiz, int tol, volatile char *stop)
+{
+    return getBiomeCentersImpl(pos, siz, nmax, g, r, match, minsiz, tol, stop, NULL);
+}
+
+/* (SSA 18/12) getBiomeCenters inside a disk: the cells whose centre block is
+ * not strictly closer than sqrt(rsq) to (cx, cz) are neither candidates nor
+ * crossed by the flood fill, so a region is measured only inside the disk
+ * (getBiomeCenters measures it in the whole box r, corners included). */
+int getBiomeCentersDisk(Pos *pos, int *siz, int nmax, Generator *g, Range r,
+    int match, int minsiz, int tol, volatile char *stop,
+    int cx, int cz, int64_t rsq)
+{
+    int64_t disk[3] = { cx, cz, rsq };
+    return getBiomeCentersImpl(pos, siz, nmax, g, r, match, minsiz, tol, stop, disk);
+}
+
+static int getBiomeCentersImpl(Pos *pos, int *siz, int nmax, Generator *g, Range r,
+    int match, int minsiz, int tol, volatile char *stop, const int64_t *disk)
 {
     if (minsiz <= 0)
         minsiz = 1;
@@ -4676,6 +5327,11 @@ int getBiomeCenters(Pos *pos, int *siz, int nmax, Generator *g, Range r,
     if (g->mc >= MC_1_18)
     {
         const int *lim = getBiomeParaLimits(g->mc, match);
+        if (!lim)
+        {   // (SSA bio) a biome this version doesn't have: none (was a NULL dereference)
+            free(ids);
+            return 0;
+        }
 
         int para[] = {
             NP_TEMPERATURE,
@@ -4730,7 +5386,21 @@ int getBiomeCenters(Pos *pos, int *siz, int nmax, Generator *g, Range r,
         //applySeed(g, 0, g->seed);
 
         Range tr = { r.scale, 0, 0, ts, ts, 0, 1 };
-        int *cache = allocCache(g, r);
+        // (SSA bio) a buffer for one tile (was: for the whole range, zeroed at
+        // every call); the layers write every cell they read (checked)
+        size_t clen = getMinCacheSize(g, tr.scale, tr.sx, 1, tr.sz);
+        const Layer *ten = getLayerForScale(g, tr.scale);
+        size_t clen2 = ten ? getMinLayerCacheSize(ten, tr.sx, tr.sz) : 0;
+        if (clen2 > clen) clen = clen2;
+        int *cache = (int*) malloc((clen + 64) * sizeof(int));
+        // (SSA bio) the layers are seeded once for all the tiles (cubiomes
+        // re-seeded them, Perlin and SHA included, at every 8 × 8 tile)
+        if (ten)
+        {
+            setLayerSeed((Layer*)ten, g->seed);
+            g_cfb_seeded_entry = ten;
+            g_cfb_seeded_seed = g->seed;
+        }
 
         for (tj = 0; tj < th; tj++)
         {
@@ -4761,8 +5431,22 @@ int getBiomeCenters(Pos *pos, int *siz, int nmax, Generator *g, Range r,
             }
         }
         free(cache);
+        g_cfb_seeded_entry = NULL;
     }
 
+    if (disk)   /* (SSA 18/12) outside the disk: already "seen" (INT_MAX) */
+    {
+        for (j = 0; j < r.sz; j++)
+        {
+            int64_t dz = (int64_t)(r.z + j) * r.scale + r.scale / 2 - disk[1];
+            for (i = 0; i < r.sx; i++)
+            {
+                int64_t dx = (int64_t)(r.x + i) * r.scale + r.scale / 2 - disk[0];
+                if (dx*dx + dz*dz >= disk[2])
+                    ids[j*r.sx + i] = INT_MAX;
+            }
+        }
+    }
     applySeed(g, DIM_OVERWORLD, g->seed);
     for (j = 0; j < r.sz; j += step)
     {
@@ -5242,7 +5926,8 @@ void genPotential(uint64_t *mL, uint64_t *mM, int layerId, int mc, uint32_t flag
  * again and again (measured: 56 % of the samples on climate lines). The value
  * of a cell is a pure function of its coordinates, so it is remembered for
  * the duration of one getParaRange call: same values, same order of the
- * callbacks, same result -- only the repeated noise evaluations are skipped. */
+ * callbacks, same result -- only the repeated noise evaluations are skipped.
+ * SSA (cmm): the samples use the scattered Perlin (same values, bit for bit). */
 #define PR_MEMO_BITS 14
 typedef struct { uint64_t key; double v; uint32_t gen; } PrMemoEnt;
 static __thread PrMemoEnt *pr_memo;
@@ -5272,7 +5957,7 @@ static void pr_end(void)
 static inline double pr_sample(const DoublePerlinNoise *para, int x, int z)
 {
     if (para != pr_para)
-        return sampleDoublePerlin(para, x, 0, z);
+        return sampleDoublePerlinScattered(para, x, 0, z);
     const uint32_t mask = (1u << PR_MEMO_BITS) - 1;
     uint64_t key = ((uint64_t)(uint32_t)x << 32) | (uint32_t)z;
     uint32_t h = (uint32_t)((key * 0x9E3779B97F4A7C15ULL) >> (64 - PR_MEMO_BITS));
@@ -5281,7 +5966,7 @@ static inline double pr_sample(const DoublePerlinNoise *para, int x, int z)
         PrMemoEnt *e = &pr_memo[h];
         if (e->gen != pr_gen)
         {
-            double v = sampleDoublePerlin(para, x, 0, z);
+            double v = sampleDoublePerlinScattered(para, x, 0, z);
             if (pr_fill < (1u << PR_MEMO_BITS) / 2)
             {
                 e->gen = pr_gen;
@@ -5464,7 +6149,7 @@ int getParaRange(const DoublePerlinNoise *para, double *pmin, double *pmax,
         {
             for (i = 0; i < w; i++)
             {
-                v = factor * sampleDoublePerlin(para, x+i, 0, z+j);
+                v = factor * sampleDoublePerlinScattered(para, x+i, 0, z+j);
                 if (func)
                 {
                     err = func(data, x+i, z+j, v);
@@ -5895,7 +6580,7 @@ int getParaRangeDisk(const DoublePerlinNoise *para, double *pmin, double *pmax,
             for (i = 0; i < w; i++)
             {
                 if (!PRD_IN(i, j)) continue;
-                v = factor * sampleDoublePerlin(para, x+i, 0, z+j);
+                v = factor * sampleDoublePerlinScattered(para, x+i, 0, z+j);
                 if (func)
                 {
                     err = func(data, x+i, z+j, v);
@@ -6276,7 +6961,9 @@ const int *getBiomeParaLimits(int mc, int id)
         if (g_biome_para_range_18[i][0] == id)
             return &g_biome_para_range_18[i][1];
     }
-    return NULL;
+    // SSA (26.4): the biomes these tables lack (26.2+), from the climate tree
+    // (none of them was found by getBiomeCenters)
+    return ssaTreeParaLimits(mc, id);
 }
 
 /**

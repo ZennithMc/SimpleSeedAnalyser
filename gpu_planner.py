@@ -134,7 +134,7 @@ def position_boxes(act):
 
     def parent_box(i):
         r = int(act[i].get("relative", 0) or 0)
-        return (0, 0, 0, 0) if r == 0 else (box(r - 1) if 1 <= r <= n else None)
+        return (0, 0, 0, 0) if r == 0 or act[i].get("from_origin") else (box(r - 1) if 1 <= r <= n else None)
 
     def box(i):
         if i in memo:
@@ -174,7 +174,7 @@ def _under_or_not(act, i):
     r = int(act[i].get("relative", 0) or 0)
     while r and r not in seen and 1 <= r <= len(act):
         seen.add(r)
-        if act[r - 1].get("type") in ("logic_or", "logic_not"):
+        if act[r - 1].get("type") in ("logic_or", "logic_not", "ring", "distance"):
             return True
         r = int(act[r - 1].get("relative", 0) or 0)
     return False

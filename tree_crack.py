@@ -56,6 +56,7 @@ VERSIONS = {
     "26.1": ("Java 26.1", None, None, 33),
     "26.2": ("Java 26.2", None, None, 34),
     "26.3": ("Java 26.3", None, None, 35),
+    "26.4": ("Java 26.4", None, None, 36),
 }
 TREE_VERSIONS = tuple(k for k, v in VERSIONS.items() if v[1] is not None)
 # key: (engine id, label, cubiomes biome ids with these trees: Forest / Wooded Hills,

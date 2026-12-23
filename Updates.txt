@@ -2,6 +2,65 @@ SimpleSeedAnalyser — Updates
 =============================
 
 ------------------------------------------------------------------------------
+v2.2.0 — 2026-12-23
+------------------------------------------------------------------------------
+
+# SimpleSeedAnalyser v2.2.0 — Java 26.4, every version since 1.0, new iterators & much faster searches
+
+- **Java 26.4 (Deep Freeze)**: Ice Caves, structures, loot, map, conditions and 3D view, checked against a real 26.4 server
+
+- **Faster searches** (1.18+): same results, found much sooner
+  - Overworld at scale: about ×2 to ×9
+  - Nether and End at scale: up to ×20
+  - Locate biome center: about ×4 to ×6
+  - Biome samples, climates, Approx height, World spawn, strongholds, mansions, temples and more: faster too
+  - The results of huge spirals are located on the map at once
+
+- **New iterators & logic gates**: more ways to combine your conditions
+  - Ring iterator: points on a circle, at least N of them must pass, for one radius or a whole range. Right-click an OR gate made by hand as a ring → Convert to a ring
+  - Distance gate: two places at least / at most so far apart
+  - Middle gate: tests the other conditions halfway between two places
+  - Difference: how much higher (or colder, wetter…) a place is than the centre
+  - OR gate: at least N, at most N, exactly N, all or none of its conditions
+  - Spiral iterator: can ask for several places, and how far apart
+  - From 0, 0: a linked condition measured from the centre of the world
+  - Up to 256 conditions in a session
+
+- **New conditions**
+  - Climate parameters: several climates at once, on bars with the game's own levels
+  - Dungeon and Lava lake: from 1.16 to 26.4 (1.16 only before), and on the map
+  - Biomes at: biome conditions read at the top, at a fixed Y or at the surface, for cave biomes for example
+
+- **Map & searches**: every version of Minecraft from 1.0 to 26.4, checked against the game's own code
+  - Found conditions: new Simple and Detailed displays, one colour per group, each one can be hidden
+  - Size of a biome: right-click a biome to outline it and count its blocks
+  - Measure tool: closing a shape gives its area
+  - New version picker
+
+- **Sessions**: your results are now protected
+  - SSA asks before clearing them, keeps copies (⋯ › Recover results…) and writes every seed found in a journal
+  - Saving during a search keeps its progress
+  - The Saved start no longer moves by itself
+  - Order column: shows which condition is tested first, and lets you change it (Settings › Searches)
+  - Session library: categories, and 119 more pictures
+
+- **Seed Library**: choose each seed's cover (a 3D view screenshot too), icons, colours and order for your libraries
+
+- **3D view**: worlds are generated about twice as fast, and it opens faster
+  - Caves stay visible for a moment when you come out of them
+  - Fixed: low fps after a search
+
+- **Bug fixes**
+  - About 10 % of the ocean monuments were missing in 1.16 and 1.17
+  - Woodland mansions in the pale garden were missing (1.21.5+)
+  - Correct results marked "no longer matches" after switching Large biomes on and off
+  - Freeze below 1 fps with GPU crunchiness sessions
+  - Renaming a session could overwrite the one in the library
+  - Locate biome center never found sulfur caves nor dappled forest
+  - Approx Y and Exact Y conditions never found anything before 1.18 (now greyed out)
+  - Memory used by each window and menu opened was never freed
+
+------------------------------------------------------------------------------
 v2.1.1 — 2026-12-12
 ------------------------------------------------------------------------------
 
@@ -130,6 +189,8 @@ v1.1.0 — 2026-10-20
 ------------------------------------------------------------------------------
 v1.0.0 — 2026-10-10
 ------------------------------------------------------------------------------
+
+# SimpleSeedAnalyser v1.0.0 — First release
 
 SimpleSeedAnalyser (SSA) is a free seedfinding tool for Minecraft Java (1.16 → 26.3, Overworld, Large Biomes), built on **Cubiomes**.
 

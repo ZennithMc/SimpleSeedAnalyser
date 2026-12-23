@@ -118,7 +118,7 @@ def ench_name(eid, lvl, version) -> str:
     mx = 0
     try:
         import loot_enchant as lx
-        E = lx.env(version or "26.3")
+        E = lx.env(version or "26.4")
         for e in E.order:
             if e.id == eid:
                 mx = e.max_level

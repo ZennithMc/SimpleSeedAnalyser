@@ -461,18 +461,32 @@ class SettingsDialog(QDialog):
                   "A condition without a name of its own is called by what it looks for "
                   "(« Continentalness ≤ -11 500 · r 2 000 », « Village ×2 · abandoned »). "
                   "Give it a name and that one stays.", self._switch("auto_names"))
-        sw = self._switch("cost_order")
-        desc = ("The search tests the fastest, most selective conditions first (same results, often much "
-                "faster); the list keeps your order. Off: every condition is tested in the list's order, "
-                "parents first, like cubiomes-viewer.")
+        # (17/12) a choice: Cheapest first / Custom (the list's order) — same key, True / False
+        sw = QComboBox(); sw.setMinimumWidth(250)
+        sw.addItem("Cheapest first", True)
+        sw.addItem("Custom (the list's order)", False)
+        sw.setCurrentIndex(0 if prefs.get("cost_order") else 1)
+        sw.currentIndexChanged.connect(lambda _i, c=sw: self._set("cost_order", bool(c.currentData())))
+        desc = ("Cheapest first: the search tests the fastest, most selective conditions first (same "
+                "results, often much faster); the list keeps your order. Custom: every condition is tested "
+                "in the list's order, like cubiomes-viewer — reorder the list to choose it.")
+        sw2 = self._switch("parents_first")
+        desc2 = ("When two or more conditions have dependent conditions, every parent structure is checked "
+                 "on its own first (is there one in its area?), and only then their dependent conditions. "
+                 "Same results; a seed missing one of the structures is dropped before the others' "
+                 "dependent conditions are paid for.")
         try:
             import custom_search as _cs
             if not _cs.cost_order_supported():
                 sw.setEnabled(False)
                 desc += " Needs the rebuilt engine (py tools/build_native.py --cubiomes)."
+            if not _cs.parents_first_supported():
+                sw2.setEnabled(False)
+                desc2 += " Needs the rebuilt engine (py tools/build_native.py --cubiomes)."
         except Exception:                                               # noqa: BLE001
             pass
-        self._add(lay, "searches", "Test the cheapest conditions first", desc, sw)
+        self._add(lay, "searches", "Condition order", desc, sw)
+        self._add(lay, "searches", "Check all parent structures before their children", desc2, sw2)
         self._section(lay, "Questions SSA can answer by itself")
         for key in ("resume_conditions_changed", "resume_space_changed", "topy_family"):
             self._add(lay, "searches", prefs.LABELS[key], prefs.CHOICES[key][2].replace("\n", " "),
@@ -480,6 +494,8 @@ class SettingsDialog(QDialog):
         self._section(lay, "Safety")
         self._add(lay, "searches", "Pause when there are many results",
                   prefs.CHOICES["safety_first"][2].replace("\n", " "), self._choice("safety_first"))
+        self._add(lay, "searches", prefs.LABELS["saved_move_ask"],             # (17/12)
+                  prefs.CHOICES["saved_move_ask"][2].replace("\n", " "), self._choice("saved_move_ask"))
 
     def _page_map(self, lay):
         # (15/11) in groups: moving around, the structures, their icons
@@ -745,7 +761,7 @@ class SettingsDialog(QDialog):
         chip = QLabel(f"v{ssa_paths.APP_VERSION}"); chip.setObjectName("Chip"); chip.setProperty("state", "ok")
         nm.addWidget(chip, 0, Qt.AlignmentFlag.AlignVCenter); nm.addStretch(1)
         tv.addLayout(nm)
-        tv.addWidget(body("Free seedfinding tool for Minecraft Java (1.16 → 26.3), built on Cubiomes.",
+        tv.addWidget(body("Free seedfinding tool for Minecraft Java (1.16 → 26.4), built on Cubiomes.",
                           muted=True))
         btns = QHBoxLayout(); btns.setSpacing(8)
         gh = QPushButton("  GitHub"); gh.setProperty("kind", "primary"); icons.bind(gh, "globe", 16, "on_accent", "on_accent")

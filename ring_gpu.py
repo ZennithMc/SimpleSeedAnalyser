@@ -34,6 +34,7 @@ M_POINT = 20
 M_BOX = 400
 M_BIOME = 300
 GRID = 7
+RG_MAXGRID = 40                                  # points per side of a box (q532: rings of any size)
 
 
 class RgPt(ct.Structure):
@@ -67,7 +68,7 @@ def _num(v, default):
         return default
     try:
         return int(round(float(v)))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -124,6 +125,8 @@ def compile_spec(active, mc, large=False):
         c = active[j]
         t = c.get("type")
         p = c.get("params") or {}
+        if c.get("from_origin"):                 # (q532) under a gate: it does not move with the spiral
+            return
         if t == "climate_minmax" and _is_point(c):
             para = PARA.get(p.get("para"))
             nmax = _num(p.get("nmax"), -1)
@@ -149,13 +152,49 @@ def compile_spec(active, mc, large=False):
                 walk(k)
             return
         if t == "logic_or":
-            need = max(1, _num(p.get("min_pass"), 1))
+            import custom_search as cs
             ch = kids.get(j + 1, [])
-            o = _compile_or([active[k] for k in ch], need, mc)
+            mode, (need, _most) = cs.gate_mode(p), cs.gate_bounds(p, len(ch))
+            if mode == "all":                    # (q532) an AND: each of them must pass
+                for k in ch:
+                    walk(k)
+                return
+            o = _compile_or([active[k] for k in ch], need, mc) if need > 0 else None     # (« at most »: nothing sure)
             if o is not None:
                 ors.append(o)
             else:
                 notes.append(f"#{j + 1} {c.get('label') or 'OR'}: left to the CPU")
+            return
+        if t == "distance":                      # (q522) each of its conditions passes at its place
+            import custom_search as cs
+            ch = sorted(kids.get(j + 1, ()))
+            for k in ch[:2] if cs.distance_middle(p) else ch:       # (23/12: the others, in the middle of the two)
+                walk(k)
+            return
+        if t == "ring":                          # (q520) each of its conditions must pass at K points
+            import custom_search as cs
+            ring, need = cs.ring_points(p), cs.ring_need(p)
+            if len(ring) > RG_MAXBOX:            # 16 of its N points: at least K - (N - 16) of them
+                need -= len(ring) - RG_MAXBOX
+                ring = ring[:RG_MAXBOX]
+            sizes = cs.ring_radii(p)
+            small = cs.ring_points(p, sizes[0])[:len(ring)]
+            for k in kids.get(j + 1, []):
+                x1, z1, x2, z2 = _box_of(active[k])
+                # (q532) of any size: in each direction, the box around the areas of every size — it holds the
+                # place that passes whatever the size — read as finely as one area
+                at, grid = [], GRID
+                for (_d, dx, dz), (_e, sx, sz) in zip(ring, small):
+                    b = dict(x1=x1 + min(dx, sx), z1=z1 + min(dz, sz), x2=x2 + max(dx, sx), z2=z2 + max(dz, sz))
+                    at.append(dict(active[k], rmax=0, area_mode=2, radial=0, **b))
+                    for lo, hi, w in ((b["x1"], b["x2"], x2 - x1), (b["z1"], b["z2"], z2 - z1)):
+                        grid = max(grid, -(-(hi - lo) * (GRID - 1) // max(w, 1)) + 1)
+                o = _compile_or(at, need, mc) if need > 0 and grid <= RG_MAXGRID else None
+                if o is not None:
+                    o.grid = grid
+                    ors.append(o)
+                else:
+                    notes.append(f"#{k + 1} {active[k].get('label') or 'ring'}: left to the CPU")
             return
         if t in ("biome_sample", "climate_minmax"):
             # a box test on its own = an « at least 1 of 1 » OR
@@ -197,6 +236,8 @@ def _compile_or(children, need, mc):
     for i, c in enumerate(children):
         t = c.get("type")
         p = c.get("params") or {}
+        if c.get("from_origin"):                 # (q519) its box does not move with the spiral
+            return None
         if t == "climate_minmax" and not _is_point(c) and not p.get("invert"):
             para = PARA.get(p.get("para"))
             nmax = _num(p.get("nmax"), -1)

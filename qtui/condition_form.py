@@ -26,13 +26,13 @@ from condition_types import (CATEGORY_COLORS, CONDITION_TYPES, _build_octave_opt
 
 from . import icons, theme
 from .area_pad import AreaPad
-from .session_model import (IMPORTED_TYPES, NO_AREA, NO_INSTANCES, TYPE_INFO, new_condition,
+from .session_model import (IMPORTED_TYPES, NO_AREA, NO_INSTANCES, NO_ORIGIN, TYPE_INFO, new_condition,
                             type_color, type_icon, type_name)
 from .widgets import DecimalSpin, Segmented, body, hline, section_title
 
 # octave pairs of each climate noise (1.18+, same in every version and with
 # Large biomes; = ssa_crunch_n_octaves): T, H, C, E, W
-CRUNCH_OCTAVES = {0: 2, 1: 2, 2: 6, 3: 4, 5: 3}
+CRUNCH_OCTAVES = {0: 2, 1: 2, 2: 9, 3: 4, 5: 3}       # (18/12) continentalness 0A … 8B (was capped at 6)
 
 CATEGORIES = ["Structures", "Nether", "End", "Biomes", "World", "Iterators", "Helpers"]
 CAT_HINT = {"Structures": "Positions of generated structures",
@@ -399,9 +399,9 @@ class TypePicker(QWidget):
                "fortress"),
               ("End", ["end_city", "end_gateway", "end_biomes", "elytra_spawn"], "end_city"),
               ("Biomes", ["biome_filter", "biome_sample", "biome_center"], "biome_filter"),
-              ("Climate", ["climate_minmax", "climate_center", "noise_sample", "crunchiness",
+              ("Climate", ["climate_minmax", "climate_center", "climate_noise", "noise_sample", "crunchiness",
                            "height", "precise_y"], "climate_center"),
-              ("Algorithm helpers", ["spiral", "logic_or", "logic_not", "scale_to_nether",
+              ("Algorithm helpers", ["spiral", "ring", "distance", "difference", "logic_or", "logic_not", "scale_to_nether",
                                      "scale_to_overworld"], "spiral"),
               ("Presets", ["spawn116_preset", "mansion_spawn116_preset", "dungeon_spawn116_preset",
                           "lavalake_spawn116_preset", "elytra_spawn_preset"], "spawn"),
@@ -514,9 +514,11 @@ class TypePicker(QWidget):
 
     def set_mc(self, mc):
         from .widgets import explain_disabled
-        for k in self.NEEDS_118:
-            for b in getattr(self, "_tiles", {}).get(k, []):
-                explain_disabled(b, int(mc) >= 22, "the climate noises exist from Java 1.18 on.")
+        from condition_types import version_reason           # (q524) every condition, by version
+        for k, tiles in getattr(self, "_tiles", {}).items():
+            why = version_reason(k, mc)
+            for b in tiles:
+                explain_disabled(b, not why, why)
                 b.update()
 
     def _home(self):
@@ -608,10 +610,9 @@ class BiomePicker(QDialog):
         if dim:                                    # (18/10) Nether / End: small dialog
             self.resize(560, 300)
         have = {b for b, _n in listed if b is not None}
-        gone = [b for b in sel if isinstance(b, int) and b not in have]
-        if gone:                                   # chosen before, absent from this version
-            listed = list(listed) + [(None, "Not in this version")] + \
-                [(b, biome_display_name(b)) for b in gone]
+        # (q504) chosen in another version, absent from this one: not shown, kept in the answer
+        self._hidden = [b for b in (selected if isinstance(selected, (list, tuple)) else [])
+                        if isinstance(b, int) and b not in have]
         for bid, name in listed:
             if bid is None:
                 cur = (name, []); groups.append(cur)
@@ -714,7 +715,8 @@ class BiomePicker(QDialog):
         if self.single:
             b = next((c for c in self.chips if c[0].isChecked()), None)
             return b[1] if b else None
-        return [int(bid) for b, bid, _k, _c in self.chips if b.isChecked()]
+        return [int(bid) for b, bid, _k, _c in self.chips if b.isChecked()] + \
+            [int(b) for b in self._hidden]
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -822,6 +824,8 @@ class ConditionForm(QWidget):
         # the type's own block, OK / Cancel
         if info.get("desc"):
             lay.addWidget(body(info["desc"], muted=True, small=True))
+        self.ver_note = body("", small=True)   # (q526) what this version cannot search
+        lay.addWidget(self.ver_note)
         dim_hint = self._dim_hint(c)
         if dim_hint:                           # (18/10) Nether / End coordinates
             warn = body(dim_hint, small=True)
@@ -855,6 +859,8 @@ class ConditionForm(QWidget):
         # Details
         specs = info.get("params", {})
         self._ca_hint = None
+        if c["type"] != "climate_center":
+            self._zero_note = None
         self.sh = None
         if t == "first_stronghold":            # its own panel (03/10)
             self.pw = {}
@@ -882,6 +888,10 @@ class ConditionForm(QWidget):
         if specs:
             lay.addSpacing(4); lay.addWidget(section_title("Details"))
             self._build_params(lay, c, specs)
+            self._sync_gate()
+            for k in ("radius", "radius_max"):
+                if c.get("type") == "ring" and k in self.pw:
+                    self.pw[k][1].valueChanged.connect(lambda _v: self._sync_gate())
             if t == "climate_center":            # cells → blocks, live
                 self._ca_hint = body("", muted=True, small=True)
                 lay.addWidget(self._ca_hint)
@@ -895,8 +905,73 @@ class ConditionForm(QWidget):
                     rs.set_inverted(on)
             inv[1].toggled.connect(_inv)
             _inv(inv[1].isChecked())
+        self._sync_options()
         self._building = False
         self._sync_enable()
+        self._sync_note()
+
+    # ── what the version allows (q526) ──────────────────────────────────────
+    def _why(self, option):
+        from condition_types import option_reason
+        return option_reason(self.cond.get("type", ""), option, self.mc)
+
+    @staticmethod
+    def _lock(w, why, on=False):
+        """Grey a control of another version, its reason under the mouse. One that is on (a session
+        made in another version) stays live: it can be turned off, then it is greyed too."""
+        if w.property("tip0") is None:
+            w.setProperty("tip0", w.toolTip())
+        w.setEnabled(not why or bool(on))
+        w.setToolTip((why[0].upper() + why[1:] if why else "") or w.property("tip0"))
+
+    def _sync_options(self):
+        """The plain options (Details) of another version."""
+        from condition_types import OPTION_MC
+        for key in OPTION_MC.get((self.cond or {}).get("type", ""), {}):
+            typ, wd, _spec = (getattr(self, "pw", None) or {}).get(key, (None, None, None))
+            if typ == "bool":
+                self._lock(wd, self._why(key))
+            elif isinstance(wd, _SegChoice):               # the first choice (Any) is always there
+                for b in list(wd.buttons.values())[1:]:
+                    self._lock(b, self._why(key))
+
+    def _sync_note(self):
+        """The line under the description: not in this version, or only its place."""
+        from condition_types import OPTION_MC, option_reason, options_in_use, version_reason
+        lab, c = getattr(self, "ver_note", None), self.cond or {}
+        if lab is None:
+            return
+        t = c.get("type", "")
+        why = version_reason(t, self.mc)
+        off = [o for o, (first, _l, _w) in OPTION_MC.get(t, {}).items() if int(self.mc) < first and o != "use_gpu"]
+        try:
+            used = [o for o in options_in_use(self.value()) if option_reason(t, o, self.mc)]
+        except Exception:
+            used = []
+        if why:
+            txt = "Not available in this version: " + why
+        elif used:
+            name = {"eyes": "the eyes", "maxy": "the top Y", "corrupt": "the broken portal", "scope":
+                    "the other strongholds", "anchor": "the end portal's place", "types": "the village type",
+                    "houses": "the houses", "smiths": "the forges", "starts": "the start pieces",
+                    "variant": {"igloo": "the basement", "fortress": "the layout"}.get(t, "abandoned or not")}
+            txt = "Still on, but not searched in this version: " + ", ".join(name[o] for o in used) + \
+                ". Turn it off below to start a search."
+        elif off:
+            txt = {"first_stronghold": "In this version the first stronghold is only a place to put other conditions "
+                                       "around (a village near it…): its eyes, height and portal are known from "
+                                       "Java 1.16 on.",
+                   "village": "In this version the type, houses and forges are not known: from Java 1.16 on."
+                              + ("" if int(self.mc) >= 13 else " Abandoned villages: from Java 1.10 on.")}.get(
+                       t, option_reason(t, off[0], self.mc).capitalize().replace("java", "Java"))
+        else:
+            txt = ""
+        try:
+            lab.setText(txt)
+            lab.setVisible(bool(txt))
+            lab.setStyleSheet(f"color: {theme.WARN if why or used else theme.TEXT3};")
+        except RuntimeError:
+            pass
 
     def _build_location(self, lay, c, info):
         t = c["type"]
@@ -987,6 +1062,11 @@ class ConditionForm(QWidget):
         for k in ("x1", "z1", "x2", "z2"):
             self.w[k].valueChanged.connect(self._changed)
         lay.addLayout(rows)
+        if t == "climate_center":               # (18/12, ShowMe7) area 0 is no border at all
+            self._zero_note = body("", small=True)
+            self._zero_note.setStyleSheet(f"color: {theme.WARN};")
+            self._zero_note.setVisible(False)
+            lay.addWidget(self._zero_note)
         if info.get("requires_at"):
             at = QWidget(); al = QHBoxLayout(at); al.setContentsMargins(0, 0, 0, 0); al.setSpacing(6)
             self.w["at_x"] = _spin(val=int(c.get("at_x", 0))); self.w["at_z"] = _spin(val=int(c.get("at_z", 0)))
@@ -1045,6 +1125,25 @@ class ConditionForm(QWidget):
             lay.addWidget(pc)
         else:
             lay.addLayout(_field(label, pc))
+        t = self.cond.get("type", "")
+        if self.parent_uid and t not in NO_ORIGIN:         # (q519) ShowMe7
+            fo = self.w["from_origin"] = QCheckBox("From 0, 0")
+            fo.setToolTip("Ticked: the area is measured from the world's origin (0, 0), not from the\n"
+                          "place where the condition above was found. The condition stays linked:\n"
+                          "the one above must pass too.\n"
+                          "The conditions linked to this one are still placed around it.")
+            fo.setChecked(bool(self.cond.get("from_origin")))
+            fo.toggled.connect(self._origin_toggled)
+            lay.addWidget(fo)
+            self._origin_toggled(fo.isChecked(), emit=False)
+
+    def _origin_toggled(self, on, emit=True):
+        ig = self.w.get("ignore_ref")
+        if ig is not None:                                 # (about the parent's own place)
+            ig.setEnabled(not on)
+        if emit:
+            self._sync_pad()
+            self._changed()
 
     def _pad_box(self, x1, z1, x2, z2):
         was, self._building = self._building, True
@@ -1059,7 +1158,8 @@ class ConditionForm(QWidget):
         pad = getattr(self, "pad", None)
         if pad is None or "area" not in self.w:
             return
-        ref = self.parent_label or "0, 0"
+        fo = self.w.get("from_origin")
+        ref = "0, 0" if fo is not None and fo.isChecked() else self.parent_label or "0, 0"
         if "at_x" in self.w and not self.parent_label:
             ref = f"{self.w['at_x'].value()}, {self.w['at_z'].value()}"
         try:
@@ -1091,7 +1191,7 @@ class ConditionForm(QWidget):
             return ""
         me = cond_dim(c)
         if pd is None or pd == me or c.get("type") in ("scale_to_nether", "scale_to_overworld",
-                                                       "logic_or", "logic_not", "spiral"):
+                                                       "logic_or", "logic_not", "spiral", "ring", "distance"):
             return ""
         if {pd, me} == {0, -1}:
             fix = ("put a « Scale to Nether » (÷ 8) between them" if me == -1 else
@@ -1315,6 +1415,12 @@ class ConditionForm(QWidget):
         mc = int(self.mc)
         sh["eyes_box"].setVisible(sh["eyes_on"].isChecked())
         sh["maxy_box"].setVisible(sh["maxy_on"].isChecked())
+        for k, o in (("eyes_on", "eyes"), ("maxy_on", "maxy"), ("corr", "corrupt")):   # (q526)
+            self._lock(sh[k], self._why(o), sh[k].isChecked())
+        sh["eyes_box"].setEnabled(not self._why("eyes"))
+        sh["maxy_box"].setEnabled(not self._why("maxy"))
+        sh["corr_box"].setEnabled(not self._why("corrupt"))
+        sh["scene"].set_locked(self._why("scope"))
         sh["full"].setVisible(mc >= 22)
         sh["gauge"].set_mc(mc)
         import topy_family as _tf
@@ -1330,10 +1436,6 @@ class ConditionForm(QWidget):
             "Count in families)." % (_tf.MIN_FAST_Y, _tf.MIN_FAST_Y_ROOM))
         sh["topy_note"].setVisible(bool(sh["topy_note"].text()))
         ruined_ok, lakes_ok = mc <= 21, mc in (19, 20)
-        sh["corr"].setEnabled(ruined_ok or lakes_ok)
-        sh["corr"].setToolTip("" if (ruined_ok or lakes_ok) else
-                              "Java 1.13 – 1.17 only: from 1.18 the end portal frames are "
-                              "protected (the Stronghold page explains it).")
         sh["corr_box"].setVisible(sh["corr"].isChecked() and sh["corr"].isEnabled())
         sh["chips"]["ruined"].setEnabled(ruined_ok)
         for k in ("lava", "water"):
@@ -1498,6 +1600,11 @@ class ConditionForm(QWidget):
             vg["sum_title"].setStyleSheet("")
             vg["sum_text"].setText("")
         vg["sum_text"].setVisible(bool(vg["sum_text"].text()))
+        vg["types"].set_locked(self._why("types"))               # (q526) what this version knows
+        vg["variant_pick"].set_locked(self._why("variant"))
+        for key in ("houses", "smiths"):
+            self._lock(vg[key]["cb"], self._why(key), vg[key]["cb"].isChecked())
+            vg[key]["box"].setEnabled(not self._why(key))
 
     def _village_params(self):
         vg = self.vg
@@ -1799,11 +1906,79 @@ class ConditionForm(QWidget):
                     completable=rp["comp"].isChecked(), crying=cry,
                     use_gpu=rp["gpu"].isChecked())
 
+    _BIOME_Y_TIPS = {
+        "top": "Read the biomes at Y 256, like cubiomes-viewer: the biomes of the surface "
+               "terrain. The cave biomes (Lush caves, Dripstone caves, Deep dark, Ice caves…) "
+               "are never there.",
+        "fixed": "Read the biomes at this height (e.g. 0 or -40 for the cave biomes).",
+        "surface": "Read each cell at its approximate terrain height (Approx Y): the cave biomes "
+                   "count where they reach the surface (rare). CPU only, a little slower.",
+    }
+
+    def _biome_y_row(self, p, label):
+        """(q504) The height the biome condition reads the biomes at (1.18+: biomes in 3D)."""
+        from custom_search import biome_y_mode
+        mode = biome_y_mode(p)
+        row = QWidget()
+        h = QHBoxLayout(row); h.setContentsMargins(0, 0, 0, 0); h.setSpacing(8)
+        lab = body(label, wrap=False); lab.setMinimumWidth(118)
+        h.addWidget(lab)
+        seg = _SegChoice([("Top (Y 256)", "top"), ("Fixed Y", "fixed"), ("Surface", "surface")],
+                         {}, mode)
+        for (lb, v) in (("Top (Y 256)", "top"), ("Fixed Y", "fixed"), ("Surface", "surface")):
+            seg.buttons[lb].setToolTip(self._BIOME_Y_TIPS[v])
+        h.addWidget(seg, 1)
+        spin = QSpinBox(); spin.setRange(-64, 320); spin.setPrefix("Y ")
+        y0 = p.get("y")
+        spin.setValue(int(y0) if y0 is not None and (mode == "fixed" or int(y0) != 256) else 0)
+        spin.setToolTip(self._BIOME_Y_TIPS["fixed"])
+        h.addWidget(spin)
+        try:                                     # an older libcubiomes reads Surface at Y 256
+            from cubiomes_wrap import get_lib
+            surf = hasattr(get_lib()._lib, "ssa_biome_surface")
+        except Exception:
+            surf = False
+        if not surf and mode != "surface":
+            b = seg.buttons["Surface"]
+            b.setEnabled(False)
+            b.setToolTip(self._BIOME_Y_TIPS["surface"] + "\n\nNot available: rebuild libcubiomes "
+                         "(py tools/build_native.py --cubiomes).")
+        wd = {"__row": row, "mode": seg, "y": spin}
+
+        def sync(_v=None):
+            spin.setVisible(seg.currentData() == "fixed")
+            self._changed()
+        seg.changed.connect(sync)
+        spin.valueChanged.connect(lambda _v: self._changed())
+        spin.setVisible(mode == "fixed")
+        row.setVisible(int(self.mc) >= 22)       # 1.18+ (before: one biome per column)
+        return wd
+
     def set_mc(self, mc):
         """The version of the top bar changed: grey / ungrey what depends on it."""
         self.mc = int(mc)
+        for _typ, wd, _spec in list(getattr(self, "pw", {}).values()):   # (q504) biome Y row
+            if _typ == "biome_y":
+                wd["__row"].setVisible(self.mc >= 22)
+        for _typ, wd, _spec in list(getattr(self, "pw", {}).values()):   # (q504) the biomes
+            if hasattr(wd, "set_mc"):                                    # of this version
+                try:
+                    wd.set_mc(self.mc)
+                except Exception:
+                    pass
+        if (self.cond or {}).get("type") in ("dungeon", "lava_lake") and \
+                getattr(self, "_feat_y", None) not in (None, (-64, 320) if self.mc >= 22 else (0, 255)):
+            try:                                                         # (22/12) another world height
+                self.cond = self.value()
+            except ValueError:
+                pass
+            self._rebuild_keep()
+            return
         self._sync_stronghold()
         self._sync_ruined()
+        self._sync_village()                                             # (q526)
+        self._sync_options()
+        self._sync_note()
 
     def _stronghold_params(self):
         sh = self.sh
@@ -1841,6 +2016,9 @@ class ConditionForm(QWidget):
             for emo in ("🔎", "📏", "💥"):
                 label = label.replace(emo, "").strip()
             val = p.get(key, spec.get("default"))
+            if key == "mode" and c.get("type") == "logic_or":      # (q532) a session from before has none
+                from custom_search import gate_mode
+                val = gate_mode(p)
             if typ == "bool":
                 wd = QCheckBox(label); wd.setChecked(bool(val)); wd.toggled.connect(self._changed)
                 if spec.get("tip"):
@@ -1867,10 +2045,19 @@ class ConditionForm(QWidget):
                     wd = QSpinBox(); wd.setRange(lo, hi)
                     wd.setValue(int(val or 0)); wd.setKeyboardTracking(True)
                 wd.valueChanged.connect(self._changed)
+                if spec.get("tip"):
+                    wd.setToolTip(spec["tip"])
                 if label:
-                    lay.addLayout(_field(label, wd))
+                    lay.addLayout(_field(label, wd, spec.get("tip")) if spec.get("tip") else _field(label, wd))
                 else:
                     lay.addWidget(wd)
+                wa = spec.get("warn_above")
+                if wa:                                  # (18/12) a warning under the field, beyond a value
+                    wl = QLabel("⚠ " + wa[1]); wl.setWordWrap(True)
+                    wl.setStyleSheet(f"color: {theme.WARN}; font-size: 8.5pt;")
+                    wl.setVisible(int(wd.value()) > wa[0])
+                    wd.valueChanged.connect(lambda v, wl=wl, th=wa[0]: wl.setVisible(int(v) > th))
+                    lay.addWidget(wl)
             elif typ == "choice" and spec.get("segmented"):
                 # a few named choices (igloo basement, abandoned village…): one click
                 wd = _SegChoice(spec.get("options", []), spec.get("labels", {}), val)
@@ -1890,6 +2077,9 @@ class ConditionForm(QWidget):
                     fl.addWidget(cb)
                     wd[o] = cb
                 lay.addLayout(_field(label, box, spec.get("tip")))
+            elif typ == "biome_y":
+                wd = self._biome_y_row(p, label)
+                lay.addWidget(wd["__row"])
             elif typ == "choice":
                 wd = QComboBox()
                 names = spec.get("labels", {})
@@ -1899,7 +2089,7 @@ class ConditionForm(QWidget):
                 i = wd.findData(val)
                 wd.setCurrentIndex(i if i >= 0 else 0)
                 wd.currentIndexChanged.connect(lambda _=0, k=key: self._choice_changed(k))
-                lay.addLayout(_field(label, wd))
+                lay.addLayout(_field(label, wd, spec.get("tip")) if spec.get("tip") else _field(label, wd))
             elif typ == "range":
                 lo, hi = (list(val) + [None, None])[:2] if val else (None, None)
                 box = QWidget(); bl = QHBoxLayout(box); bl.setContentsMargins(0, 0, 0, 0)
@@ -1924,7 +2114,7 @@ class ConditionForm(QWidget):
                         s_ = e.text().strip().replace(",", ".").replace(" ", "")
                         try:
                             return int(round(float(s_))) if s_ else None
-                        except ValueError:
+                        except (ValueError, OverflowError):
                             return None
 
                     def _from_band(lo_, hi_, a=a, b=b):
@@ -1998,6 +2188,11 @@ class ConditionForm(QWidget):
                 # could not open (01/10)
                 # (10/10) the spec's own bounds (0 … 255 for the 1.16 features)
                 ymn, ymx = int(spec.get("min", -64)), int(spec.get("max", 320))
+                if spec.get("world"):                  # (22/12) the version's world: 0 … 255 or -64 … 320
+                    ymn, ymx = (-64, 320) if int(self.mc) >= 22 else (0, 255)
+                    self._feat_y = (ymn, ymx)
+                    if (p.get("y_min", 0), p.get("y_max", 255)) == (0, 255):       # every height
+                        p = dict(p, y_min=ymn, y_max=ymx)
 
                 def _y(v, d, ymn=ymn, ymx=ymx):
                     try:
@@ -2089,30 +2284,41 @@ class ConditionForm(QWidget):
                 wd.setProperty("opts", opts)
                 wd.changed.connect(lambda _v: self._changed())
                 lay.addWidget(body(label, wrap=False)); lay.addWidget(wd)
+            elif typ == "climate_ranges":       # (18/12) Climate parameters / extra climates
+                from .climate_ranges import ClimateRangesEditor
+                wd = ClimateRangesEditor(spec.get("mode", "noise"))
+                pp = c.get("params") or {}
+                wd.set_values(pp.get("ok_lo"), pp.get("ok_hi"), pp.get("ex_lo"), pp.get("ex_hi"),
+                              pp.get("cn_inv", 0))
+                wd.changed.connect(self._changed)
+                if label:
+                    lay.addWidget(body(label, wrap=False))
+                lay.addWidget(wd)
             elif typ == "octave_grid":
                 box = QWidget(); g = QGridLayout(box); g.setContentsMargins(0, 0, 0, 0)
                 g.setHorizontalSpacing(4); g.setVerticalSpacing(4)
                 wd = {}
                 cur = val or {}
-                for i in range(6):
+                for i in range(9):                  # (18/12) 6A … 8B on a second band (continentalness)
                     for j, ab in enumerate("AB"):
                         slot = f"{i}{ab}"
                         cb = _OctaveCell(slot); cb.setChecked(bool(cur.get(slot)))
                         cb.toggled.connect(self._changed)
-                        g.addWidget(cb, j, i); wd[slot] = cb
+                        g.addWidget(cb, j + (2 if i >= 6 else 0), i % 6); wd[slot] = cb
                 lay.addWidget(body(label, wrap=False)); lay.addWidget(box)
             elif typ == "weight_matrix":
                 box = QWidget(); g = QGridLayout(box); g.setContentsMargins(0, 0, 0, 0)
                 wd = {}
                 cur = val or {}
-                for i in range(6):
+                for i in range(9):                  # (18/12) 6A … 8B on a second band
                     for j, ab in enumerate("AB"):
                         slot = f"{i}{ab}"
                         sp = DecimalSpin(2); sp.setRange(0, 100)
                         sp.setValue(float(cur.get(slot, 1.0))); sp.valueChanged.connect(self._changed)
                         lab = body(slot, muted=True, wrap=False)
-                        g.addWidget(lab, j * 2, i)
-                        g.addWidget(sp, j * 2 + 1, i); wd[slot] = sp; wd["__lab" + slot] = lab
+                        r0 = 4 if i >= 6 else 0
+                        g.addWidget(lab, r0 + j * 2, i % 6)
+                        g.addWidget(sp, r0 + j * 2 + 1, i % 6); wd[slot] = sp; wd["__lab" + slot] = lab
                 wd["__box"] = box
                 lay.addWidget(box)
             else:
@@ -2137,12 +2343,19 @@ class ConditionForm(QWidget):
         box = QWidget(); v = QVBoxLayout(box); v.setContentsMargins(0, 4, 0, 0); v.setSpacing(4)
         v.addWidget(section_title("Noise tiling"))
         if not res or not res[0]:
-            v.addWidget(body("No climate condition under this iterator yet (Locate climate "
-                             "extreme / center, Climate noise samples). Their octaves give the "
-                             "step after which the noise repeats exactly.", muted=True, small=True))
+            v.addWidget(body("No climate condition yet (Locate climate extreme / center, Climate "
+                             "noise samples) that this iterator is relative to, or under it. Its "
+                             "octaves give the step after which the noise repeats exactly.",
+                             muted=True, small=True))
             lay.addWidget(box)
             return
-        tile, rows = res
+        tile, rows = res[0], res[1]
+        src = res[2] if len(res) > 2 else "under"          # (18/12) the referenced climate first
+        v.addWidget(body("From the climate condition this iterator is relative to (sampled at the "
+                         "reference first: each step lands on an exact copy of it):"
+                         if src == "ref" else
+                         "From the climate conditions under this iterator (it is relative to none):",
+                         muted=True, small=True))
         fmt = (lambda n: f"{n:,}".replace(",", " "))
         for name, para, octs, tl in rows:
             v.addWidget(body(f"{name}: {para} {octs} → {fmt(tl) if tl else '—'} blocks",
@@ -2262,7 +2475,15 @@ class ConditionForm(QWidget):
         for k, (typ, wd, spec) in self.pw.items():
             if typ == "octave_choice" and spec.get("depends_on", "para") == key:
                 self._fill_octaves(k, self.pw[key][1].currentData(), wd.currentData())
+        self._sync_gate()
         self._changed()
+
+    def _sync_gate(self):
+        """(q532) « How many » of a gate: only where its mode has a number."""
+        if (self.cond or {}).get("type") == "logic_or" and "min_pass" in getattr(self, "pw", {}):
+            self.pw["min_pass"][1].setEnabled(self.pw["mode"][1].currentData() in ("at_least", "at_most", "exactly"))
+        if (self.cond or {}).get("type") == "ring" and "radius_max" in getattr(self, "pw", {}):
+            self.pw["radius_step"][1].setEnabled(self.pw["radius_max"][1].value() > self.pw["radius"][1].value())
 
     def _biome_text(self, key):
         from biome_catalog import biome_display_name
@@ -2288,7 +2509,8 @@ class ConditionForm(QWidget):
             if typ == "biome_single" and v is None:
                 return
             if hasattr(wd, "load"):            # the palette shows the chooser's answer
-                wd.load(v)
+                ex = getattr(wd, "excl", None)     # (q504) its excluded biomes stay
+                wd.load(v, ex.property("value") if ex is not None else None)
             else:
                 wd.setProperty("value", v)
                 self._biome_text(key)
@@ -2305,11 +2527,29 @@ class ConditionForm(QWidget):
             mx = int(pw["max_size"][1].value()) if "max_size" in pw else 0
             txt = (f"{n} cells of {sc}×{sc} blocks ≈ a {side:,} × {side:,} block square "
                    f"({n * sc * sc:,} blocks²).").replace(",", " ")
+            clip = "clip" in pw and pw["clip"][1].isChecked()
             if mx:
                 txt += (f" At most {mx} cells ({mx * sc * sc:,} blocks²); a region cut by "
-                        f"the area border then fails (its size is unknown).").replace(",", " ")
-            txt += " Area 0 = explored within ±128 cells."
+                        f"the area border " +
+                        ("is then measured inside the area." if clip else "then fails (its size is unknown).")
+                        ).replace(",", " ")
             hint.setText(txt)
+            if "clip" in pw:                    # (18/12) only with a maximum
+                pw["clip"][1].setEnabled(mx > 0)
+            zn = getattr(self, "_zero_note", None)
+            if zn is not None and "area" in self.w:
+                try:
+                    m = self.w["area"].value()
+                    zero = (self.w["radius"].value() == 0 if m == "Radius" else
+                            self.w["square"].value() == 0 if m == "Square" else
+                            (self.w["x1"].value() == self.w["x2"].value() and
+                             self.w["z1"].value() == self.w["z2"].value()))
+                    zn.setText(f"Area 0: no border. The region is explored up to ±128 cells around "
+                               f"the start (±{128 * sc:,} blocks at this cell size). Set an area to "
+                               f"measure only the part inside it.".replace(",", " "))
+                    zn.setVisible(zero)
+                except RuntimeError:
+                    pass
         # crunchiness: custom weights only for "Custom"
         if "custom_weights" in pw and "weighting" in pw:
             custom = pw["weighting"][1].currentData() == "Custom"
@@ -2378,6 +2618,9 @@ class ConditionForm(QWidget):
             c["instances"] = self.w["instances"].value()
         if "ignore_ref" in self.w:
             c["ignore_ref"] = self.w["ignore_ref"].isChecked()
+        c.pop("from_origin", None)
+        if "from_origin" in self.w and self.w["from_origin"].isChecked():
+            c["from_origin"] = True
         if "dy_on" in self.w:                               # (10/10 ter) height link
             c["dy_on"] = self.w["dy_on"].isChecked()
             c["dy_max"] = int(self.w["dy_max"].value())
@@ -2393,6 +2636,9 @@ class ConditionForm(QWidget):
                 params[key] = int(wd.value())
             elif typ == "choice":
                 params[key] = wd.currentData()
+            elif typ == "biome_y":                          # (q504) Top / Fixed Y / Surface
+                params[key] = wd["mode"].currentData()
+                params["y"] = int(wd["y"].value()) if params[key] == "fixed" else 256
             elif typ == "multi_choice":
                 params[key] = [o for o, cb in wd.items() if cb.isChecked()]
             elif typ == "range":
@@ -2425,6 +2671,8 @@ class ConditionForm(QWidget):
                 lo, hi = wd[0].value(), wd[1].value()
                 if lo > hi:
                     lo, hi = hi, lo
+                if spec.get("world") and (lo, hi) == getattr(self, "_feat_y", None):
+                    lo, hi = 0, 255                    # (22/12) every height, whatever the version
                 params["y_min"], params["y_max"] = lo, hi
             elif typ == "spiral_step":
                 params[key] = int(wd[0].property("blocks") or 1)
@@ -2434,6 +2682,9 @@ class ConditionForm(QWidget):
             elif typ == "exclusive_pair":
                 chosen = wd.value()
                 params[key] = next(o[0] for o in wd.property("opts") if o[1] == chosen)
+            elif typ == "climate_ranges":       # (18/12) stored as cubiomes-viewer's arrays
+                params.pop(key, None)
+                params.update(wd.values())
             elif typ == "octave_grid":
                 params[key] = {slot: cb.isChecked() for slot, cb in wd.items()}
             elif typ == "weight_matrix":
@@ -2456,10 +2707,15 @@ class ConditionForm(QWidget):
             params["sampling"] = {"1/1": 1, "1/4": 2, "1/16": 4}[self.w["sampling"].currentText()]
         c["params"] = params
         # semantic checks (same rules as the classic editor, plus a few)
-        if t in ("biome_filter", "biome_sample") and not params.get("biomes_incl"):
+        try:                    # (q504) the biomes of this version (the others are kept, unused)
+            from custom_search import for_version as _fv
+            vis = _fv([c], self.mc)[0].get("params") or params
+        except Exception:
+            vis = params
+        if t in ("biome_filter", "biome_sample") and not vis.get("biomes_incl"):
             raise ValueError("Choose at least one biome.")
         if t in ("nether_biomes", "end_biomes"):
-            inc, exc = set(params.get("biomes_incl") or []), set(params.get("biomes_excl") or [])
+            inc, exc = set(vis.get("biomes_incl") or []), set(vis.get("biomes_excl") or [])
             if not inc and not exc:
                 raise ValueError("Choose at least one biome (to find or to exclude).")
             if inc & exc:
@@ -2472,7 +2728,7 @@ class ConditionForm(QWidget):
             if int(params.get("max_size", 0) or 0) and \
                     int(params["max_size"]) < int(params.get("min_size", 1) or 1):
                 raise ValueError("The maximum region size is below the minimum.")
-        if t == "biome_center" and params.get("biome_id") in (None,):
+        if t == "biome_center" and vis.get("biome_id") in (None,):
             raise ValueError("Choose a biome.")
         if t == "crunchiness" and not any((params.get("octaves") or {}).values()):
             raise ValueError("Tick at least one octave.")
@@ -2504,6 +2760,7 @@ class ConditionForm(QWidget):
             return
         self._sync_pad()
         self._sync_enable()
+        self._sync_note()
         self._preview_timer.start()
 
     def _emit_preview(self):

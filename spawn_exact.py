@@ -274,7 +274,7 @@ NO_TREES = {"ocean", "deep_ocean", "cold_ocean", "deep_cold_ocean", "lukewarm_oc
             "frozen_river", "beach", "snowy_beach", "stony_shore", "desert", "badlands",
             "eroded_badlands", "ice_spikes", "snowy_plains", "stony_peaks", "jagged_peaks",
             "frozen_peaks", "snowy_slopes", "mushroom_fields", "dripstone_caves", "lush_caves",
-            "deep_dark"}
+            "deep_dark", "sulfur_caves", "ice_caves"}
 
 
 def _tree_near(g, names, a, top, lx, lz, x, y, z):

@@ -27,10 +27,10 @@ from PySide6.QtCore import (QAbstractListModel, QModelIndex, QObject, QRectF, QS
                             QTimer, Signal)
 from PySide6.QtGui import (QColor, QFont, QGuiApplication, QIcon, QImage, QKeySequence, QPainter,
                            QPixmap, QShortcut)
-from .widgets import AdaptiveButton, user_path, remember_path
+from .widgets import BusyBar, AdaptiveButton, user_path, remember_path
 from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QCheckBox, QComboBox, QCompleter,
                                QFileDialog, QFrame, QGridLayout, QHBoxLayout, QInputDialog, QLabel,
-                               QLineEdit, QListView, QMenu, QMessageBox, QProgressBar, QPushButton,
+                               QLineEdit, QListView, QMenu, QMessageBox, QPushButton,
                                QScrollArea, QSizePolicy, QSpinBox, QSplitter, QStackedWidget, QStyle,
                                QStyledItemDelegate, QTimeEdit, QToolButton, QVBoxLayout, QWidget)
 
@@ -706,7 +706,7 @@ class DrawPage(QWidget):
             row.addWidget(b, 0, Qt.AlignmentFlag.AlignBottom)
         v.addLayout(row)
         prow = QHBoxLayout(); prow.setSpacing(12)
-        self.prog = QProgressBar(); self.prog.setRange(0, 1000); self.prog.setTextVisible(False)
+        self.prog = BusyBar(); self.prog.setRange(0, 1000); self.prog.setTextVisible(False)
         self.prog.setFixedHeight(6); prow.addWidget(self.prog, 1)
         self.stat = QLabel("Idle"); self.stat.setObjectName("Muted"); self.stat.setFont(theme.mono_font(9))
         prow.addWidget(self.stat)
@@ -918,7 +918,7 @@ class DrawPage(QWidget):
         t = self.cell_combo.currentText().lower().replace("blocks", "").strip()
         try:
             c = int(float(t))
-        except ValueError:
+        except (ValueError, OverflowError):
             self._sync_canvas_controls(); return
         if 1 <= c <= 4096:
             self.model.set_geometry(cell=c, label="Cell size")

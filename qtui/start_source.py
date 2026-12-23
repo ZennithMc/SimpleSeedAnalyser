@@ -31,6 +31,43 @@ def _settings():
     return QSettings("SSA", "SimpleSeedAnalyser")
 
 
+# (17/12) set by the main window when SSA closes: no question then (the search is kept paused anyway)
+APP_CLOSING = False
+
+
+def fmt_seeds(n) -> str:
+    """12 300 000 000 000 → "12.3 T"."""
+    n = float(n)
+    for k, u in ((1e15, "Q"), (1e12, "T"), (1e9, "B"), (1e6, "M"), (1e3, "k")):
+        if n >= k:
+            return f"{n / k:.3g} {u}"
+    return f"{int(n)}"
+
+
+def confirm_saved_move(parent, old, new) -> bool:
+    """(17/12) A search that ran from the Saved start moves it on. Beyond the threshold of the settings
+    (Settings › Searches › Saved start moves), the user is asked first — a long search could move it a long
+    way without anyone noticing. While SSA closes: not moved beyond it (no question; the paused search goes on
+    from where it was). True: move it."""
+    try:
+        from . import prefs
+        th = int(prefs.get("saved_move_ask"))
+        delta = (int(str(new).strip()) - int(str(old).strip())) % (1 << 64)
+    except Exception:
+        return True
+    if th <= 0 or delta < th:
+        return True
+    if APP_CLOSING:
+        return False
+    from PySide6.QtWidgets import QMessageBox
+    r = QMessageBox.question(
+        parent, "Saved start",
+        f"This search went through {fmt_seeds(delta)} seeds.\n\n"
+        f"Move your Saved start from {old} to {new}?\n\n"
+        f"No: the Saved start stays at {old}.  (Settings › Searches: when to ask)")
+    return r == QMessageBox.StandardButton.Yes
+
+
 class _SavedStore(QObject):
     changed = Signal(str, object)          # value, the StartSource / page that set it
 
@@ -123,9 +160,9 @@ class StartSource(QObject):
     def _mode_changed(self, mode):
         if mode == self.mode:
             return
-        if self.is_saved():
-            saved_store().set(self.edit.text(), origin=self)
-        else:
+        # (17/12) leaving Saved never writes the field into the Saved start: the field could show another
+        # start (a paused search's…) — ShowMe7 / Ed found their Saved start at 0. Typed values are saved as typed.
+        if not self.is_saved():
             self.other = self.edit.text().strip() or "0"
         self.mode = mode
         _settings().setValue(f"{self.key}/start_mode", mode)
@@ -161,6 +198,13 @@ class StartSource(QObject):
         """A search that ran from the Saved start moves it on (any page)."""
         if not self.from_saved or next_start is None:
             return
+        if not confirm_saved_move(self.edit.window(), saved_store().value, next_start):
+            return
+        try:
+            from .results_safety import journal_saved_start
+            journal_saved_start(saved_store().value, next_start, self.key)
+        except Exception:
+            pass
         saved_store().set(str(next_start), origin=self)
         if move_field and self.is_saved():
             self.edit.setText(saved_store().value)

@@ -240,7 +240,7 @@ enum {
     SAMPLE_NO_SHIFT = 0x1,  // skip local distortions
     SAMPLE_NO_DEPTH = 0x2,  // skip depth sampling for vertical biomes
     SAMPLE_NO_BIOME = 0x4,  // do not apply climate noise to biome mapping
-    SAMPLE_SSA_SCATTERED = 0x100, // SSA: sampleBiomeNoisePruned only, scattered Perlin (same values)
+    SAMPLE_SSA_SCATTERED = 0x100, // SSA: sampleBiomeNoisePruned / sampleBiomeNoise, scattered Perlin (same values)
 };
 void initBiomeNoise(BiomeNoise *bn, int mc);
 void setBiomeSeed(BiomeNoise *bn, uint64_t seed, int large);
@@ -302,6 +302,46 @@ typedef struct {
 int setupBiomePrune(BiomePrune *bp, int mc, const int *ids, int n);
 int sampleBiomeNoisePruned(const BiomeNoise *bn, int x, int y, int z,
     uint64_t *dat, uint32_t sample_flags, const BiomePrune *bp, uint32_t alive);
+/* SSA (bio): sampleBiomeNoisePruned with the noises of bn built on demand
+ * (need(ctx, k) before climate[k] is read); setBiomeSeedPara builds one of them
+ * exactly as setBiomeSeed does. */
+int sampleBiomeNoisePrunedLz(const BiomeNoise *bn, int x, int y, int z,
+    uint64_t *dat, uint32_t sample_flags, const BiomePrune *bp, uint32_t alive,
+    void (*need)(void *, int), void *ctx);
+/* SSA (23/12): the table of the climate tree (biomenoise.c, BiomeTab). cut[k]: the limits that cut climate k
+ * (T, H, C, E, ·, W, ×10000) into its n[k] + 1 intervals. ssaBiomeOfCell: the biome of the cell of intervals
+ * idx at depth 0 — far above the ground (ssaBiomeTop): whatever the depth — or -1: the tree must be searched;
+ * one: also -1 where two leaves hold the cell (a tie: the search depends on where it starts);
+ * leaf: not NULL, the leaf (climateToBiome's *dat). */
+typedef struct { int mc, n[6]; float cut[6][48]; const void *tab, *tree; } SsaBiomeCells;
+const SsaBiomeCells *ssaBiomeCells(int mc);                     /* NULL: no table */
+int ssaBiomeOfCell(const SsaBiomeCells *B, const uint8_t idx[6], int one, int *leaf);
+static inline int ssaBiomeTop(int y) { return y >= 62; }        /* (quart height: the depth, 1 - y/32 - 83/160 + 0.015 + a spline of 1.5 at most, is below 0.06: depth 0 is nearer than the caves, 0.2 and more) */
+/* SSA (23/12): the biome of climates known to 0.05 (×10000), or -3: not precise enough to tell */
+int ssaBiomeOfClimates(const BiomeNoise *bn, const float v[6], int y, int coarse, int *only);
+/* SSA (23/12): ids[j*w + i] and the leaves (climateToBiome's *dat) of the 1:4 cells (x + i, y, z + j), -3 where they
+ * depend on the cell before or where the exact sampler has to say. NULL: not there. 0: cannot. */
+extern int (*ssaBiomeLeaves)(const BiomeNoise *bn, int x, int z, int w, int h, int y, int *ids, int *leaves);
+/* SSA (23/12): mapNether3D by tiles of 8 x 8 cells (scale >= 4); NULL: not there */
+extern int (*ssaNetherGrid)(const NetherNoise *nn, int *out, Range r);
+int setBiomeSeedPara(DoublePerlinNoise *dpn, PerlinNoise *oct, uint64_t seed,
+    int large, int nptype);
+/* SSA (bio): bounds of sampleDoublePerlin(dp, x, y, z) over a box (exact
+ * interval arithmetic, see biomenoise.c), and the candidates of bp that can be
+ * where the climates (×10000, k = T,H,C,E,D,W; 'known' bits) are in [lo, hi]. */
+void ssaDoublePerlinBound(const DoublePerlinNoise *dp, double x0, double x1,
+    double y0, double y1, double z0, double z1, double *lo, double *hi);
+uint32_t ssaPruneBox(const BiomePrune *bp, uint32_t alive, const double *lo,
+    const double *hi, int known);
+int ssaTreeBiomes(int mc, uint64_t *b, uint64_t *m);
+/* SSA (26.4): a 1.18+ overworld chunk holds the biomes of quart y -16 .. 79 only
+ * (ChunkAccess.getNoiseBiome clamps the quart y): the Voronoi cell a block of
+ * y -64 / -63 (or 318 / 319) reads is taken there, one quart in. */
+static inline int ssaClampQuartY118(int y4) { return y4 < -16 ? -16 : y4 > 79 ? 79 : y4; }
+/* SSA (26.4): getBiomeParaLimits for a biome its tables lack (26.2+: the
+ * hull of getBiomeLeafInfo, or no limit), same layout (id at [-1]); NULL when
+ * the tree of mc does not give that biome. */
+const int *ssaTreeParaLimits(int mc, int biome);
 double approxSurfaceBeta(const BiomeNoiseBeta *bnb, const SurfaceNoiseBeta *snb,
     int x, int z); // doesn't really work yet
 

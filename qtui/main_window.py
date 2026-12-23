@@ -464,6 +464,8 @@ class TopBar(QFrame):
         self._show_version()
         if self.large.isChecked() != self.world.large_biomes:
             self.large.setChecked(self.world.large_biomes)
+        from .widgets import explain_disabled               # (q524)
+        explain_disabled(self.large, int(self.world.mc) >= 6, "this world type exists from Java 1.3.")
         if hasattr(self, "star"):
             self.sync_star()
 
@@ -564,6 +566,11 @@ class MainWindow(QMainWindow):
             ("seedcrack", "Crack", "forest", "Seedcracking — Java 1.16 – 1.17", self.seedcrack),
             ("drawing", "Draw", "brush", "", self.drawing),
         ]
+        from .version_cover import VersionCover            # (q524) worlds older than 1.16
+        self._covers = [VersionCover(self.loot, self.world, "The Loot Finder"),
+                        VersionCover(self.drawing, self.world, "Drawing")]
+        for c in self._covers:
+            c.openMap.connect(lambda: self.show_page("map"))
         self._page_index = {}
         for key, label, ic, tip, w in pages:
             self._page_index[key] = self.pages.addWidget(w)
@@ -727,7 +734,9 @@ class MainWindow(QMainWindow):
         cb = self.layers.noise
         item = cb.model().item(NOISE_CHOICES.index(name))
         if item is not None and not item.isEnabled():
-            self._flash("Noise layers exist from Java 1.18 (noise-based generation).")
+            self._flash("Approx height exists from Java 1.7." if name == "Approx height" else
+                        "Exact Y: Java 1.16, and 1.18 or later." if name == "Exact Y" else
+                        "Noise layers exist from Java 1.18 (noise-based generation).")
             return
         if self.link.engine.seed_view:      # Alt+B (or a noise) leaves the structure-seed view
             self.link.engine.set_seed_view(False)
@@ -1049,11 +1058,19 @@ class MainWindow(QMainWindow):
             w.setEnabled(not busy)
             w.setToolTip("Locked while a search runs (pause or stop it to change the world)"
                          if busy else "")
+            w.setProperty("_tip_reason", ""); w.setProperty("_tip0", "")
+        if not busy:
+            self.top._sync()                       # (q524) « Large biomes » before 1.3 stays grey
 
     def _flash(self, text):
         self.status_left.setText(text)
 
     def closeEvent(self, e):
+        try:
+            from . import start_source
+            start_source.APP_CLOSING = True      # (17/12) no « move the Saved start? » question while closing
+        except Exception:
+            pass
         try:
             self._wheel_scan.stop()
         except Exception:
@@ -1124,6 +1141,10 @@ class MainWindow(QMainWindow):
         SettingsDialog(self).exec()
         for m in (self.map, self.sessions.map, self.strongholds.map, self.drawing.map):
             m.update()                          # map settings apply at once
+        try:
+            self.sessions.tree.refresh_order()  # (17/12) the test-order pills follow the settings
+        except Exception:                       # noqa: BLE001
+            pass
 
     def _search_ended(self, runner, st):
         prev = getattr(runner, "_ntf_prev", None)

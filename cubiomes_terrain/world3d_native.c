@@ -5,6 +5,18 @@
 #include <string.h>
 #include <math.h>
 #include <stdlib.h>
+#if defined(__GNUC__) && defined(__x86_64__) && !defined(SP_NOAVX)
+#define W3_AVX2 1
+#include <immintrin.h>
+#if defined(_WIN64) && !defined(__clang__)
+/* (23/12) see noise.c (GCC bug 54412) */
+__asm__(".macro vmovapd args:vararg\n\tvmovupd \\args\n.endm\n"
+        ".macro vmovaps args:vararg\n\tvmovups \\args\n.endm\n"
+        ".macro vmovdqa args:vararg\n\tvmovdqu \\args\n.endm\n");
+#endif
+#elif defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
 
 #ifdef _WIN32
   #define W3_EXPORT __declspec(dllexport)
@@ -127,12 +139,121 @@ static int can_place_ore(const W3Level *L, Xr *r, const OreTargets *T, int t, in
 
 static int ceil_f(float v) { return (int)ceilf(v); }
 
+/* (22/12) 26.4: OreFeature.doPlace works by columns (each column's lowest and highest cell inside a sphere, then
+   x, z, y in order), a sphere is only compared with the ones near it, and an ore refused for the air around it no
+   longer tries the next target. The random is drawn in another order than up to 26.3. `rows[t]`: target t's states. */
+#define ORE_264 0x10000
+static int ore_264(W3Level *L, Xr *r, int ox, int oy, int oz, int size, int nt, const uint8_t **rows,
+                   const int32_t *kind, const float *prob, const int32_t *state, float discard, int nstates) {
+    float dir = xr_float(r) * (float)3.14159265358979323846;
+    float spread = (float)size / 8.0f;
+    int maxr = ceil_f(((float)size / 16.0f * 2.0f + 1.0f) / 2.0f);
+    double sd = sin((double)dir), cd = cos((double)dir);
+    double x0 = ox + sd * spread, x1 = ox - sd * spread, z0 = oz + cd * spread, z1 = oz - cd * spread;
+    double y0 = oy + xr_int(r, 3) - 2;
+    double y1 = oy + xr_int(r, 3) - 2;
+    int cs = ceil_f(spread);
+    int xs = ox - cs - maxr, ys = oy - 2 - maxr, zs = oz - cs - maxr, sxz = 2 * (cs + maxr), ok = 0;
+    for (int xp = xs; xp < xs + sxz && !ok; xp++)
+        for (int zp = zs; zp < zs + sxz; zp++) {
+            int i = xp - L->bx0, k = zp - L->bz0, h = MIN_Y;
+            if (i >= 0 && i < L->W && k >= 0 && k < L->D) h = L->hm[(5 * (size_t)L->D + k) * L->W + i];
+            if (ys <= h) { ok = 1; break; }
+        }
+    if (!ok) return 0;
+    double data[256][4], big = 0.0;
+    if (size > 256) size = 256;
+    for (int i = 0; i < size; i++) {
+        float st = (float)i / (float)size;
+        double ss = xr_double(r) * (double)size / 16.0;
+        data[i][0] = x0 + (double)st * (x1 - x0); data[i][1] = y0 + (double)st * (y1 - y0); data[i][2] = z0 + (double)st * (z1 - z0);
+        data[i][3] = ((double)(mth_sin((double)((float)3.14159265358979323846 * st)) + 1.0f) * ss + 1.0) / 2.0;
+        if (data[i][3] > big) big = data[i][3];
+    }
+    double step = sqrt((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0) + (z1 - z0) * (z1 - z0)) / (double)size;
+    for (int i = 0; i < size - 1; i++) {
+        double rad = data[i][3];
+        if (rad <= 0.0) continue;
+        for (int j = i + 1; j < size; j++) {
+            double o = data[j][3];
+            if (o <= 0.0) continue;
+            double dr = rad - o, dist = (double)(j - i) * step;
+            if (dr * dr > dist * dist) {
+                if (dr > 0.0) data[j][3] = -1.0;
+                else { data[i][3] = -1.0; break; }
+            }
+            if (dist > big) break;
+        }
+    }
+    int buf[2 * 48 * 48], *lo = buf, *mem = NULL;
+    if (sxz > 48) { mem = lo = (int *)malloc(sizeof(int) * 2 * (size_t)sxz * sxz); if (!mem) return 0; }
+    int *hi = lo + (size_t)sxz * sxz;
+    for (int i = 0; i < sxz * sxz; i++) { lo[i] = INT32_MAX; hi[i] = INT32_MIN; }
+    for (int i = 0; i < size; i++) {
+        double rr = data[i][3];
+        if (rr < 0.0) continue;
+        double rq = rr * rr, xx = data[i][0], yy = data[i][1], zz = data[i][2];
+        int xa = (int)floor(xx - rr), za = (int)floor(zz - rr), xb = (int)floor(xx + rr), zb = (int)floor(zz + rr);
+        if (xa < xs) xa = xs;
+        if (za < zs) za = zs;
+        if (xb < xa) xb = xa;
+        if (xb > xs + sxz - 1) xb = xs + sxz - 1;
+        if (zb < za) zb = za;
+        if (zb > zs + sxz - 1) zb = zs + sxz - 1;
+        for (int x = xa; x <= xb; x++) {
+            double dx = (double)x + 0.5 - xx, a = rq - dx * dx;
+            if (a <= 0.0) continue;
+            for (int z = za; z <= zb; z++) {
+                double dz = (double)z + 0.5 - zz, b = a - dz * dz;
+                if (b <= 0.0) continue;
+                double half = sqrt(b);
+                int yl = (int)floor(yy - 0.5 - half) + 1, yh = (int)ceil(yy - 0.5 + half) - 1;
+                if (yl < MIN_Y) yl = MIN_Y;
+                if (yh > MIN_Y + HEIGHT - 1) yh = MIN_Y + HEIGHT - 1;
+                if (yl > yh) continue;
+                int q = (x - xs) * sxz + z - zs;
+                if (yl < lo[q]) lo[q] = yl;
+                if (yh > hi[q]) hi[q] = yh;
+            }
+        }
+    }
+    int placed = 0;
+    for (int i = 0; i < sxz; i++)
+        for (int k = 0; k < sxz; k++) {
+            int q = i * sxz + k, x = xs + i, z = zs + k;
+            if (lo[q] == INT32_MAX) continue;
+            for (int y = lo[q]; y <= hi[q]; y++) {
+                if (!lv_can_write(L, x, y, z)) continue;
+                int s = lv_get(L, x, y, z);
+                for (int t = 0; t < nt; t++) {
+                    if (s >= nstates || !rows[t][s] || !ore_y_ok(kind[t], prob[t], y)) continue;
+                    if (kind[t] == 1 && !(xr_float(r) < prob[t])) continue;
+                    if (discard <= 0.0f || (discard < 1.0f && xr_float(r) >= discard) || !adjacent_air(L, x, y, z)) {
+                        lv_raw_set(L, x, y, z, state[t]);
+                        placed++;
+                    }
+                    break;
+                }
+            }
+        }
+    free(mem);
+    return placed > 0;
+}
+
 // OreFeature.place; rng in/out; returns placed > 0
 W3_EXPORT int w3_ore(W3Level *L, uint64_t *rng, int ox, int oy, int oz, int size,
                      int nt, int nstates, const uint8_t *bitmap, const int32_t *kind, const float *prob,
                      const int32_t *state, float discard, uint8_t *tested_buf, int tested_len) {
     Xr r = { rng[0], rng[1] };
     OreTargets T = { nt, nstates, bitmap, kind, prob, state, discard };
+    if (size & ORE_264) {                                    /* (22/12) */
+        const uint8_t *rows[16];
+        if (nt > 16) nt = 16;
+        for (int t = 0; t < nt; t++) rows[t] = bitmap + (size_t)t * nstates;
+        int res = ore_264(L, &r, ox, oy, oz, size & 0xffff, nt, rows, kind, prob, state, discard, nstates);
+        rng[0] = r.lo; rng[1] = r.hi;
+        return res;
+    }
     float dir = xr_float(&r) * (float)3.14159265358979323846;
     float spread = (float)size / 8.0f;
     int maxr = ceil_f(((float)size / 16.0f * 2.0f + 1.0f) / 2.0f);
@@ -296,23 +417,44 @@ W3_EXPORT int w3_biome(const W3Biomes *B, int x, int y, int z) {
 
 // many blocks at once (the terrain's surface rules)
 // the corners' fiddles cached over the quart window (many blocks share them)
-typedef struct { double *fc; uint8_t *ok; int CW, CD, CY, X0, Z0, Y0; } BCache;
+typedef struct { double *fc; uint8_t *ok; int16_t *uni; int CW, CD, CY, X0, Z0, Y0; } BCache;   // uni (23/12): below
 
 static int bc_init(BCache *c, const W3Biomes *B) {
     c->CW = B->QW + 2; c->CD = B->QD + 2; c->CY = 100; c->X0 = B->qx0 - 1; c->Z0 = B->qz0 - 1; c->Y0 = -19;
     size_t nc = (size_t)c->CW * c->CD * c->CY;
     c->fc = (double *)malloc(nc * 3 * sizeof(double));
     c->ok = (uint8_t *)calloc(nc, 1);
-    if (!c->fc || !c->ok) { free(c->fc); free(c->ok); c->fc = NULL; c->ok = NULL; return 0; }
+    c->uni = (int16_t *)calloc(nc, sizeof(int16_t));
+    if (!c->fc || !c->ok || !c->uni) { free(c->fc); free(c->ok); free(c->uni); c->fc = NULL; c->ok = NULL; c->uni = NULL; return 0; }
     return 1;
 }
-static void bc_free(BCache *c) { free(c->fc); free(c->ok); c->fc = NULL; c->ok = NULL; }
+static void bc_free(BCache *c) { free(c->fc); free(c->ok); free(c->uni); c->fc = NULL; c->ok = NULL; c->uni = NULL; }
+
+static inline int bc_quart(const W3Biomes *B, int qx, int qy, int qz) {
+    if (qy < -16) qy = -16;
+    if (qy > 79) qy = 79;
+    int i = qx - B->qx0, k = qz - B->qz0;
+    return (i < 0 || i >= B->QW || k < 0 || k >= B->QD) ? -1 : B->q[((size_t)(qy + 16) * B->QD + k) * B->QW + i];
+}
 
 static int bc_biome(BCache *C, const W3Biomes *B, int bx, int by, int bz) {
     if (!C->fc) return w3_biome(B, bx, by, bz);
     int64_t zseed = B->zseed;
     int x = bx - 2, y = by - 2, z = bz - 2;
     int px = x >> 2, py = y >> 2, pz = z >> 2;
+    // (23/12) the 8 quarts around are one biome (most of the time): whichever is the nearest, it is the answer
+    // (uni: 0 unknown, 1 several, else the biome + 3)
+    const int ux = px - C->X0, uy = py - C->Y0, uz = pz - C->Z0;
+    if (ux >= 0 && ux < C->CW && uy >= 0 && uy < C->CY && uz >= 0 && uz < C->CD) {
+        int16_t *u = &C->uni[((size_t)uy * C->CD + uz) * C->CW + ux];
+        if (!*u) {
+            const int b0 = bc_quart(B, px, py, pz);
+            int same = b0 >= -1 && b0 < 32000;
+            for (int i = 1; i < 8 && same; i++) same = bc_quart(B, px + (i >> 2), py + ((i >> 1) & 1), pz + (i & 1)) == b0;
+            *u = same ? (int16_t)(b0 + 3) : 1;
+        }
+        if (*u != 1) return *u - 3;
+    }
     double fx = (x & 3) / 4.0, fy = (y & 3) / 4.0, fz = (z & 3) / 4.0;
     double best = 1e300; int bi = 0;
     for (int i = 0; i < 8; i++) {
@@ -335,11 +477,7 @@ static int bc_biome(BCache *C, const W3Biomes *B, int bx, int by, int bz) {
         double d = (fz - az + c) * (fz - az + c) + (fy - ay + b) * (fy - ay + b) + (fx - ax + a) * (fx - ax + a);
         if (best > d) { best = d; bi = i; }
     }
-    int qx = px + ((bi >> 2) & 1), qy = py + ((bi >> 1) & 1), qz = pz + (bi & 1);
-    if (qy < -16) qy = -16;
-    if (qy > 79) qy = 79;
-    int i = qx - B->qx0, kk = qz - B->qz0;
-    return (i < 0 || i >= B->QW || kk < 0 || kk >= B->QD) ? -1 : B->q[((size_t)(qy + 16) * B->QD + kk) * B->QW + i];
+    return bc_quart(B, px + ((bi >> 2) & 1), py + ((bi >> 1) & 1), pz + (bi & 1));
 }
 
 W3_EXPORT void w3_biomes_at(const W3Biomes *B, int n, const int64_t *xs, const int64_t *ys, const int64_t *zs,
@@ -506,7 +644,7 @@ W3_EXPORT void w3_quart_box(void *p, int mc, int qx0, int qz0, int sx, int sz, i
 enum {
     IP_CONST = 1, IP_UNIFORM, IP_BIASED, IP_CLAMPED, IP_TRAP, IP_WEIGHTED, IP_CLAMPED_NORMAL,
     HP_CONST = 20, HP_UNIFORM, HP_TRAP, HP_BIASED, HP_VBIASED, HP_WEIGHTED,
-    PR_TRUE = 40, PR_NOT, PR_ALL, PR_ANY, PR_BITMAP, PR_FLAG, PR_INSIDE, PR_SURVIVE, PR_STURDY,
+    PR_TRUE = 40, PR_NOT, PR_ALL, PR_ANY, PR_BITMAP, PR_FLAG, PR_INSIDE, PR_SURVIVE, PR_STURDY, PR_BELOW_HM,
     SP_SIMPLE = 60, SP_WEIGHTED, SP_ROTATED, SP_RANDINT, SP_RULE, SP_PY, SP_NOISE,
     PM_COUNT = 80, PM_IN_SQUARE, PM_HEIGHT_RANGE, PM_HEIGHTMAP, PM_BIOME, PM_RARITY, PM_SWD, PM_SRT, PM_BPF,
     PM_ENV_SCAN, PM_RANDOM_OFFSET, PM_NOISE_COUNT, PM_NOISE_THRESHOLD, PM_FIXED, PM_OFFSET, PM_EVERY_LAYER, PM_NONE,
@@ -514,6 +652,7 @@ enum {
     CF_PY = 130, CF_ORE, CF_SCATTERED_ORE, CF_SIMPLE_BLOCK, CF_RANDOM_PATCH, CF_BLOCK_COLUMN, CF_RANDOM_SELECTOR,
     CF_SIMPLE_RANDOM, CF_RANDOM_BOOL, CF_WEIGHTED, CF_SEQUENCE, CF_SEAGRASS, CF_KELP, CF_SEA_PICKLE, CF_SPRING,
     CF_DISK, CF_VINES, CF_BAMBOO, CF_NONE, CF_TREE, CF_VEG_PATCH, CF_MULTIFACE, CF_SCULK, CF_POINTED, CF_CLUSTER,
+    CF_CREVASSE,
     FP_CONST = 180, FP_UNIFORM, FP_CLAMPED_NORMAL, FP_TRAP
 };
 #define F_MOTION 2
@@ -535,6 +674,34 @@ static const double NGRAD[16][3] = {{1,1,0},{-1,1,0},{1,-1,0},{-1,-1,0},{1,0,1},
 static inline double n_gd(int h, double x, double y, double z) { const double *g = NGRAD[h & 15]; return g[0] * x + g[1] * y + g[2] * z; }
 static inline double n_sm(double t) { return t * t * t * (t * (t * 6.0 - 15.0) + 10.0); }
 static inline double n_lerp(double a, double p0, double p1) { return p0 + a * (p1 - p0); }
+#ifdef W3_AVX2
+static const double NGX[16] = {1,-1,1,-1,1,-1,1,-1,0,0,0,0,1,0,-1,0}, NGY[16] = {1,1,-1,-1,0,0,0,0,1,-1,1,-1,1,-1,1,-1},
+                    NGZ[16] = {0,0,0,0,1,1,-1,-1,1,1,-1,-1,0,1,0,-1};
+// (23/12) the 8 corners by 4: the same operations in the same order (the same bits)
+__attribute__((target("avx2")))
+static double n_improved(const NLev *L, double x, double y, double z) {
+    x = x + L->xo; y = y + L->yo; z = z + L->zo;
+    double xf = floor(x), yf = floor(y), zf = floor(z);
+    double xr = x - xf, yr = y - yf, zr = z - zf;
+    int64_t xi = (int64_t)xf, yi = (int64_t)yf, zi = (int64_t)zf;
+    const int32_t *P = L->p;
+    int64_t x0 = P[xi & 255], x1 = P[(xi + 1) & 255];
+    int64_t y00 = P[(x0 + yi) & 255], y01 = P[(x0 + yi + 1) & 255], y10 = P[(x1 + yi) & 255], y11 = P[(x1 + yi + 1) & 255];
+    const int g0 = P[(y00 + zi) & 255] & 15, g1 = P[(y01 + zi) & 255] & 15, g2 = P[(y00 + zi + 1) & 255] & 15, g3 = P[(y01 + zi + 1) & 255] & 15;
+    const int h0 = P[(y10 + zi) & 255] & 15, h1 = P[(y11 + zi) & 255] & 15, h2 = P[(y10 + zi + 1) & 255] & 15, h3 = P[(y11 + zi + 1) & 255] & 15;
+#define G4(t, a, b, c, d) _mm256_insertf128_pd(_mm256_castpd128_pd256(_mm_loadh_pd(_mm_load_sd(t + a), t + b)), _mm_loadh_pd(_mm_load_sd(t + c), t + d), 1)
+    const __m256d Y = _mm256_sub_pd(_mm256_set1_pd(yr), _mm256_setr_pd(0, 1, 0, 1)), Z = _mm256_sub_pd(_mm256_set1_pd(zr), _mm256_setr_pd(0, 0, 1, 1));
+    const __m256d d0 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(G4(NGX, g0, g1, g2, g3), _mm256_set1_pd(xr)), _mm256_mul_pd(G4(NGY, g0, g1, g2, g3), Y)), _mm256_mul_pd(G4(NGZ, g0, g1, g2, g3), Z));
+    const __m256d d1 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(G4(NGX, h0, h1, h2, h3), _mm256_set1_pd(xr - 1.0)), _mm256_mul_pd(G4(NGY, h0, h1, h2, h3), Y)), _mm256_mul_pd(G4(NGZ, h0, h1, h2, h3), Z));
+#undef G4
+    const double a = n_sm(xr), b = n_sm(yr), c = n_sm(zr);
+    const __m256d q = _mm256_add_pd(d0, _mm256_mul_pd(_mm256_set1_pd(a), _mm256_sub_pd(d1, d0)));      // y0z0 y1z0 y0z1 y1z1
+    const __m128d lo = _mm256_castpd256_pd128(q), hi = _mm256_extractf128_pd(q, 1);
+    const __m128d p0 = _mm_unpacklo_pd(lo, hi), p1 = _mm_unpackhi_pd(lo, hi);
+    const __m128d r = _mm_add_pd(p0, _mm_mul_pd(_mm_set1_pd(b), _mm_sub_pd(p1, p0)));
+    return n_lerp(c, _mm_cvtsd_f64(r), _mm_cvtsd_f64(_mm_unpackhi_pd(r, r)));
+}
+#else
 static double n_improved(const NLev *L, double x, double y, double z) {
     x = x + L->xo; y = y + L->yo; z = z + L->zo;
     double xf = floor(x), yf = floor(y), zf = floor(z);
@@ -550,6 +717,7 @@ static double n_improved(const NLev *L, double x, double y, double z) {
     double a = n_sm(xr), b = n_sm(yr), c = n_sm(zr);
     return n_lerp(c, n_lerp(b, n_lerp(a, d000, d100), n_lerp(a, d010, d110)), n_lerp(b, n_lerp(a, d001, d101), n_lerp(a, d011, d111)));
 }
+#endif
 static inline double n_wrap(double d) { return d - floor(d / 3.3554432E7 + 0.5) * 3.3554432E7; }
 static double n_perlin(const NPerlin *P, double x, double y, double z) {
     double d = 0.0, e = P->f_in, f = P->f_val;
@@ -594,6 +762,88 @@ static double n_psimplex(const NSimplex *S, double x, double y) {
     return d;
 }
 W3_EXPORT double w3_noise_normal(const NNormal *N, double x, double y, double z) { return n_normal(N, x, y, z); }
+// (23/12) many points at once (mcnoise.Normal.value)
+W3_EXPORT void w3_noise_normal_n(const NNormal *N, int n, const double *x, const double *y, const double *z, double *out) {
+    for (int k = 0; k < n; k++) out[k] = n_normal(N, x[k], y[k], z[k]);
+}
+
+/* (23/12) world3d.World3D._ore_veins in C, the same arithmetic: the copper / iron veins of a chunk. flat [384][256]
+ * (0: stone); out [384][256], zero before; ids: raw copper, copper ore, granite, raw iron, iron ore, tuff. The noises
+ * of the ridges are worked out only for the cells with a candidate. Returns how many blocks. */
+#define V_Y0 (-60)
+#define V_Y1 51
+static inline double v_tri(const double *c, int ix, int iy, int iz, double fx, double fy, double fz) {
+#define VC(dx, dy, dz) c[((ix + dx) * 16 + iy + dy) * 5 + iz + dz]
+#define VL(dx, dz) (VC(dx, 0, dz) + fy * (VC(dx, 1, dz) - VC(dx, 0, dz)))
+    const double x00 = VL(0, 0), x10 = VL(1, 0), x01 = VL(0, 1), x11 = VL(1, 1);
+    const double z0 = x00 + fx * (x10 - x00), z1 = x01 + fx * (x11 - x01);
+    return z0 + fz * (z1 - z0);
+#undef VL
+#undef VC
+}
+W3_EXPORT int w3_ore_veins(const uint8_t *flat, const NNormal *nt, const NNormal *na, const NNormal *nb, const NNormal *ng,
+                           uint64_t flo, uint64_t fhi, int x0, int z0, int v263, const int32_t *ids, uint16_t *out) {
+    double T[5 * 16 * 5], A[5 * 16 * 5], B[5 * 16 * 5];
+    uint8_t okA[5 * 16 * 5];
+    memset(okA, 0, sizeof okA);
+    int cnt = 0;
+    const double off = v263 ? 1.0 : 0.0;
+#define V_IN(y) (v263 ? (y) >= -64 && (y) < 57 : (y) >= V_Y0 && (y) < V_Y1 + 1)
+    for (int i = 0; i < 5; i++)
+        for (int j = 0; j < 16; j++)
+            for (int k = 0; k < 5; k++) {
+                const int y = MIN_Y + 8 * j;
+                T[(i * 16 + j) * 5 + k] = V_IN(y) ? n_normal(nt, (double)(x0 + 4 * i) * 1.5, (double)y * 1.5, (double)(z0 + 4 * k) * 1.5) : 0.0;
+            }
+    for (int y = V_Y0; y <= V_Y1; y++) {
+        const int iy = (y - MIN_Y) / 8;
+        const double fy = ((y - MIN_Y) % 8) / 8.0;
+        const uint8_t *fl = flat + (size_t)(y - MIN_Y) * 256;
+        for (int z = 0; z < 16; z++)
+            for (int x = 0; x < 16; x++) {
+                if (fl[z * 16 + x]) continue;
+                const int ix = x / 4, iz = z / 4;
+                const double fx = (x % 4) / 4.0, fz = (z % 4) / 4.0;
+                const double tog = v_tri(T, ix, iy, iz, fx, fy, fz);
+                const int cop = tog > 0.0;
+                const double e = fabs(tog);
+                const int j = (cop ? 50 : -8) - y, k = y - (cop ? 0 : -60);
+                if (k < 0 || (v263 ? j <= 0 : j < 0)) continue;
+                double t = (double)(j < k ? j : k) / 20.0;
+                t = t < 0.0 ? 0.0 : t > 1.0 ? 1.0 : t;
+                if (e + (-0.2 + t * (0.0 - -0.2)) < (double)0.4f) continue;
+                const int wx = x0 + x, wz = z0 + z;
+                int32_t g32 = (int32_t)(uint32_t)((uint64_t)(int64_t)wx * 3129871ULL);
+                int64_t s = (int64_t)g32 ^ (int64_t)((uint64_t)(int64_t)wz * 116129781ULL) ^ (int64_t)y;
+                s = (int64_t)((uint64_t)s * (uint64_t)s * 42317861ULL + (uint64_t)s * 11ULL);
+                Xr r = { (uint64_t)(s >> 16) ^ flo, fhi };
+                if (r.lo == 0 && r.hi == 0) { r.lo = 0x9E3779B97F4A7C15ULL; r.hi = 0x6A09E667F3BCC909ULL; }
+                const float r1 = (float)(xr_long(&r) >> 40) * 5.9604645E-8f;
+                if (r1 > 0.7f) continue;
+                for (int q = 0; q < 8; q++) {                    // the ridges at the cell's corners
+                    const int a = ix + (q >> 2), b = iy + ((q >> 1) & 1), c = iz + (q & 1), m = (a * 16 + b) * 5 + c;
+                    if (okA[m]) continue;
+                    okA[m] = 1;
+                    const int yy = MIN_Y + 8 * b;
+                    if (V_IN(yy)) {
+                        const double X = (double)(x0 + 4 * a) * 4.0, Y = (double)yy * 4.0, Z = (double)(z0 + 4 * c) * 4.0;
+                        A[m] = n_normal(na, X, Y, Z); B[m] = n_normal(nb, X, Y, Z);
+                    } else A[m] = B[m] = off;
+                }
+                const double va = fabs(v_tri(A, ix, iy, iz, fx, fy, fz)), vb = fabs(v_tri(B, ix, iy, iz, fx, fy, fz));
+                if (-0.08 + (va > vb ? va : vb) >= 0.0) continue;
+                double tg = (e - (double)0.4f) / ((double)0.6f - (double)0.4f);
+                tg = tg < 0.0 ? 0.0 : tg > 1.0 ? 1.0 : tg;
+                const double g = (double)0.1f + tg * ((double)0.3f - (double)0.1f);
+                const float r2 = (float)(xr_long(&r) >> 40) * 5.9604645E-8f;
+                const float r3 = (float)(xr_long(&r) >> 40) * 5.9604645E-8f;
+                const int ore = (double)r2 < g && n_normal(ng, wx, y, wz) > (double)-0.3f;
+                out[(size_t)(y - MIN_Y) * 256 + z * 16 + x] = (uint16_t)ids[(cop ? 0 : 3) + (ore ? (r3 < 0.02f ? 0 : 1) : 2)];
+                cnt++;
+            }
+    }
+    return cnt;
+}
 W3_EXPORT double w3_noise_psimplex(const NSimplex *S, double x, double y) { return n_psimplex(S, x, y); }
 
 typedef int (*PyFeature)(int cf, int x, int y, int z, uint64_t *rng);   // returns placed
@@ -738,6 +988,8 @@ static int sturdy_dir(const W3Level *L, int s, int d) {
     return d == 1 ? (f & F_STURDY_UP) != 0 : d == 0 ? (f & F_STURDY_DOWN) != 0 : (f & F_STURDY_SIDE) != 0;
 }
 
+static inline int lv_h(const W3Level *L, int t, int x, int z);
+
 static int pr_eval(const VM *vm, int n, int x, int y, int z) {
     const int32_t *p = vm->prog + n;
     const W3Level *L = vm->L;
@@ -751,6 +1003,7 @@ static int pr_eval(const VM *vm, int n, int x, int y, int z) {
     case PR_INSIDE: return y + p[1] >= MIN_Y && y + p[1] < MIN_Y + HEIGHT;
     case PR_SURVIVE: return survives(vm, p[4], x + p[1], y + p[2], z + p[3]);
     case PR_STURDY: return sturdy_dir(L, lv_get(L, x + p[1], y + p[2], z + p[3]), p[4]);
+    case PR_BELOW_HM: return y < lv_h(L, p[1], x, z);          /* (19/12) 26.4 below_heightmap (no offset) */
     }
     return 0;
 }
@@ -976,7 +1229,9 @@ static void pf_run(VM *vm, const int32_t *mods, int nm, int i, int fnode, Xr *r,
     case PM_HEIGHT_RANGE: { int h = hp_eval(vm, p[1], r); pf_run(vm, mods, nm, i + 1, fnode, r, x, h, z, placed); return; }
     case PM_HEIGHTMAP: { int h = lv_h(L, p[1], x, z); if (h > MIN_Y) pf_run(vm, mods, nm, i + 1, fnode, r, x, h, z, placed); return; }
     case PM_BIOME: {
-        int b = g_bio ? w3_biome(g_bio, x, y, z) : -1;
+        int by = y;
+        if (p[1]) by = y < MIN_Y ? MIN_Y : y > MIN_Y + HEIGHT - 1 ? MIN_Y + HEIGHT - 1 : y;    /* (22/12) 26.4: the chunk's own biomes */
+        int b = g_bio ? w3_biome(g_bio, x, by, z) : -1;
         if (b >= 0 && b < 256 && vm->biome_ok && vm->biome_ok[b]) pf_run(vm, mods, nm, i + 1, fnode, r, x, y, z, placed);
         return;
     }
@@ -1095,6 +1350,7 @@ static int ore_core(const W3Level *Lc, Xr *r, int ox, int oy, int oz, int size, 
         }
         return 1;
     }
+    if (size & ORE_264) return ore_264(L, r, ox, oy, oz, size & 0xffff, nt, rows, kind, prob, state, discard, nstates);
     float dir = xr_float(r) * (float)3.14159265358979323846;
     float spread = (float)size / 8.0f;
     int maxr = ceil_f(((float)size / 16.0f * 2.0f + 1.0f) / 2.0f);
@@ -1176,7 +1432,7 @@ static inline int waterlog(const VM *vm, int s, int x, int y, int z) {
 enum { T_TRUNK = 1, T_LEAF, T_BELOW, T_DIRT, T_FORCE_DIRT, T_BM_DIRT, T_BM_GRASSMYC, T_BM_LOGS, T_BM_LEAVES,
        T_BM_REPL, T_BM_VINE, T_IGNORE_VINES, T_BM_PERSIST, T_TTYPE, T_BASE, T_RA, T_RB, T_TP, T_FTYPE, T_RADIUS,
        T_OFFSET, T_FP, T_SIZE3, T_LIMIT, T_LOWER, T_UPPER, T_MIDDLE, T_UPPER_LIMIT, T_MINCLIP, T_HAS_MINCLIP,
-       T_ROOT, T_NDECO, T_DECOS };
+       T_ROOT, T_LEAVES264, T_NDECO, T_DECOS };
 enum { TT_STRAIGHT = 1, TT_FORKING, TT_GIANT, TT_MEGA_JUNGLE, TT_DARK_OAK, TT_FANCY, TT_BENDING, TT_UPWARDS, TT_CHERRY,
        TT_DARK_OAK_OLD,     /* (28/11) ≤ 1.21.3: the branches' foliage around the leaning top */
        TT_POPLAR };         /* (04/12) 26.3 */
@@ -2414,6 +2670,35 @@ static void tr_edges(TR *t) {
     }
     static const int D6[6][3] = {{0, -1, 0}, {0, 1, 0}, {0, 0, -1}, {0, 0, 1}, {-1, 0, 0}, {1, 0, 0}};
     int sd = 0;
+    if (t->c[T_LEAVES264]) {
+        /* (22/12) 26.4: from the tree's own logs only, through leaves that were farther (or as far) — then all its
+           leaves belong to the shape, whatever their distance */
+        for (int i = 0; i < t->trunks.n; i++) {
+            const int32_t *o = t->trunks.p + 3 * i;
+            shape[VI(o[0], o[1], o[2])] = 1;
+        }
+        for (; sd < 6; sd++)
+            for (; qh[sd] < qn[sd]; qh[sd]++) {
+                int px = q[sd][3 * qh[sd]], py = q[sd][3 * qh[sd] + 1], pz = q[sd][3 * qh[sd] + 2], nd = sd + 1;
+                for (int k = 0; k < 6; k++) {
+                    int nx = px + D6[k][0], ny = py + D6[k][1], nz = pz + D6[k][2];
+                    if (!INB(nx, ny, nz) || shape[VI(nx, ny, nz)]) continue;
+                    int st = lv_get(L, nx, ny, nz);
+                    if (st < 0 || st >= vm->cap || (vm->eflag[st] & 8) || vm->edist[st] < nd) continue;
+                    int ns = vm->edset[(size_t)st * 8 + nd];
+                    if (ns >= 0 && ns != st) lv_set(vm, nx, ny, nz, ns);
+                    shape[VI(nx, ny, nz)] = 1;
+                    if (nd + 1 >= 7) continue;
+                    if (qn[nd] == qc[nd]) { qc[nd] *= 2; q[nd] = (int32_t *)realloc(q[nd], (size_t)qc[nd] * 12); }
+                    q[nd][3 * qn[nd]] = nx; q[nd][3 * qn[nd] + 1] = ny; q[nd][3 * qn[nd] + 2] = nz; qn[nd]++;
+                }
+            }
+        for (int i = 0; i < t->fol.n; i++) {
+            const int32_t *o = t->fol.p + 3 * i;
+            shape[VI(o[0], o[1], o[2])] = 1;
+        }
+        sd = 7;
+    }
     for (;;) {
         while (sd < 7 && qh[sd] == qn[sd]) sd++;
         if (sd >= 7) break;
@@ -3003,7 +3288,7 @@ static void pd_place_base(VM *vm, const int32_t *p, int x, int y, int z) {
     int s = lv_get(vm->L, x, y, z);
     if (s >= 0 && s < vm->cap && vm->bm[(size_t)p[2] * vm->cap + s]) lv_set(vm, x, y, z, p[7]);
 }
-static void pd_grow(VM *vm, const int32_t *p, int x, int y, int z, int tip, int height, int merged) {
+static void pd_grow_at(VM *vm, const int32_t *p, int x, int y, int z, int tip, int height, int merged, const int32_t *att) {
     int td = tip == 1 ? 1 : -1;
     if (!pd_is_base(vm, p, lv_get(vm->L, x, y - td, z))) return;
     int col[400], n = 0;
@@ -3013,9 +3298,12 @@ static void pd_grow(VM *vm, const int32_t *p, int x, int y, int z, int tip, int 
     for (int i = 0; i < n; i++) {
         int cur = lv_get(vm->L, x, y, z);
         int wl = (cur >= 0 && cur < vm->cap && (vm->fluid[cur] & 3) == 1) ? 1 : 0;
-        lv_set(vm, x, y, z, p[9 + tip * 10 + col[i] * 2 + wl]);
+        lv_set(vm, x, y, z, (i == 0 && att ? att : p + 9)[tip * 10 + col[i] * 2 + wl]);
         y += td;
     }
+}
+static void pd_grow(VM *vm, const int32_t *p, int x, int y, int z, int tip, int height, int merged) {
+    pd_grow_at(vm, p, x, y, z, tip, height, merged, NULL);
 }
 static int pointed_dripstone(VM *vm, const int32_t *p, Xr *r, int x, int y, int z) {
     W3Level *L = vm->L;
@@ -3082,13 +3370,23 @@ static float fp_eval(const VM *vm, int n, Xr *r) {
 
 /* ── (04/12) speleothem / dripstone cluster (deco_cave.speleothem_cluster), line for line.
    [CF_CLUSTER, pointed node, height_ip, wetness_fp, density_fp, radius_ip, thickness_ip, search range, hdiff, hdev,
-    chance_max_f, edge, center, base_stone_bm, lava_block, water_state, pointed_block] ── */
+    chance_max_f, edge, center, base_stone_bm, lava_block, water_state, pointed_block,
+    (22/12) mode (-1: up to 26.3; 26.4: 0 floor and ceiling, 1 floor only, 2 ceiling only), water allowed,
+    attached states (0 or 1, then the 20 states of the column's first block)] ── */
 static inline int cl_eow(const VM *vm, const int32_t *pp, int s) {     // _empty_or_water
     return (st_flags(vm->L, s) & F_AIR) || pd_blk(vm, s) == pp[8];
 }
-static int cl_scan(const VM *vm, const int32_t *pp, int x, int y, int z, int rng, int d, int *out) {
+static inline int cl_in(const VM *vm, const int32_t *pp, int s, int water) {     /* canPlaceAt */
+    return water ? cl_eow(vm, pp, s) : (st_flags(vm->L, s) & F_AIR) != 0;
+}
+static int cl_room(const VM *vm, const int32_t *pp, int x, int y, int z, int d, int want, int water) {
+    int n = 0;                                                                  /* getAvailableSpeleothemHeight */
+    while (n < want && cl_in(vm, pp, lv_get(vm->L, x, y, z), water)) { n++; y += d; }
+    return n;
+}
+static int cl_scan(const VM *vm, const int32_t *pp, int x, int y, int z, int rng, int d, int *out, int water) {
     int i = 1;
-    while (i < rng && cl_eow(vm, pp, lv_get(vm->L, x, y, z))) { y += d; i++; }
+    while (i < rng && cl_in(vm, pp, lv_get(vm->L, x, y, z), water)) { y += d; i++; }
     if (!cl_eow(vm, pp, lv_get(vm->L, x, y, z))) { *out = y; return 1; }
     return 0;
 }
@@ -3136,7 +3434,8 @@ static int speleothem_cluster(VM *vm, const int32_t *c, Xr *r, int x, int y, int
     float wet = fp_eval(vm, c[3], r);
     float dens = fp_eval(vm, c[4], r);
     int xr = ip_eval(vm, c[5], r), zr = ip_eval(vm, c[5], r);
-    int rng = c[7], hdiff = c[8];
+    int rng = c[7], hdiff = c[8], mode = c[17], water = c[18];
+    const int32_t *att = c[19] ? c + 20 : NULL;
     float cmax; memcpy(&cmax, &c[10], 4);
     for (int dx = -xr; dx <= xr; dx++)
         for (int dz = -zr; dz <= zr; dz++) {
@@ -3148,10 +3447,14 @@ static int speleothem_cluster(VM *vm, const int32_t *c, Xr *r, int x, int y, int
             else { float k = 1.0f - cmax; float u = t * k; chf = cmax + u; }
             double chance = (double)chf;
             int px = x + dx, pz = z + dz;
-            if (!cl_eow(vm, pp, lv_get(L, px, y, pz))) continue;
+            if (!cl_in(vm, pp, lv_get(L, px, y, pz), water)) continue;
             int ceil, floor_;
-            int hc = cl_scan(vm, pp, px, y, pz, rng, 1, &ceil);
-            int hf = cl_scan(vm, pp, px, y, pz, rng, -1, &floor_);
+            int hc = cl_scan(vm, pp, px, y, pz, rng, 1, &ceil, water);
+            int hf = cl_scan(vm, pp, px, y, pz, rng, -1, &floor_, water);
+            int room = height;                               /* getMaxHeightForThisColumn */
+            if (mode > 0 && hc && hf && ceil - floor_ - 1 < room) room = ceil - floor_ - 1;
+            if (mode == 1) hc = 0;
+            if (mode == 2) hf = 0;
             if (!hc && !hf) continue;
             int want_pool = xr_float(r) < wet;
             int hcf = hf, cfloor = floor_;
@@ -3162,14 +3465,14 @@ static int speleothem_cluster(VM *vm, const int32_t *c, Xr *r, int x, int y, int
             int want_ct = xr_double(r) < chance, ct_h, gm_h;
             if (hc && want_ct && pd_blk(vm, lv_get(L, px, ceil, pz)) != c[14]) {
                 cl_replace_base(vm, pp, px, ceil, pz, ip_eval(vm, c[6], r), 1);
-                int mh = hcf ? (height < ceil - cfloor ? height : ceil - cfloor) : height;
+                int mh = hcf ? (height < ceil - cfloor ? height : ceil - cfloor) : room;
                 ct_h = cl_sp_height(vm, c, r, dens, dx, dz, mh);
             } else ct_h = 0;
             int want_gm = xr_double(r) < chance;
             if (hcf && want_gm && pd_blk(vm, lv_get(L, px, cfloor, pz)) != c[14]) {
                 cl_replace_base(vm, pp, px, cfloor, pz, ip_eval(vm, c[6], r), -1);
                 if (hc) { int v = ct_h + (xr_int(r, 2 * hdiff + 1) - hdiff); gm_h = v > 0 ? v : 0; }
-                else gm_h = cl_sp_height(vm, c, r, dens, dx, dz, height);
+                else gm_h = cl_sp_height(vm, c, r, dens, dx, dz, room);
             } else gm_h = 0;
             int a_ct, a_gm;
             if (hc && hcf && ceil - ct_h <= cfloor + gm_h) {
@@ -3179,11 +3482,140 @@ static int speleothem_cluster(VM *vm, const int32_t *c, Xr *r, int x, int y, int
                 a_ct = ceil - bottom;
                 a_gm = bottom - 1 - cfloor;
             } else { a_ct = ct_h; a_gm = gm_h; }
+            if (mode >= 0 && hc) a_ct = cl_room(vm, pp, px, ceil - 1, pz, -1, a_ct, water);
+            if (mode >= 0 && hcf) a_gm = cl_room(vm, pp, px, cfloor + 1, pz, 1, a_gm, water);
             int nb = xr_next(r, 1) != 0;
             int merge = nb && a_ct > 0 && a_gm > 0 && hc && hcf && a_ct + a_gm == ceil - cfloor - 1;
-            if (hc) pd_grow(vm, pp, px, ceil - 1, pz, 0, a_ct, merge);
-            if (hcf) pd_grow(vm, pp, px, cfloor + 1, pz, 1, a_gm, merge);
+            if (hc) pd_grow_at(vm, pp, px, ceil - 1, pz, 0, a_ct, merge, att);
+            if (hcf) pd_grow_at(vm, pp, px, cfloor + 1, pz, 1, a_gm, merge, att);
         }
+    return 1;
+}
+
+/* ── (22/12) 26.4: the ice crevasse (deco_cave.crevasse = CrevasseFeature), line for line.
+   [CF_CREVASSE, carve_depth_ip, fill_depth_ip, max_length, max_width, min_footprint, cursor range, column range,
+    tapering_f, turn_factor_f, twistiness_f, carvable_bm, barrier_bm, fill_sp, surface_sp] ── */
+#define CRV_R 24                                    /* the branches stay within max_length / 2 + max_width of it */
+#define CRV_W (2 * CRV_R + 1)
+typedef struct { int y, bottom, orig; char on, keep; } CrvCol;
+static int crv_bm(const VM *vm, int row, int s) { return s >= 0 && s < vm->cap && vm->bm[(size_t)row * vm->cap + s]; }
+static int crv_surface(const VM *vm, const int32_t *p, int x, int cy, int z, int range, int *sy, int *ss) {
+    W3Level *L = vm->L;
+    int y = cy + range / 2, lo = y - range;
+    if (lo < MIN_Y) lo = MIN_Y;
+    int above = st_flags(L, lv_get(L, x, y + 1, z)) & F_AIR;
+    for (; y >= lo; y--) {
+        int s = lv_get(L, x, y, z);
+        if (above && crv_bm(vm, p[11], s)) { *sy = y; *ss = s; return 1; }
+        above = st_flags(L, s) & F_AIR;
+    }
+    return 0;
+}
+static CrvCol *crv_at(CrvCol *c, int dx, int dz) {
+    if (dx < -CRV_R || dx > CRV_R || dz < -CRV_R || dz > CRV_R) return NULL;
+    c += (dx + CRV_R) * CRV_W + dz + CRV_R;
+    return c->on ? c : NULL;
+}
+static int crv_steep(CrvCol *c, int dx, int dz) {
+    CrvCol *a = crv_at(c, dx, dz);
+    for (int i = 0; i < 4; i++) {
+        CrvCol *n = crv_at(c, dx + MF_D[2 + i][0], dz + MF_D[2 + i][2]);
+        if (n && abs(a->y - n->y) > 1) return 1;
+    }
+    return 0;
+}
+static int crevasse(VM *vm, const int32_t *p, Xr *r, int x, int y, int z) {
+    W3Level *L = vm->L;
+    int carve = ip_eval(vm, p[1], r);
+    if (y <= MIN_Y + carve) return 0;
+    int blen = p[3] / 2, n = 0;
+    float yaw0 = xr_float(r) * ((float)3.14159265358979323846 * 2.0f);
+    int fill = ip_eval(vm, p[2], r);
+    float taper, turnf, twist;
+    memcpy(&taper, &p[8], 4); memcpy(&turnf, &p[9], 4); memcpy(&twist, &p[10], 4);
+    CrvCol *c = (CrvCol *)calloc((size_t)CRV_W * CRV_W, sizeof(CrvCol));
+    int16_t (*q)[2] = (int16_t (*)[2])malloc(sizeof(int16_t) * 2 * CRV_W * CRV_W);
+    if (!c || !q) { free(c); free(q); return 0; }
+    for (int dir = 0; dir < 2; dir++) {
+        float yaw = yaw0 + (float)dir * (float)3.14159265358979323846, acc = 0.0f;
+        double cx = x, cz = z;
+        int py = y;
+        for (int st = 0; st < blen; st++) {
+            cx += cos((double)yaw); cz += sin((double)yaw);      /* (the step first, then the turn: bytecode) */
+            float td = (float)xr_gaussian(vm, r), tm = xr_float(r);
+            acc *= 0.5f;
+            float a = td * tm; a = a * twist; acc += a;
+            float b = acc * turnf; yaw += b;
+            int bx = (int)floor(cx), bz = (int)floor(cz), sy, ss;
+            if (!crv_surface(vm, p, bx, py, bz, p[6], &sy, &ss)) continue;
+            float pr = (float)st / (float)blen, tk = pr * taper; tk = 1.0f - tk;
+            float rad = (float)p[4] * 0.5f; rad = rad * tk; if (rad < 0.5f) rad = 0.5f;
+            float r2 = rad * rad, dp = (float)carve * tk;
+            int md = (int)dp, er = ceil_f(rad);
+            if (md < 1) md = 1;
+            for (int xx = bx - er; xx <= bx + er; xx++)
+                for (int zz = bz - er; zz <= bz + er; zz++) {
+                    float fx = (float)(xx - bx), fz = (float)(zz - bz), fa = fx * fx, fb = fz * fz;
+                    int gx = xx - x, gz = zz - z, cy, cs, d = 1;
+                    if (fa + fb > r2 || gx < -CRV_R || gx > CRV_R || gz < -CRV_R || gz > CRV_R || crv_at(c, gx, gz)) continue;
+                    if (!crv_surface(vm, p, xx, sy, zz, p[7], &cy, &cs)) continue;
+                    while (d < md && crv_bm(vm, p[11], lv_get(L, xx, cy - d, zz))) d++;
+                    CrvCol *k = c + (gx + CRV_R) * CRV_W + gz + CRV_R;
+                    k->on = 1; k->y = cy; k->bottom = cy - (d - 1); k->orig = cs;
+                }
+            py = sy;
+        }
+    }
+    if (crv_at(c, 0, 0) && !crv_steep(c, 0, 0)) {            /* the columns joined to the start by small steps */
+        q[0][0] = q[0][1] = 0; n = 1; crv_at(c, 0, 0)->keep = 1;
+        for (int i = 0; i < n; i++)
+            for (int d = 0; d < 4; d++) {
+                int gx = q[i][0] + MF_D[2 + d][0], gz = q[i][1] + MF_D[2 + d][2];
+                CrvCol *k = crv_at(c, gx, gz);
+                if (!k || k->keep || crv_steep(c, gx, gz)) continue;
+                k->keep = 1; q[n][0] = (int16_t)gx; q[n][1] = (int16_t)gz; n++;
+            }
+    }
+    if (n < p[5]) { free(c); free(q); return 0; }
+    int low = INT32_MAX;
+    for (int i = 0; i < CRV_W * CRV_W; i++) { c[i].on = c[i].keep; if (c[i].on && c[i].y < low) low = c[i].y; }
+    int level = y - fill < low - 1 ? y - fill : low - 1;
+    static const int HZ[4] = {2, 5, 3, 4};
+    for (int i = 0; i < CRV_W * CRV_W; i++) {                /* sorted: x, then z */
+        if (!c[i].on) continue;
+        int gx = i / CRV_W - CRV_R, gz = i % CRV_W - CRV_R, wx = x + gx, wz = z + gz, done = 0;
+        for (int yy = c[i].y; yy >= c[i].bottom; yy--) {
+            int fs = sp_eval(vm, p[13], r, wx, yy, wz, 0), wet = fs >= 0 && yy <= level, put = wet ? fs : vm->air;
+            if (!wet) {
+                int open = 0;
+                for (int d = 0; d < 4 && !open; d++) {
+                    int s = lv_get(L, wx + MF_D[HZ[d]][0], yy, wz + MF_D[HZ[d]][2]);
+                    open = s >= 0 && s < vm->cap && (vm->fluid[s] & 3) != 0;
+                }
+                if (open) break;
+            }
+            for (int d = 0; d < 4; d++) {
+                int ax = MF_D[HZ[d]][0], az = MF_D[HZ[d]][2], s = lv_get(L, wx + ax, yy, wz + az);
+                CrvCol *k;
+                if (crv_bm(vm, p[12], s)) continue;
+                k = crv_at(c, gx + ax, gz + az);
+                if (k && yy >= k->bottom && yy <= k->y) continue;
+                if (pd_blk(vm, s) == pd_blk(vm, put)) continue;
+                lv_set(vm, wx + ax, yy, wz + az, c[i].orig);
+            }
+            lv_set(vm, wx, yy, wz, put);
+            if (wet && yy == c[i].bottom) {
+                int s = lv_get(L, wx, yy - 1, wz);
+                if (!crv_bm(vm, p[12], s) && pd_blk(vm, s) != pd_blk(vm, put)) lv_set(vm, wx, yy - 1, wz, c[i].orig);
+            }
+            done = 1;
+        }
+        if (done) {
+            int s = sp_eval(vm, p[14], r, wx, c[i].y, wz, 0);
+            if (s >= 0) lv_set(vm, wx, c[i].y, wz, s);
+        }
+    }
+    free(c); free(q);
     return 1;
 }
 
@@ -3199,6 +3631,7 @@ static int place_cf(VM *vm, int n, Xr *r, int x, int y, int z) {
     case CF_SCULK: return sculk_patch(vm, p, r, x, y, z);
     case CF_POINTED: return pointed_dripstone(vm, p, r, x, y, z);
     case CF_CLUSTER: return speleothem_cluster(vm, p, r, x, y, z);
+    case CF_CREVASSE: return crevasse(vm, p, r, x, y, z);
     case CF_PY: {
         uint64_t st[2] = { r->lo, r->hi };
         int res = vm->pyf(p[1], x, y, z, st);
@@ -3437,90 +3870,93 @@ W3_EXPORT int w3_vm_size(void) { return (int)sizeof(VM); }
    (np.roll wraps around the padded chunk's edges, kept as is).
    ═══════════════════════════════════════════════════════════════════════════ */
 #define LI(y, z, x) (((size_t)(y) * D + (z)) * W + (x))
+/* (23/12) by rows of bytes (16 cells at a time), a layer whose inputs did not change is left as it is: ~10x faster,
+ * the same values. */
+static void light_row(uint8_t *b, const uint8_t *a, const uint8_t *n, const uint8_t *s, const uint8_t *lo, const uint8_t *hi,
+                      const uint8_t *w, const uint8_t *e, int W) {
+    for (int x = 0; x < W; x++) {              /* max of the neighbours - 1 (never below 0), or the cell's own */
+        uint8_t m = n[x] > s[x] ? n[x] : s[x];
+        uint8_t m2 = w[x] > e[x] ? w[x] : e[x], m3 = lo[x] > hi[x] ? lo[x] : hi[x];
+        m = m > m2 ? m : m2; m = m > m3 ? m : m3;
+        m = (uint8_t)((m > 1 ? m : 1) - 1);
+        b[x] = a[x] > m ? a[x] : m;
+    }
+}
+
+static void light_spread(uint8_t **pa, uint8_t **pb, uint8_t *chg, uint8_t *chg2, uint8_t *row, const uint8_t *op,
+                         const uint8_t *em, int H, int D, int W, int iters) {
+    memset(chg, 1, (size_t)H);
+    for (int it = 0; it < iters; it++) {
+        int any = 0;
+        for (int y = 0; y < H; y++) {
+            int yb = y ? y - 1 : H - 1, yt = y + 1 < H ? y + 1 : 0;
+            chg2[y] = 0;
+            if (!chg[y] && !chg[yb] && !(em && chg[yt])) continue;
+            const uint8_t *A = pa[y], *B = pa[yb], *T = em ? pa[yt] : B;       /* (sky: not from above) */
+            uint8_t *O = pb[y];
+            for (int z = 0; z < D; z++) {
+                const uint8_t *a = A + (size_t)z * W;
+                const uint8_t *o = op + ((size_t)y * D + z) * W;
+                row[0] = a[W - 1]; memcpy(row + 1, a, (size_t)W); row[W + 1] = a[0];
+                uint8_t *b = O + (size_t)z * W;
+                light_row(b, a, A + (size_t)(z ? z - 1 : D - 1) * W, A + (size_t)(z + 1 < D ? z + 1 : 0) * W,
+                          B + (size_t)z * W, T + (size_t)z * W, row, row + 2, W);
+                if (em) {
+                    const uint8_t *e = em + ((size_t)y * D + z) * W;
+                    for (int x = 0; x < W; x++) { uint8_t v = b[x], c = v < e[x] ? v : e[x]; b[x] = o[x] ? c : v; }
+                } else
+                    for (int x = 0; x < W; x++) b[x] = o[x] ? 0 : b[x];
+            }
+            if (memcmp(O, A, (size_t)D * W)) { chg2[y] = 1; any = 1; }
+        }
+        for (int y = 0; y < H; y++) if (chg2[y]) { uint8_t *u = pa[y]; pa[y] = pb[y]; pb[y] = u; }
+        uint8_t *u = chg; chg = chg2; chg2 = u;
+        if (!any) break;
+    }
+}
+
 W3_EXPORT void w3_light(const uint8_t *dp, const uint8_t *op, const uint8_t *em, int H, int D, int W,
                         uint8_t *sky_o, uint8_t *blk_o) {
-    size_t N = (size_t)H * D * W;
-    int16_t *a = (int16_t *)malloc(N * sizeof(int16_t)), *b = (int16_t *)malloc(N * sizeof(int16_t));
-    if (!a || !b) { free(a); free(b); memset(sky_o, 15, N); memset(blk_o, 0, N); return; }
-    for (int z = 0; z < D; z++)
-        for (int x = 0; x < W; x++) {
-            int above = 0;
-            for (int y = H - 1; y >= 0; y--) {
-                size_t i = LI(y, z, x);
-                int v = 15 - above;
-                a[i] = op[i] ? 0 : (int16_t)(v < 0 ? 0 : v > 15 ? 15 : v);
-                above += dp[i];
-            }
+    const size_t N = (size_t)H * D * W, S = (size_t)D * W;
+    uint8_t *buf = (uint8_t *)malloc(2 * N + S + (size_t)W + 2 + 2 * (size_t)H);
+    uint8_t **pa = (uint8_t **)malloc(2 * (size_t)H * sizeof(uint8_t *));
+    if (!buf || !pa) { free(buf); free(pa); memset(sky_o, 15, N); memset(blk_o, 0, N); return; }
+    uint8_t **pb = pa + H, *left = buf + 2 * N, *row = left + S, *chg = row + W + 2, *chg2 = chg + H;
+    for (int y = 0; y < H; y++) { pa[y] = buf + (size_t)y * S; pb[y] = buf + N + (size_t)y * S; }
+    memset(left, 15, S);                            /* what is left of the light: 15 - the dampening above */
+    for (int y = H - 1; y >= 0; y--) {
+        const uint8_t *d = dp + (size_t)y * S, *o = op + (size_t)y * S;
+        uint8_t *a = pa[y];
+        for (size_t k = 0; k < S; k++) {
+            a[k] = o[k] ? 0 : left[k];
+            left[k] = left[k] > d[k] ? (uint8_t)(left[k] - d[k]) : 0;
         }
-    // a layer whose open cells are all at 15 never changes (values only grow, opaque stays 0): skipped
-    uint8_t *fixed = (uint8_t *)malloc((size_t)H);
-    for (int y = 0; y < H; y++) {
-        int f = 1;
-        for (int k = 0; k < D * W && f; k++) { size_t i = (size_t)y * D * W + k; if (!op[i] && a[i] != 15) f = 0; }
-        if (fixed) fixed[y] = (uint8_t)f;
     }
-    // a layer whose inputs (itself, the layer below) didn't change last time gives the same again: copied
-    uint8_t *chg = (uint8_t *)malloc((size_t)H), *chg2 = (uint8_t *)malloc((size_t)H);
-    if (chg) memset(chg, 1, (size_t)H);
-    for (int it = 0; it < 6; it++) {
-        if (chg2) memset(chg2, 0, (size_t)H);
-        for (int y = 0; y < H; y++) {
-            int yb = (y - 1 + H) % H;
-            if ((fixed && fixed[y]) || (chg && chg2 && !chg[y] && !chg[yb])) {
-                memcpy(b + (size_t)y * D * W, a + (size_t)y * D * W, (size_t)D * W * sizeof(int16_t));
-                continue;
-            }
-            for (int z = 0; z < D; z++) {
-                int zn = (z - 1 + D) % D, zs = (z + 1) % D;
-                for (int x = 0; x < W; x++) {
-                    size_t i = LI(y, z, x);
-                    if (op[i]) { b[i] = 0; continue; }
-                    int xw = (x - 1 + W) % W, xe = (x + 1) % W;
-                    int m = a[LI(y, zn, x)];
-                    if (a[LI(y, zs, x)] > m) m = a[LI(y, zs, x)];
-                    if (a[LI(y, z, xw)] > m) m = a[LI(y, z, xw)];
-                    if (a[LI(y, z, xe)] > m) m = a[LI(y, z, xe)];
-                    if (a[LI(yb, z, x)] > m) m = a[LI(yb, z, x)];
-                    m -= 1;
-                    b[i] = (int16_t)(a[i] > m ? a[i] : m);
-                    if (b[i] != a[i] && chg2) chg2[y] = 1;
-                }
-            }
-        }
-        int16_t *t = a; a = b; b = t;
-        if (chg && chg2) { uint8_t *u = chg; chg = chg2; chg2 = u; }
-    }
-    free(fixed); free(chg); free(chg2);
-    for (size_t i = 0; i < N; i++) sky_o[i] = (uint8_t)a[i];
+    light_spread(pa, pb, chg, chg2, row, op, NULL, H, D, W, 6);
+    for (int y = 0; y < H; y++) memcpy(sky_o + (size_t)y * S, pa[y], S);
     int any = 0;
     for (size_t i = 0; i < N && !any; i++) any = em[i] != 0;
-    if (!any) { memset(blk_o, 0, N); free(a); free(b); return; }
-    for (size_t i = 0; i < N; i++) a[i] = em[i];
-    for (int it = 0; it < 8; it++) {
-        for (int y = 0; y < H; y++) {
-            int yb = (y - 1 + H) % H, yt = (y + 1) % H;
-            for (int z = 0; z < D; z++) {
-                int zn = (z - 1 + D) % D, zs = (z + 1) % D;
-                for (int x = 0; x < W; x++) {
-                    size_t i = LI(y, z, x);
-                    int xw = (x - 1 + W) % W, xe = (x + 1) % W;
-                    int m = a[LI(yb, z, x)];
-                    if (a[LI(yt, z, x)] > m) m = a[LI(yt, z, x)];
-                    if (a[LI(y, zn, x)] > m) m = a[LI(y, zn, x)];
-                    if (a[LI(y, zs, x)] > m) m = a[LI(y, zs, x)];
-                    if (a[LI(y, z, xw)] > m) m = a[LI(y, z, xw)];
-                    if (a[LI(y, z, xe)] > m) m = a[LI(y, z, xe)];
-                    m -= 1;
-                    int v = a[i] > m ? a[i] : m;
-                    if (op[i] && em[i] < v) v = em[i];
-                    b[i] = (int16_t)v;
-                }
-            }
-        }
-        int16_t *t = a; a = b; b = t;
+    if (!any) memset(blk_o, 0, N);
+    else {
+        for (int y = 0; y < H; y++) memcpy(pa[y], em + (size_t)y * S, S);
+        light_spread(pa, pb, chg, chg2, row, op, em, H, D, W, 8);
+        for (int y = 0; y < H; y++) memcpy(blk_o + (size_t)y * S, pa[y], S);
     }
-    for (size_t i = 0; i < N; i++) blk_o[i] = (uint8_t)a[i];
-    free(a); free(b);
+    free(buf); free(pa);
+}
+
+// (23/12) the same from the block states: damp / opaque / emit per state (n of them)
+W3_EXPORT void w3_light_st(const uint16_t *pad, const uint8_t *damp, const uint8_t *opaque, const uint8_t *emit, int n,
+                           int H, int D, int W, uint8_t *sky_o, uint8_t *blk_o) {
+    const size_t N = (size_t)H * D * W;
+    uint8_t *b = (uint8_t *)malloc(3 * N);
+    if (!b) { memset(sky_o, 15, N); memset(blk_o, 0, N); return; }
+    for (size_t k = 0; k < N; k++) {
+        const int s = pad[k] < n ? pad[k] : 0;
+        b[k] = damp[s]; b[N + k] = opaque[s]; b[2 * N + k] = emit[s];
+    }
+    w3_light(b, b + N, b + 2 * N, H, D, W, sky_o, blk_o);
+    free(b);
 }
 
 // per face corner: smooth sky / block light and AO → L [n][4][3]; ao: [4 corners][s1, s2, cc][x, y, z]
@@ -3734,26 +4170,57 @@ enum { MK_AIR = 0, MK_CUBE, MK_MODEL, MK_WATER, MK_LAVA };
 static inline int m_at(const MeshIn *m, int y, int z, int x) { return m->pad[((size_t)y * 18 + z) * 18 + x]; }
 #define MST(tab, s) ((s) < m->nstates ? (tab)[s] : 0)
 
-static void m_light(const MeshIn *m, int f, int y, int z, int x, uint8_t L[4][3]) {
+/* (23/12) what each cell of the padded chunk is (bits), read once: the faces are then found 16 cells at a time */
+enum { MB_CUBE = 0, MB_OPAQUE, MB_LEAF, MB_WATER, MB_LAVA };
+static uint8_t *m_classes(const MeshIn *m) {
+    const size_t N = (size_t)m->H * 18 * 18;
+    uint8_t *lut = (uint8_t *)calloc(65536, 1), *c = (uint8_t *)malloc(N + 16);
+    if (!lut || !c) { free(lut); free(c); return NULL; }
+    for (int s = 0; s < m->nstates && s < 65536; s++)
+        lut[s] = (uint8_t)((m->kind[s] == MK_CUBE) << MB_CUBE | (m->opaque[s] != 0) << MB_OPAQUE | (m->leaf[s] != 0) << MB_LEAF
+                           | (m->water[s] != 0) << MB_WATER | (m->kind[s] == MK_LAVA) << MB_LAVA);
+    for (size_t k = 0; k < N; k++) c[k] = lut[m->pad[k]];
+    memset(c + N, 0, 16);
+    free(lut);
+    return c;
+}
+static inline unsigned m_bits(const uint8_t *p, int bit) {     // of 16 cells: which have it
+#if defined(__SSE2__) || defined(_M_X64)
+    return (unsigned)_mm_movemask_epi8(_mm_sll_epi16(_mm_loadu_si128((const __m128i *)p), _mm_cvtsi32_si128(7 - bit)));
+#else
+    unsigned r = 0;
+    for (int k = 0; k < 16; k++) r |= (unsigned)((p[k] >> bit) & 1) << k;
+    return r;
+#endif
+}
+static inline int m_low(unsigned b) { int k = 0; while (!(b & 1)) { b >>= 1; k++; } return k; }
+
+static void m_light(const MeshIn *m, const uint8_t *cls, int f, int y, int z, int x, uint8_t L[4][3]) {
+    static const unsigned DIV[5] = { 0, 65536, 32768, 21846, 16384 };       // v / n = v * DIV[n] >> 16 (v < 32768)
     int oy = y + 1 + M_NRM[f][1], oz = z + 1 + M_NRM[f][2], ox = x + 1 + M_NRM[f][0];
     int H = m->H, D = 18, W = 18;
     size_t i0 = ((size_t)oy * D + oz) * W + ox;
+    const int in = oy >= 1 && oy <= H - 2 && oz >= 1 && oz <= D - 2 && ox >= 1 && ox <= W - 2;
     int s0 = m->sky[i0], b0 = m->blk[i0];
     for (int c = 0; c < 4; c++) {
         int o[3], ss = s0, bs = b0, cnt = 1;
         for (int j = 0; j < 3; j++) {
             const int32_t *off = m->ao + ((f * 4 + c) * 3 + j) * 3;
-            int yy = oy + off[1], zz = oz + off[2], xx = ox + off[0];
-            yy = yy < 0 ? 0 : yy > H - 1 ? H - 1 : yy;
-            zz = zz < 0 ? 0 : zz > D - 1 ? D - 1 : zz;
-            xx = xx < 0 ? 0 : xx > W - 1 ? W - 1 : xx;
-            size_t i = ((size_t)yy * D + zz) * W + xx;
-            int st = m->pad[i];
-            o[j] = MST(m->opaque, st) != 0;
-            if (!o[j]) { ss += m->sky[i]; bs += m->blk[i]; cnt++; }
+            size_t i;
+            if (in) i = (size_t)((int64_t)i0 + (off[1] * D + off[2]) * W + off[0]);
+            else {
+                int yy = oy + off[1], zz = oz + off[2], xx = ox + off[0];
+                yy = yy < 0 ? 0 : yy > H - 1 ? H - 1 : yy;
+                zz = zz < 0 ? 0 : zz > D - 1 ? D - 1 : zz;
+                xx = xx < 0 ? 0 : xx > W - 1 ? W - 1 : xx;
+                i = ((size_t)yy * D + zz) * W + xx;
+            }
+            o[j] = (cls[i] >> MB_OPAQUE) & 1;
+            const int k = 1 - o[j];
+            ss += k * m->sky[i]; bs += k * m->blk[i]; cnt += k;
         }
         int a = (o[0] && o[1]) ? 0 : 3 - (o[0] + o[1] + o[2]);
-        int ls = ss * 17 / cnt, lb = bs * 17 / cnt;
+        unsigned ls = (unsigned)(ss * 17) * DIV[cnt] >> 16, lb = (unsigned)(bs * 17) * DIV[cnt] >> 16;
         L[c][0] = (uint8_t)(ls > 255 ? 255 : ls);
         L[c][1] = (uint8_t)(lb > 255 ? 255 : lb);
         L[c][2] = (uint8_t)a;
@@ -3778,17 +4245,25 @@ static void m_quad(uint8_t *v, int f, const float pos[4][3], const float uv[4][2
 // fill = 0: counts only. Returns solid quads; *nwater = water quads.
 W3_EXPORT int w3_mesh(const MeshIn *m, int fill, uint8_t *solid, uint8_t *water, int *nwater) {
     int ns = 0, nw = 0, H = m->H;
+    uint8_t *cls = m_classes(m);                                  // (23/12)
+    if (!cls) { *nwater = 0; return 0; }
     static const float UVQ[4][2] = {{0,0},{1,0},{1,1},{0,1}};
     for (int f = 0; f < 6; f++) {
         int dx = M_NRM[f][0], dy = M_NRM[f][1], dz = M_NRM[f][2];
+        const int64_t to = (int64_t)(dy * 18 + dz) * 18 + dx;
+#define M_ROWS(need) \
+        for (int y = 0; y < H - 2; y++) \
+            for (int z = 0; z < 16; z++) { \
+                const uint8_t *cs = cls + ((size_t)(y + 1) * 18 + z + 1) * 18 + 1, *ct = cs + to; \
+                unsigned fm = m_bits(cs, need); \
+                if (!fm) continue; \
+                fm &= ~m_bits(ct, MB_OPAQUE);
         // cubes
-        for (int y = 0; y < H - 2; y++)
-            for (int z = 0; z < 16; z++)
-                for (int x = 0; x < 16; x++) {
-                    int s = m_at(m, y + 1, z + 1, x + 1);
-                    if (MST(m->kind, s) != MK_CUBE) continue;
-                    int t = m_at(m, y + 1 + dy, z + 1 + dz, x + 1 + dx);
-                    if (MST(m->opaque, t) || (MST(m->leaf, s) && MST(m->leaf, t))) continue;
+        M_ROWS(MB_CUBE)
+                fm &= ~(m_bits(cs, MB_LEAF) & m_bits(ct, MB_LEAF));
+                for (; fm; fm &= fm - 1) {
+                    if (!fill) { ns++; continue; }
+                    const int x = m_low(fm), s = m_at(m, y + 1, z + 1, x + 1);
                     if (fill) {
                         int vi = m->cube_off[s];
                         if (m->cube_n[s] > 1) {
@@ -3818,19 +4293,18 @@ W3_EXPORT int w3_mesh(const MeshIn *m, int fill, uint8_t *solid, uint8_t *water,
                             uv[c][1] = m->var_uv[(((size_t)vi * 6 + f) * 4 + c) * 2 + 1];
                         }
                         uint8_t L[4][3];
-                        m_light(m, f, y, z, x, L);
+                        m_light(m, cls, f, y, z, x, L);
                         m_quad(solid + (size_t)ns * 144, f, pos, uv, fc[0], l2, rgb, flags, L);
                     }
                     ns++;
                 }
+            }
         // water
-        for (int y = 0; y < H - 2; y++)
-            for (int z = 0; z < 16; z++)
-                for (int x = 0; x < 16; x++) {
-                    int s = m_at(m, y + 1, z + 1, x + 1);
-                    if (!MST(m->water, s)) continue;
-                    int t = m_at(m, y + 1 + dy, z + 1 + dz, x + 1 + dx);
-                    if (MST(m->opaque, t) || MST(m->water, t)) continue;
+        M_ROWS(MB_WATER)
+                fm &= ~m_bits(ct, MB_WATER);
+                for (; fm; fm &= fm - 1) {
+                    if (!fill) { nw++; continue; }
+                    const int x = m_low(fm);
                     if (fill) {
                         int above = MST(m->water, m_at(m, y + 2, z + 1, x + 1));
                         float hy = above ? 1.0f : 0.875f, pos[4][3];
@@ -3840,20 +4314,19 @@ W3_EXPORT int w3_mesh(const MeshIn *m, int fill, uint8_t *solid, uint8_t *water,
                             pos[c][2] = (float)z + M_CORN[f][c][2];
                         }
                         uint8_t L[4][3];
-                        m_light(m, f, y, z, x, L);
+                        m_light(m, cls, f, y, z, x, L);
                         m_quad(water + (size_t)nw * 144, f, pos, UVQ, m->water_layer, 65535,
                                m->tints + (((size_t)3 * 16 + z) * 16 + x) * 3, MFL_WATER | (f == 1 ? MFL_TOP : 0), L);
                     }
                     nw++;
                 }
+            }
         // lava
-        for (int y = 0; y < H - 2; y++)
-            for (int z = 0; z < 16; z++)
-                for (int x = 0; x < 16; x++) {
-                    int s = m_at(m, y + 1, z + 1, x + 1);
-                    if (MST(m->kind, s) != MK_LAVA) continue;
-                    int t = m_at(m, y + 1 + dy, z + 1 + dz, x + 1 + dx);
-                    if (MST(m->opaque, t) || MST(m->kind, t) == MK_LAVA) continue;
+        M_ROWS(MB_LAVA)
+                fm &= ~m_bits(ct, MB_LAVA);
+                for (; fm; fm &= fm - 1) {
+                    if (!fill) { ns++; continue; }
+                    const int x = m_low(fm);
                     if (fill) {
                         float pos[4][3];
                         float hy = 1.0f;
@@ -3870,10 +4343,13 @@ W3_EXPORT int w3_mesh(const MeshIn *m, int fill, uint8_t *solid, uint8_t *water,
                     }
                     ns++;
                 }
+            }
     }
+    free(cls);
     *nwater = nw;
     return ns;
 }
+#undef M_ROWS
 #undef MST
 
 // block models (world3d_mesh.Mesher._models): per state groups (multipart) of weighted variants of baked quads

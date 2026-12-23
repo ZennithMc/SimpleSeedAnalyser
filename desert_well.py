@@ -141,6 +141,16 @@ def register_terrain(raw):
                     g.argtypes = [ct.c_int]
                     g.restype = None
                     g(1 if cubiomes_wrap.get_large_biomes() else 0)
+            b = getattr(raw, "ssa_set_terrain_feats", None)         # (22/12) 1.18+ dungeons and lava lakes
+            if b is not None and all(hasattr(T, n) for n in ("cv_dungeon_place", "cv_geode_eval", "cv_ms118_piece")):
+                b.argtypes = [ct.c_void_p] * 3
+                b.restype = None
+                b(addr(T.cv_dungeon_place), addr(T.cv_geode_eval), addr(T.cv_ms118_piece))
+            b = getattr(raw, "ssa_set_terrain_solid", None)
+            if b is not None and all(hasattr(T, n) for n in ("cv_box_solid", "cv_box", "cv_high_air")):
+                b.argtypes = [ct.c_void_p] * 3
+                b.restype = None
+                b(addr(T.cv_box_solid), addr(T.cv_box), addr(T.cv_high_air))
             b = getattr(raw, "ssa_set_terrain_bands", None)         # (09/12) ravines: the layers needed
             if b is not None and hasattr(T, "cv_chunk_bands"):
                 b.argtypes = [ct.c_void_p]

@@ -60,6 +60,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <float.h>
+#include <limits.h>
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 #  ifdef _MSC_VER
 #    include <intrin.h>
@@ -102,6 +103,9 @@
 #define CTYPE_SPAWN_FEATURE       22   /* (09/10) 1.16 fallback spawn: dungeon / lava lake */
 #define CTYPE_FEATURE116          23   /* (10/10) 1.16 dungeons / lava lakes in an area */
 #define CTYPE_ELYTRA_SPAWN        24   /* (24/10) an End ship elytra teleported to the End spawn */
+#define CTYPE_RING                26   /* (q520) N points of a circle: its conditions at each, K must pass */
+#define CTYPE_DISTANCE            27   /* (q522) how far apart its conditions were found */
+#define CTYPE_DIFFERENCE          28   /* (q532) height / climate here minus the same at the reference */
 #define CTYPE_RAVINE              25   /* (08/12) ravines (canyon carver), ravine.inc.c */
 
 #define VARIANT_NONE          0
@@ -121,7 +125,7 @@
 #define SSA_MODE_FAM48  1
 #define SSA_MODE_BLOCKS 2
 
-#define MAX_CONDS       128
+#define MAX_CONDS       256   /* (q523; 128 before) ssa_max_conds */
 #define MAX_BIOMES_LIST 64
 #define NP_MAX_LOCAL    6
 #define MAX_THREADS     128
@@ -176,6 +180,8 @@ typedef struct {
     int32_t  cn_ok_hi[NP_MAX_LOCAL];
     int32_t  cn_ex_lo[NP_MAX_LOCAL];
     int32_t  cn_ex_hi[NP_MAX_LOCAL];
+    int32_t  cn_inv;                  /* (19/12) « outside »: bit i = reach / in of climate i,
+                                       * bit 8 + i = stay within (→ stay out of) */
 
     float    height_ymin;
     float    height_ymax;
@@ -188,7 +194,7 @@ typedef struct {
      * weights[2]=octA[1], ..., weights[10]=octA[5], weights[11]=octB[5]. */
     int32_t  crunch_climate;       /* 0=Temp, 1=Hum, 2=Cont, 3=Eros, 5=Weird */
     uint32_t crunch_octave_mask;
-    float    crunch_weights[12];
+    float    crunch_weights[18];      /* (18/12) 9 octave pairs (continentalness 0A … 8B); was 12 */
     int32_t  crunch_mode;          /* 0=crunchy (score<=threshold), 1=bland */
     float    crunch_threshold;
 
@@ -222,9 +228,12 @@ typedef struct {
      * bit 16+k = of stream B */
     uint32_t climate_omask;
     /* (q446) spiral iterator: 1 = its grid starts on the reference position
-     * (reference + n × step), 0 = the world grid (n × step, cubiomes-viewer) */
+     * (reference + n × step), 0 = the world grid (n × step, cubiomes-viewer)
+     * (q519) bit 1, any condition: « From 0, 0 » — measured from the world's origin, not
+     * from its parent (set by Python where it cannot be made a root: under an OR / a NOT) */
     int32_t  spiral_rel;
 } SsaCond;
+#define FROM_ORIGIN(c) (((c)->spiral_rel & 2) != 0)
 
 /* ═══════════════════════════════════════════════════════════════════════════
  * Per-condition runtime cache (thread-local — one set per worker)
@@ -240,6 +249,11 @@ typedef struct {
     int              bp_state;
     BiomePrune       bp;
     int              bp_id[BPRUNE_MAX];
+    /* (bio) biome sample: what bp prunes — 1 the included biomes, 2 the biomes
+     * the climate tree can give that are NOT included (a cell where none of them
+     * can be is an included one), 3 every biome is included (no sampling), 0 none */
+    int              ms_mode;
+    const struct CbPlan *plan;      /* (23/12) the plan of bp's biomes (climbatch.inc.c), NULL: none */
 } CondCache;
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -251,9 +265,13 @@ typedef struct {
     int     has_y;              /* (10/10 ter) the position has a Y (dungeon spawner, lava…) */
     int32_t y;
 } SsaPos;
+/* (q532) CTYPE_DIFFERENCE: the value at the reference, seen last */
+typedef struct { uint64_t seed; double v; int32_t x, z, ok; } DiffRef;
 
 struct ChildOrderCache_s;   /* defined below; one per search (see build_child_order) */
 
+#define SPOT_MAX 8
+typedef struct { int32_t node, ax, az, x, z; uint32_t sig; } SsaSpot;      /* (q515) */
 typedef struct {
     Generator    g;
     SurfaceNoise sn_ow;
@@ -319,7 +337,100 @@ typedef struct {
     int            cand_node;
     const int32_t *cand_xz;
     int            cand_n;
+    /* (q515) where the spirals passed for this seed: (node, its anchor, the position), the last
+     * success of each node. Noted at a match (hit_note) so that a result is located at once;
+     * hint: the same, given back to ssa_explain_seed_at. */
+    int            n_spot;
+    SsaSpot        spot[SPOT_MAX];
+    int            n_hint;
+    const SsaSpot *hint;
+    Pos      ring_c[MAX_CONDS + 1];    /* (q532) the centre of the ring being tested */
+    DiffRef  diff_ref[MAX_CONDS + 1];
 } SsaEnv;
+
+/* (q515) the spots of the last matches, by seed (a ring: the interface reads them as the
+ * results come). Shared by every search path: they all end in ssa_test_seed_sorted. */
+#define HIT_CAP 32768
+typedef struct { int64_t seed; int32_t n; SsaSpot s[SPOT_MAX]; } HitRec;
+static HitRec *g_hits;
+static int32_t *g_hit_slot;                 /* hash of the seed -> its record + 1 */
+static int64_t g_hit_n;
+static volatile int g_hit_lock;
+static inline void hit_lock(void)   { while (__atomic_exchange_n(&g_hit_lock, 1, __ATOMIC_ACQUIRE)) { } }
+static inline void hit_unlock(void) { __atomic_store_n(&g_hit_lock, 0, __ATOMIC_RELEASE); }
+static inline uint32_t hit_hash(int64_t seed)
+{
+    return (uint32_t)(((uint64_t)seed * 0x9E3779B97F4A7C15ULL) >> 47);       /* 17 bits */
+}
+/* what a spot depends on: the spiral, its number, how many conditions there are (a pass of the
+ * search on a part of the session numbers them otherwise) */
+static uint32_t spot_sig(const SsaCond *conds, int n_conds, int node)
+{
+    uint32_t h = 2166136261u ^ (uint32_t)n_conds;
+    if (node < 1 || node > n_conds) return 1;
+    const SsaCond *c = &conds[node - 1];
+    int32_t v[] = {node, c->ctype, c->parent_idx, c->step, c->rmax, c->x1, c->z1, c->x2, c->z2, c->spiral_rel};
+    for (size_t i = 0; i < sizeof(v) / sizeof(v[0]); i++) { h ^= (uint32_t)v[i]; h *= 16777619u; }
+    if (c->ctype == CTYPE_SPIRAL && c->min_count > 1) {          /* (q522; else: as in saved sessions) */
+        h ^= (uint32_t)c->min_count; h *= 16777619u; h ^= (uint32_t)c->rav_len; h *= 16777619u;
+    }
+    return h ? h : 1;
+}
+static inline void spot_note(SsaEnv *e, int node, int32_t ax, int32_t az, int32_t x, int32_t z)
+{
+    int k = 0;
+    while (k < e->n_spot && e->spot[k].node != node) k++;
+    if (k >= SPOT_MAX) return;
+    if (k == e->n_spot) e->n_spot++;
+    e->spot[k].node = node; e->spot[k].ax = ax; e->spot[k].az = az;
+    e->spot[k].x = x; e->spot[k].z = z;
+}
+static void hit_note(SsaEnv *e, const SsaCond *conds, int n_conds)
+{
+    if (e->n_spot <= 0) return;
+    for (int k = 0; k < e->n_spot; k++) e->spot[k].sig = spot_sig(conds, n_conds, e->spot[k].node);
+    hit_lock();
+    if (!g_hits) {
+        g_hits = (HitRec *)calloc(HIT_CAP, sizeof(HitRec));
+        g_hit_slot = (int32_t *)calloc(1 << 17, sizeof(int32_t));
+    }
+    if (g_hits && g_hit_slot) {
+        int32_t r = (int32_t)(g_hit_n++ % HIT_CAP);
+        g_hits[r].seed = (int64_t)e->seed; g_hits[r].n = e->n_spot;
+        memcpy(g_hits[r].s, e->spot, sizeof(SsaSpot) * (size_t)e->n_spot);
+        g_hit_slot[hit_hash((int64_t)e->seed)] = r + 1;
+    }
+    hit_unlock();
+}
+/* The spots noted for a seed (the last match), 0 when none (overwritten, no spiral). */
+EXPORT int ssa_hit_spots(int64_t seed, SsaSpot *out, int cap)
+{
+    int n = 0;
+    hit_lock();
+    if (g_hits && g_hit_slot) {
+        int32_t r = g_hit_slot[hit_hash(seed)] - 1;
+        if (r >= 0 && g_hits[r].seed == seed) {
+            n = g_hits[r].n < cap ? g_hits[r].n : cap;
+            memcpy(out, g_hits[r].s, sizeof(SsaSpot) * (size_t)n);
+        }
+    }
+    hit_unlock();
+    return n;
+}
+EXPORT int ssa_sizeof_spot(void) { return (int)sizeof(SsaSpot); }
+
+/* (bio) the 1.18+ overworld biome noise of the current seed, each climate built
+ * on demand (lbn_need): a biome condition that rejects after T and H no longer
+ * pays the full applySeed (~19 µs, mostly C, E, W). One per thread (not in
+ * SsaEnv, which often lives on the stack), for the env 'owner' and lbn_seed. */
+typedef struct {
+    const void    *owner;
+    BiomeNoise     lbn;
+    PerlinNoise    lbn_oct[NP_MAX][18];
+    uint64_t       lbn_seed;
+    int            lbn_mc, lbn_large, lbn_have, lbn_ready;
+} LazyBN;
+static __thread LazyBN g_lbn;
 
 /* ── Profiler (27/09) ─────────────────────────────────────────────────────
  * For every condition: how many seeds reached it, how many passed it (its
@@ -434,10 +545,195 @@ static const DoublePerlinNoise *clim_dp_mask(SsaEnv *env, int para, uint32_t mas
 }
 
 /* the noise a climate condition reads: its picked octaves, or « up to » nmax */
+/* (clim) is sampleDoublePerlinScattered(clim_dp(env, para, nmax), x, 0, z) × 10000
+ * in [vmin, vmax]? Same answer, decided octave pair by octave pair (largest
+ * first): as soon as the partial sum ± what the other octaves can add (their
+ * amplitudes × CLIM_PMAX, |Perlin| ≤ 1.0363) is surely in or surely out, the
+ * remaining octaves are neither sampled nor even built (env->clazy builds them
+ * on demand). Else the full sum, in sampleDoublePerlin's order (bit-identical).
+ * -1: not applicable (the caller samples as before). */
+#define CLIM_PMAX 1.08
+#ifndef CLIM_DECIDE_MIN
+#define CLIM_DECIDE_MIN 3                   /* octave pairs (measured) */
+#endif
+static int clim_point_decide(SsaEnv *env, int para, int nmax, double x, double z,
+                             double vmin, double vmax, int inv)
+{
+    if (para == NP_DEPTH || para < 0 || para >= NP_MAX) return -1;
+    ClimLazy *cl = &env->clazy[para];
+    DoublePerlinNoise v;
+    if (!(cl->valid && cl->seed == env->seed && cl->large == env->large && cl->nptype == para && cl->haveA > 0))
+        if (!climLazyGet(cl, &v, env->seed, env->large, para, nmax == 1 ? 1 : 2)) return -1;  /* A0 (+ B0: a pair) */
+    int tot = cl->tot, na = tot, nb = tot;
+    if (nmax > 0) {
+        na = (nmax + 1) >> 1; nb = nmax - na;
+        if (na > tot) na = tot;
+        if (nb > tot) nb = tot;
+    }
+    int n = na > nb ? na : nb;
+    if (n > 9 || n < CLIM_DECIDE_MIN) return -1;   /* few octaves: sampling them all is as cheap */
+    /* the octave amplitudes, from the definition (octaves not built yet):
+     * the same for every seed, computed once per climate */
+    static double amt[NP_MAX][9];
+    static int amt_ok[NP_MAX];
+    if (!__atomic_load_n(&amt_ok[para], __ATOMIC_ACQUIRE)) {
+        double persist = ldexp(1.0, cl->len - 1) / (ldexp(1.0, cl->len) - 1.0);
+        for (int i = 0; i < tot && i < 9; i++)
+            amt[para][i] = cl->amp[cl->idx[i]] * ldexp(persist, -cl->idx[i]);
+        __atomic_store_n(&amt_ok[para], 1, __ATOMIC_RELEASE);
+    }
+    const double *am = amt[para];
+    double rem = 0;
+    for (int i = 0; i < n; i++)
+        rem += (i < na ? am[i] : 0) + (i < nb ? am[i] : 0);
+    rem *= 1 + 1e-12;
+    const double f = 337.0 / 331.0, A = cl->amplitude * 10000.0;
+    const double xb = x * f, zb = z * f;
+    double pa[9], pb[9], s = 0;
+    for (int i = 0; i < n; i++) {
+        if (cl->haveA < (i + 1 < na ? i + 1 : na) || cl->haveB < (i + 1 < nb ? i + 1 : nb))
+            climLazyGet(cl, &v, env->seed, env->large, para, 2 * (i + 1));
+        if (i < na) {
+            const PerlinNoise *p = cl->octA + i;
+            double lf = p->lacunarity;
+            pa[i] = samplePerlinScattered(p, maintainPrecision(x * lf), maintainPrecision(0 * lf),
+                                          maintainPrecision(z * lf));
+            s += p->amplitude * pa[i]; rem -= am[i];
+            if (i < nb || i + 1 < n) {          /* decided before octave B_i? */
+                double r = (rem > 0 ? rem : 0) * CLIM_PMAX;
+                double lo = (s - r) * A, hi = (s + r) * A;
+                if (hi < vmin - 1e-3 || lo > vmax + 1e-3) return inv;
+                if (lo > vmin + 1e-3 && hi < vmax - 1e-3) return !inv;
+            }
+        }
+        if (i < nb) {
+            const PerlinNoise *p = cl->octB + i;
+            double lf = p->lacunarity;
+            pb[i] = samplePerlinScattered(p, maintainPrecision(xb * lf), maintainPrecision(0 * f * lf),
+                                          maintainPrecision(zb * lf));
+            s += p->amplitude * pb[i]; rem -= am[i];
+        }
+        if (i + 1 < n) {
+            double r = (rem > 0 ? rem : 0) * CLIM_PMAX;
+            double lo = (s - r) * A, hi = (s + r) * A;
+            if (hi < vmin - 1e-3 || lo > vmax + 1e-3) return inv;
+            if (lo > vmin + 1e-3 && hi < vmax - 1e-3) return !inv;
+        }
+    }
+    double va = 0, vb = 0;
+    for (int i = 0; i < na; i++) va += cl->octA[i].amplitude * pa[i];
+    for (int i = 0; i < nb; i++) vb += cl->octB[i].amplitude * pb[i];
+    double w = 0;
+    w += va;
+    w += vb;
+    double pv = (w * cl->amplitude) * 10000.0;
+    return inv ? !(pv > vmin && pv < vmax) : (pv >= vmin && pv <= vmax);
+}
+
+#define SHIFT_MAX 9.7                       /* the local shift of a 1:4 cell, at most: 4 × 1.25 × 2 × 14/15 × 1.0363 */
+#include "climbatch.inc.c"
+
 static inline const DoublePerlinNoise *clim_dp_c(SsaEnv *env, const SsaCond *c, int para)
 {
     return c->climate_omask ? clim_dp_mask(env, para, c->climate_omask)
                             : clim_dp(env, para, c->climate_nmax);
+}
+
+/* (18/12, ShowMe7) « Locate climate center » / « Climate noise samples » with several
+ * climates: the extra climates' ranges are the condition's cn_ok_lo / cn_ok_hi (the
+ * « Climate parameters » arrays, unset = INT_MIN / INT_MAX). A point counts only if every
+ * extra climate is in its range too (inclusive), sampled like the condition's own (same
+ * point, same octave limit; picked octaves: all the extra noise's octaves). */
+typedef struct {
+    int n;
+    const DoublePerlinNoise *dp[6];
+    double lo[6], hi[6];
+    int inv[6];                 /* (19/12) « not in » the range */
+    int para[6], nmax;          /* (23/12) which climates, how many octaves */
+} ClimExtras;
+
+static void clim_extras_init(SsaEnv *env, const SsaCond *c, ClimExtras *xe)
+{
+    static const int paras[5] = {0, 1, 2, 3, 5};
+    xe->n = 0;
+    xe->nmax = c->climate_omask ? -1 : c->climate_nmax;
+    for (int k = 0; k < 5; k++) {
+        int i = paras[k];
+        int lo = c->cn_ok_lo[i], hi = c->cn_ok_hi[i];
+        if (lo == INT32_MIN && hi == INT32_MAX) continue;
+        xe->dp[xe->n] = clim_dp(env, i, c->climate_omask ? -1 : c->climate_nmax);
+        xe->lo[xe->n] = lo == INT32_MIN ? -INFINITY : (double)lo;
+        xe->hi[xe->n] = hi == INT32_MAX ? +INFINITY : (double)hi;
+        xe->inv[xe->n] = (c->cn_inv >> i) & 1;
+        xe->para[xe->n] = i;
+        xe->n++;
+    }
+}
+
+#ifdef CB_ON
+/* (23/12) « Locate climate extreme » on the area [rx, rx + rw) × [rz, rz + rh) (1:4 cells): 0 when it surely fails,
+ * without its exact minimum / maximum —
+ *   - it must be in [slo, shi] somewhere: no square of the area (8 × 8 of them) can hold such a value;
+ *   - it must be in [elo, ehi] everywhere: one of 8 × 8 cells spread over it surely is not (the cells tested are
+ *     those of the disk when rmax_sq != 0). */
+static inline int cell_in_disk(int64_t X, int64_t Z, int scale, int32_t at_x, int32_t at_z, int64_t rmax_sq);
+static int clim_area_possible(SsaEnv *env, int para, int nmax, uint32_t omask, int rx, int rz, int rw, int rh,
+                              double slo, double shi, double elo, double ehi,
+                              int64_t rmax_sq, int32_t at_x, int32_t at_z)
+{
+    double X[8], Z[8];
+    int64_t work = 0;
+    uint64_t in;
+    if (para == NP_DEPTH) return 1;
+    if (elo > -INFINITY || ehi < INFINITY) {
+        if (!omask) {                               /* the middle alone first: most fail there */
+            const int mx = rx + rw / 2, mz = rz + rh / 2;
+            if ((!rmax_sq || cell_in_disk(mx, mz, 4, at_x, at_z, rmax_sq))
+                && clim_point_decide(env, para, nmax, mx, mz, elo, ehi, 0) == 0) return 0;
+        }
+        const CbSpec s = { para, nmax, omask, elo, ehi, NULL, 0, {0}, {0} };
+        uint64_t act = 0;
+        int cx[8], cz[8];
+        for (int q = 0; q < 8; q++) {
+            cx[q] = rx + (int)((int64_t)(rw - 1) * q / 7); cz[q] = rz + (int)((int64_t)(rh - 1) * q / 7);
+            X[q] = cx[q]; Z[q] = cz[q];
+        }
+        for (int q = 0; q < 64; q++)
+            if (!rmax_sq || cell_in_disk(cx[q & 7], cz[q >> 3], 4, at_x, at_z, rmax_sq)) act |= 1ULL << q;
+        const uint64_t und = cb_range(env, &s, X, Z, 0, act, &in, &work, NULL, NULL);
+        if (act & ~(in | und)) return 0;
+    }
+    if (slo > -INFINITY || shi < INFINITY) {
+        const CbSpec s = { para, nmax, omask, slo, shi, NULL, 0, {0}, {0} };
+        if (rw <= 8 && rh <= 8) {                   /* a few cells: each of them */
+            uint64_t act = 0;
+            for (int q = 0; q < 8; q++) { X[q] = rx + (q < rw ? q : 0); Z[q] = rz + (q < rh ? q : 0); }
+            for (int j = 0; j < rh; j++) for (int i = 0; i < rw; i++) act |= 1ULL << (8 * j + i);
+            const uint64_t und = cb_range(env, &s, X, Z, 0, act, &in, &work, NULL, NULL);
+            return (in | und) != 0;
+        }
+        const double w = (rw > rh ? rw : rh) / 8.0;     /* the side of a square */
+        /* T, H, W on large areas: the search for the extreme below is as fast (measured) */
+        const double fine = (para == NP_TEMPERATURE ? 1. / 256 : para == NP_HUMIDITY ? 1. / 128 : 1. / 32) * (env->large ? 0.25 : 1);
+        if (para != NP_CONTINENTALNESS && para != NP_EROSION ? w * 0.5 * fine > 0.12 : w * (env->large ? 0.25 : 1) > 50) return 1;
+        uint64_t act = 0;
+        for (int q = 0; q < 8; q++) { X[q] = rx - 0.5 + w * (q + 0.5); Z[q] = rz - 0.5 + w * (q + 0.5); }
+        for (int j = 0; j < 8 && w * j < rh; j++) for (int i = 0; i < 8 && w * i < rw; i++) act |= 1ULL << (8 * j + i);
+        float a_[64], b_[64];
+        return cb_squares(env, &s, X, Z, w * 0.5 + 0.01, act, &work, a_, b_) != 0;
+    }
+    return 1;
+}
+#endif
+
+static inline int clim_extras_ok(const ClimExtras *xe, double x, double z)
+{
+    for (int k = 0; k < xe->n; k++) {
+        double v = sampleDoublePerlinScattered(xe->dp[k], x, 0, z) * 10000.0;
+        int in = !(v < xe->lo[k] || v > xe->hi[k]);
+        if (in == xe->inv[k]) return 0;
+    }
+    return 1;
 }
 
 /* Forward declarations */
@@ -456,6 +752,50 @@ static int64_t spiral_positions(const SsaCond *c);
  * whatever its size: a step-16 spiral over 3 500 blocks (48 000 positions,
  * ~0.3 s per seed) was ordered BEFORE a 20 µs noise sample that rejects 90 %
  * of the seeds — 250× slower than cubiomes-viewer on such sessions. */
+/* (q520) CTYPE_RING: step = points (1..64), min_count = how many must pass; the points' offsets
+ * (x: biomes_incl, z: biomes_excl) come from custom_search.ring_points, opposite points first */
+static inline int ring_n(const SsaCond *c) { return c->step < 1 ? 1 : c->step > MAX_BIOMES_LIST ? MAX_BIOMES_LIST : c->step; }
+static inline int ring_need(const SsaCond *c) { int n = ring_n(c); return c->min_count < 1 ? 1 : c->min_count > n ? n : c->min_count; }
+/* (q532) a ring of any size: rav_len > 0 = its largest radius, rav_depth the smallest, rav_width the
+ * step (the largest is always tried); biomes_incl / biomes_excl are then the points' directions
+ * × 2^30 (custom_search.ring_dirs). The first size that passes, the smallest first, is the ring. */
+#define RING_SIZES_MAX 256
+static inline int ring_sizes(const SsaCond *c)
+{
+    if (c->rav_len <= 0 || c->rav_len <= c->rav_depth) return 1;
+    int64_t st = c->rav_width > 0 ? c->rav_width : 1, n = ((int64_t)c->rav_len - c->rav_depth + st - 1) / st + 1;
+    return n > RING_SIZES_MAX ? RING_SIZES_MAX : (int)n;
+}
+static inline int64_t ring_radius(const SsaCond *c, int s)
+{
+    int64_t r = (int64_t)c->rav_depth + (int64_t)s * (c->rav_width > 0 ? c->rav_width : 1);
+    return r > c->rav_len || s == RING_SIZES_MAX - 1 ? c->rav_len : r;
+}
+static inline void ring_at(const SsaCond *c, int k, int64_t r, int32_t *dx, int32_t *dz)
+{
+    if (c->rav_len <= 0) { *dx = c->biomes_incl[k]; *dz = c->biomes_excl[k]; return; }
+    *dx = (int32_t)(((int64_t)c->biomes_incl[k] * r + (1 << 29)) >> 30);
+    *dz = (int32_t)(((int64_t)c->biomes_excl[k] * r + (1 << 29)) >> 30);
+}
+/* (q522) a spiral that counts: min_count places at least (1: the first one, as before), each
+ * rav_len blocks or more from those counted already (nearest first, in the spiral's order) */
+#define COUNT_MAX 64
+static inline int spiral_need(const SsaCond *c) { return c->min_count < 1 ? 1 : c->min_count > COUNT_MAX ? COUNT_MAX : c->min_count; }
+static inline int spiral_apart(const SsaCond *c, const Pos *at, int n, int32_t x, int32_t z)
+{
+    int64_t d = c->rav_len > 0 ? c->rav_len : 0;
+    for (int k = 0; k < n; k++) {
+        int64_t dx = (int64_t)x - at[k].x, dz = (int64_t)z - at[k].z;
+        if (dx * dx + dz * dz < d * d) return 0;
+    }
+    return 1;
+}
+/* the points of the last explained seed: node, point, x, z, passed */
+typedef struct { int32_t node, k, x, z, ok; } RingRec;
+#define RING_REC_MAX 8192
+static __thread RingRec *g_ring;
+static __thread int g_ring_n;
+
 static int64_t cond_subtree_cost(const SsaCond *conds, int n_conds, int cond_1idx) {
     /* Expected cost to REJECT a seed through this node (not the max of the
      * subtree): the children of a condition only run once it has passed, so
@@ -491,7 +831,9 @@ static int64_t cond_subtree_cost(const SsaCond *conds, int n_conds, int cond_1id
         cost = self + spiral_positions(me) * minchild;
     } else if (me->ctype == CTYPE_LOGIC_OR || me->ctype == CTYPE_LOGIC_NOT) {
         cost = self + sumchild;
-    } else if (me->ctype == CTYPE_SCALE_TO_NETHER || me->ctype == CTYPE_SCALE_TO_OVERWORLD) {
+    } else if (me->ctype == CTYPE_RING) {               /* rejected once too many points failed */
+        cost = self + (int64_t)(ring_n(me) - ring_need(me) + 2) * ring_sizes(me) * minchild;
+    } else if (me->ctype == CTYPE_SCALE_TO_NETHER || me->ctype == CTYPE_SCALE_TO_OVERWORLD || me->ctype == CTYPE_DISTANCE) {
         cost = self + minchild;
     } else {
         cost = self + minchild / 4;
@@ -508,6 +850,7 @@ static int64_t cond_subtree_cost(const SsaCond *conds, int n_conds, int cond_1id
 #define KIDS_MAXN (MAX_CONDS + 1)
 typedef struct ChildOrderCache_s {
     int    ready;
+    uint32_t id;                /* (23/12) one per order built (spb_get) */
     int    sig_n;
     const SsaCond *sig_ptr;
     int    n_kids[KIDS_MAXN];
@@ -520,6 +863,14 @@ typedef struct ChildOrderCache_s {
 static volatile int g_cost_order = 1;
 EXPORT void ssa_set_cost_order(int on) { g_cost_order = on != 0; }
 EXPORT int ssa_get_cost_order(void) { return g_cost_order; }
+/* (17/12) « parents first »: when two or more top-level conditions have children,
+ * every top-level STRUCTURE parent is first tested alone (is there a valid instance
+ * in its area?) before any subtree is evaluated — Ed's two mansions: mansion C,
+ * almost free once the seed's biomes are set up, rejects the seed before mansion
+ * A's expensive children. A necessary test only: the results are the same. */
+static volatile int g_parents_first = 1;
+EXPORT void ssa_set_parents_first(int on) { g_parents_first = on != 0; }
+EXPORT int ssa_get_parents_first(void) { return g_parents_first; }
 static inline int64_t order_cost(const SsaCond *conds, int n_conds, int cond_1idx) {
     return g_cost_order ? cond_subtree_cost(conds, n_conds, cond_1idx) : 0;
 }
@@ -555,6 +906,8 @@ static void build_child_order(ChildOrderCache *coc, const SsaCond *conds, int n_
     }
     coc->sig_n = n_conds;
     coc->sig_ptr = conds;
+    static uint32_t ids;
+    coc->id = __atomic_add_fetch(&ids, 1, __ATOMIC_RELAXED);
     coc->ready = 1;
 }
 
@@ -862,7 +1215,7 @@ static int f116_keep(const SsaCond *c, const SsaFeat *f)
         int surf = f->flags & 1;
         if (c->variant_filter == VARIANT_UNDERGROUND && surf) return 0;
         if (c->variant_filter == VARIANT_SURFACE && !surf) return 0;
-        if (surf) return c->height_ymin <= -1e8f && c->height_ymax >= 1e8f;   /* Y unknown */
+        if (surf) return 1;        /* Y unknown: kept, the exact terrain tells (22/12: it was dropped with a Y range) */
     } else if (f->y < 1 || f->y > 251) {
         return 0;                  /* floor (y - 1) or ceiling (y + 4) outside the world */
     }
@@ -1043,9 +1396,99 @@ EXPORT int ssa_spawn_exact(Generator *g, int mc, uint64_t seed, int32_t *out)
     return spawn_exact_at(g, mc, seed, estimateSpawn(g, NULL), out);
 }
 
+/* (SSA spawn) a spawn chunk computed in part: only the column tops are read, so
+ * only some of its 8-block layers are made (cv_chunk_bands: the same blocks as
+ * cv_chunk there, carvers included — a carver only turns a block of its own layer
+ * to air / fluid, never air to anything). The first column of the scan: its
+ * highest block before the carvers (cv_surface, the noise's exact top) — above it
+ * the column is air, carved or not — then the layers from there down until a
+ * non-air block. The next columns (rare: the first was not a spawn): every layer
+ * from the top down to the block found. A full chunk already cached (tf_chunk) is
+ * read as it is. */
+enum { SP_FIRST = 15, SP_STEP = 4 };
+static __thread struct { int ok, mc, cx, cz, large; uint64_t seed, have; uint8_t *b; } SP_C;
+
+static int sp_make(void *ctx, int cx, int cz, uint64_t bands)
+{
+    bands &= ~SP_C.have;
+    if (!bands) return 1;
+    int dummy = 0;
+    if (TF_BANDS(ctx, cx, cz, &dummy, 0, SP_C.b, 0, bands) < 0) { SP_C.ok = 0; return 0; }
+    SP_C.have |= bands;
+    return 1;
+}
+
+/* highest non-air block of column (lx, lz) of chunk (cx, cz): its index y + 64 (-1:
+   none; -2: no terrain), *v its code */
+static int sp_top(void *ctx, int mc, uint64_t seed, int cx, int cz, int lx, int lz, int *v)
+{
+    const uint8_t *c = NULL;
+    int lg = tf_large();
+    for (int i = 0; i < 6 && !c; i++)
+        if (TF_C[i].ok && TF_C[i].mc == mc && TF_C[i].seed == seed && TF_C[i].large == lg &&
+            TF_C[i].cx == cx && TF_C[i].cz == cz) c = TF_C[i].b;
+    if (!c && !TF_BANDS && !(c = tf_chunk(ctx, mc, seed, cx, cz))) return -2;
+    if (c) {
+        for (int y = 383; y >= 0; y--)
+            if (c[((y << 4) | lz) << 4 | lx] != 1) { *v = c[((y << 4) | lz) << 4 | lx]; return y; }
+        return -1;
+    }
+    if (!SP_C.b && !(SP_C.b = (uint8_t *)malloc(384 * 256))) return -2;
+    int first = 0;
+    if (!(SP_C.ok && SP_C.mc == mc && SP_C.seed == seed && SP_C.large == lg && SP_C.cx == cx && SP_C.cz == cz)) {
+        SP_C.ok = 1; SP_C.mc = mc; SP_C.seed = seed; SP_C.large = lg; SP_C.cx = cx; SP_C.cz = cz;
+        SP_C.have = 0;
+        first = 1;
+    }
+    const uint8_t *b = SP_C.b;
+    int y = 383;
+    if (first) {
+        int t = TF_SURF(ctx, (cx << 4) + lx, (cz << 4) + lz);
+        if (t < -64) return -1;                    /* no block at all (-65) */
+        y = t + 64;
+        for (int cy = y >> 3; ; cy--) {           /* the top's layer, then down */
+            if (!sp_make(ctx, cx, cz, 1ULL << cy)) return -2;
+            for (; y >= cy * 8; y--)
+                if (b[((y << 4) | lz) << 4 | lx] != 1) { *v = b[((y << 4) | lz) << 4 | lx]; return y; }
+            if (cy == 0) return -1;
+        }
+    }
+    int lo = 48;                                   /* every layer from lo up is made */
+    while (lo > 0 && ((SP_C.have >> (lo - 1)) & 1)) lo--;
+    for (;;) {
+        for (; y >= lo * 8; y--)
+            if (b[((y << 4) | lz) << 4 | lx] != 1) { *v = b[((y << 4) | lz) << 4 | lx]; return y; }
+        if (lo == 0) return -1;
+        int nlo = lo == 48 ? SP_FIRST : lo - SP_STEP;
+        if (nlo < 0) nlo = 0;
+        if (nlo >= lo) nlo = lo - 1;
+        if (!sp_make(ctx, cx, cz, ((1ULL << lo) - 1) & ~((1ULL << nlo) - 1))) return -2;
+        lo = nlo;
+        while (lo > 0 && ((SP_C.have >> (lo - 1)) & 1)) lo--;
+    }
+}
+
+/* (SSA spawn) getBiomeAt(g, 1, x, y, z): 1.18+ overworld, the biome of its Voronoi
+ * cell (genBiomeNoiseScaled: sampleBiomeNoise at voronoiAccess3D's cell, nothing
+ * else) — the cells already met in the scan are not sampled again */
+typedef struct { int n, x4[16], y4[16], z4[16], id[16]; } SpBio;
+static int sp_biome(Generator *g, SpBio *m, int x, int y, int z)
+{
+    if (g->dim != DIM_OVERWORLD || g->mc < MC_1_18) return getBiomeAt(g, 1, x, y, z);
+    int x4, y4, z4;
+    voronoiAccess3D(g->sha, x, y, z, &x4, &y4, &z4);
+    int k = m->n < 16 ? m->n : 16;
+    for (int i = 0; i < k; i++)
+        if (m->x4[i] == x4 && m->y4[i] == y4 && m->z4[i] == z4) return m->id[i];
+    int id = getBiomeAt(g, 1, x, y, z), j = m->n++ & 15;
+    m->x4[j] = x4; m->y4[j] = y4; m->z4[j] = z4; m->id[j] = id;
+    return id;
+}
+
 /* s: estimateSpawn's point (the search's chunk) */
 static int spawn_exact_at(Generator *g, int mc, uint64_t seed, Pos s, int32_t *out)
 {
+    SpBio bm; bm.n = 0;
     void *ctx = tf_ctx(mc, seed);
     if (!ctx) return 0;
     int cx0 = s.x >> 4, cz0 = s.z >> 4;
@@ -1053,21 +1496,18 @@ static int spawn_exact_at(Generator *g, int mc, uint64_t seed, Pos s, int32_t *o
     for (int i = 0; i < 121; i++) {
         if (j >= -5 && j <= 5 && k >= -5 && k <= 5) {
             int cx = cx0 + j, cz = cz0 + k;
-            const uint8_t *c = tf_chunk(ctx, mc, seed, cx, cz);
-            if (!c) return 0;
             for (int lx = 0; lx < 16; lx++)
                 for (int lz = 0; lz < 16; lz++) {
-                    int y;
-                    for (y = 383; y >= 0; y--)
-                        if (c[((y << 4) | lz) << 4 | lx] != 1) break;
+                    int v;
+                    int y = sp_top(ctx, mc, seed, cx, cz, lx, lz, &v);
+                    if (y == -2) return 0;
                     if (y < 0) continue;
-                    int v = c[((y << 4) | lz) << 4 | lx];
                     int x = cx * 16 + lx, z = cz * 16 + lz, wy = y - 64;
                     if (v == 0 && wy == 62) {
-                        int b = getBiomeAt(g, 1, x, 62, z);
+                        int b = sp_biome(g, &bm, x, 62, z);
                         if ((b == swamp || b == mangrove_swamp) && swamp_water(seed, x, z)) v = 2;
                     }
-                    if (v == 0 || (v == 2 && spawn_cold(getBiomeAt(g, 1, x, wy + 1, z)))) {
+                    if (v == 0 || (v == 2 && spawn_cold(sp_biome(g, &bm, x, wy + 1, z)))) {
                         out[0] = x; out[1] = wy + 1; out[2] = z;
                         return 1;
                     }
@@ -1406,10 +1846,13 @@ static int f116x_near_village(const T116 *t, int32_t cx, int32_t cz)
     return 0;
 }
 
+#include "features118.inc.c"
+
 /* the real features of chunk (cx, cz) of one kind, as SsaFeat (dungeon: the
  * spawner; lava lake: y = its real top lava layer, flags as f116_lake_at) */
 static int f116x_chunk(int mc, uint64_t seed, int kind, int32_t cx, int32_t cz, SsaFeat *out, int cap)
 {
+    if (mc >= MC_1_18_2) return f118x_chunk(mc, seed, kind, cx, cz, out, cap);      /* (22/12) */
     T116Cache *cache;
     const T116 *t = f116x_ctx(mc, seed, &cache);
     if (!t) return 0;
@@ -1447,6 +1890,10 @@ static int f116x_chunk(int mc, uint64_t seed, int kind, int32_t cx, int32_t cz, 
     return n;
 }
 
+/* (22/12) the versions whose dungeons and lava lakes can be searched: 1.16, 1.17.1 (the 1.16 terrain with its
+ * carvers; the same draws, read in its jar), 1.18+ (features118.inc.c, with the terrain library) */
+static inline int feat_version_ok(int mc) { return f116_version_ok(mc) || mc == MC_1_17_1 || f118_ready(mc); }
+
 /* f116_keep for exact features: lakes have their real Y (surface ones too) */
 static int f116_keep_x(const SsaCond *c, const SsaFeat *f)
 {
@@ -1474,9 +1921,23 @@ static int f116_collect_x(uint64_t ws, const SsaCond *c, const Generator *g,
     int32_t cx1 = (kind ? x1 - 23 : x1) >> 4, cz1 = (kind ? z1 - 23 : z1) >> 4;
     int32_t cx2 = x2 >> 4, cz2 = z2 >> 4;
     SsaFeat buf[16];
+    if (xmc >= MC_1_18_2 && kind == 1 && stop_at > 0) {      /* (22/12) enough attempts in the area? (no terrain) */
+        int t = 0;
+        for (int32_t cz = cz1; cz <= cz2 && t < stop_at; cz++) for (int32_t cx = cx1; cx <= cx2 && t < stop_at; cx++) {
+            int m = f118_lake_tries(xmc, ws, cx, cz, buf);
+            for (int i = 0; i < m; i++) {
+                const SsaFeat *f = &buf[i];
+                int64_t dx = f->x - at_x, dz = f->z - at_z;
+                if (rmax_sq ? dx*dx + dz*dz >= rmax_sq : f->x < x1 || f->x > x2 || f->z < z1 || f->z > z2) continue;
+                if (c->variant_filter != ((f->flags & 1) ? VARIANT_UNDERGROUND : VARIANT_SURFACE)) t++;
+            }
+        }
+        if (t < stop_at) return 0;
+    }
     for (int32_t cz = cz1; cz <= cz2; cz++)
         for (int32_t cx = cx1; cx <= cx2; cx++) {
-            int m = f116_chunk(ws, kind, cx, cz, g, buf);
+            int m = xmc >= MC_1_18_2 ? (kind ? f118_lake_tries(xmc, ws, cx, cz, buf) : 0)
+                                     : f116_chunk(ws, kind, cx, cz, g, buf);
             if (xmc && g && kind == 0) {
                 /* (10/10) a dungeon that generates shifts the chunk's later
                  * attempts (it draws much more): only the FIRST dungeon of a
@@ -1499,6 +1960,8 @@ static int f116_collect_x(uint64_t ws, const SsaCond *c, const Generator *g,
                         if (dx*dx + dz*dz >= rmax_sq) continue;
                     } else if (f->x < x1 || f->x > x2 || f->z < z1 || f->z > z2) continue;
                     if (kind == 0 && !f116_keep(c, f)) continue;    /* a dungeon keeps its Y */
+                    if (kind == 1 && c->variant_filter == ((f->flags & 1) ? VARIANT_UNDERGROUND : VARIANT_SURFACE))
+                        continue;
                     any = 1;
                 }
                 m = any ? f116x_chunk(xmc, ws, kind, cx, cz, buf, 16) : 0;
@@ -1557,7 +2020,7 @@ EXPORT int ssa_features116x(int mc, int64_t seed, int kind, int x1, int z1, int 
     /* kind 0 dungeons, 1 lava lakes, 2 both; nthreads 1: on the calling thread
        only (the map runs one block per worker), 0: every core.
        (30/10) 1.17.1 too (the map's dungeons: 1.16 terrain + 1.17 carvers, no geodes) */
-    if (!(f116_version_ok(mc) || mc == MC_1_17_1)) return 0;
+    if (!feat_version_ok(mc)) return 0;
     int32_t cx1 = (kind ? x1 - 23 : x1) >> 4, cz1 = (kind ? z1 - 23 : z1) >> 4;
     int32_t cx2 = x2 >> 4, cz2 = z2 >> 4;
     int64_t w = (int64_t)cx2 - cx1 + 1, h = (int64_t)cz2 - cz1 + 1;
@@ -1622,6 +2085,7 @@ EXPORT int ssa_ground116(int mc, int64_t seed, const int32_t *xs, const int32_t 
 
 /* map: the lava columns (16×16, bit = any lava layer) and the lava cells of
  * the lake whose box origin is (ox, oz) — idx from SsaFeat.flags & 2 */
+EXPORT int ssa_feat_versions(int mc) { return feat_version_ok(mc); }      /* (22/12) */
 EXPORT int ssa_lake116_shape(int64_t seed, int ox, int oz, int desert_idx, uint8_t *cells /* [2048] or NULL */,
                              uint8_t *cols /* [256] or NULL */)
 {
@@ -1748,6 +2212,47 @@ static int f_track_mm(void *d, int x, int z, double p) {
     if (p > t->vmax) { t->vmax=p; t->xmax=x; t->zmax=z; }
     return 0;
 }
+#ifdef CB_ON
+/* (23/12) getParaRange / getParaRangeDisk where they read every cell (small areas): every cell read at once to
+ * CB_TOL (cb_range), then only those next to the lowest and the highest exactly: the same extremes, the same
+ * cells. 0: not such an area (nothing done). */
+static int clim_small_range(const DoublePerlinNoise *dp, int rx, int rz, int rw, int rh,
+                            int64_t rmax_sq, int32_t at_x, int32_t at_z, TrackMM *info)
+{
+    double lmax = 0;
+    for (int i = 0; i < dp->octA.octcnt; i++) if (dp->octA.octaves[i].lacunarity > lmax) lmax = dp->octA.octaves[i].lacunarity;
+    if (!(rw * rh < 1e3 * sqrt(lmax)) || rw * rh > 1024 || rw * rh < 6) return 0;
+    float v[1024], lo = INFINITY, hi = -INFINITY;
+    const CbSpec s = { NP_TEMPERATURE, -1, 0, -INFINITY, INFINITY, dp, 0, {0}, {0} };    /* (dp says which climate) */
+    for (int tj = 0; tj < rh; tj += 8)
+        for (int ti = 0; ti < rw; ti += 8) {
+            double X[8], Z[8]; float val[CB_N + 1];
+            uint64_t act = ~0ULL, in; int64_t work = 0;
+            if (rw - ti < 8) act &= 0x0101010101010101ULL * ((1u << (rw - ti)) - 1);
+            if (rh - tj < 8) act &= (1ULL << (8 * (rh - tj))) - 1;
+            for (int q = 0; q < 8; q++) { X[q] = rx + ti + q; Z[q] = rz + tj + q; }
+            cb_range(NULL, &s, X, Z, 0, act, &in, &work, val, NULL);
+            if (val[CB_N] == 0) return 0;
+            for (uint64_t b = act; b; b &= b - 1) {
+                const int q = __builtin_ctzll(b), i = ti + (q & 7), j = tj + (q >> 3);
+                float *o = &v[j * rw + i];
+                *o = NAN;
+                if (rmax_sq && !cell_in_disk(rx + i, rz + j, 4, at_x, at_z, rmax_sq)) continue;
+                *o = val[q];
+                if (*o < lo) lo = *o;
+                if (*o > hi) hi = *o;
+            }
+        }
+    lo += (float)(0.5 * CB_TOL); hi -= (float)(0.5 * CB_TOL);
+    for (int j = 0, k = 0; j < rh; j++)
+        for (int i = 0; i < rw; i++, k++)
+            if (v[k] <= lo || v[k] >= hi)
+                f_track_mm(info, rx + i, rz + j, 10000 * sampleDoublePerlinScattered(dp, rx + i, 0, rz + j));
+    return 1;
+}
+#else
+#define clim_small_range(...) 0
+#endif
 /* Variante avec early-exit : connaît les bornes de la condition et s'arrête
  * dès qu'une violation rend l'échec CERTAIN. Pour une condition "max <= hi",
  * un point > hi condamne la zone → stop immédiat (au lieu de balayer 1M de
@@ -1771,6 +2276,18 @@ static int f_confine(void *d, int x, int z, double p) {
     (void)x;(void)z;
     Confine *c=(Confine*)d; return (p<c->lo||p>c->hi)?1:0;
 }
+/* (19/12) « reach » alone: stops at the first value that settles it (in [lo, hi], or out of it
+ * when inverted) — the exact min / max are not needed then */
+typedef struct { double lo, hi; int inv; } Hit;
+static int f_hit(void *d, int x, int z, double p) {
+    (void)x;(void)z;
+    Hit *h=(Hit*)d; int in = (p>=h->lo&&p<=h->hi); return in != h->inv;
+}
+/* (19/12) « stay out of »: stops as soon as a value enters [lo, hi] */
+static int f_avoid(void *d, int x, int z, double p) {
+    (void)x;(void)z;
+    Confine *c=(Confine*)d; return (p>=c->lo&&p<=c->hi)?1:0;
+}
 
 /* ═══════════════════════════════════════════════════════════════════════════
  * p92 — fast exact biome sampling for the 1.18+ overworld
@@ -1785,6 +2302,225 @@ static int f_confine(void *d, int x, int z, double p) {
  * millions of cells for every version (tests/biome_prune_check.c).
  * Requires g->bn to be the full biome noise (nptype == -1).
  * ═══════════════════════════════════════════════════════════════════════════ */
+/* (bio) the overworld biome noise of the current seed for the 1.18+ fast paths:
+ * g->bn when the generator already holds this seed (nothing to build), else
+ * g_lbn (per thread) whose climates are built on demand — *need / *ctx are then set for
+ * sampleBiomeNoisePrunedLz (NULL: everything is ready). */
+/* code = k: climate k whole; k | (n << 4): climate k with (at least) its first
+ * n octave pairs. T, H, C, E, W are views of env->clazy (the octaves the climate
+ * conditions build, shared — the same as setBiomeSeed's), built pair by pair;
+ * the shift is built whole on its own. */
+static void lbn_need(void *ctx, int code)
+{
+    SsaEnv *e = (SsaEnv *)ctx;
+    LazyBN *L = &g_lbn;
+    int k = code & 15, n = code >> 4;
+    if (k == NP_SHIFT) {
+        if (!((L->lbn_have >> k) & 1)) {
+            setBiomeSeedPara(&L->lbn.climate[k], L->lbn_oct[k], L->lbn_seed, L->lbn_large, k);
+            L->lbn_have |= 1 << k;
+        }
+        return;
+    }
+    ClimLazy *cl = &e->clazy[k];
+    DoublePerlinNoise tmp;
+    if (!((L->lbn_have >> k) & 1) || !cl->valid || cl->seed != L->lbn_seed || cl->large != L->lbn_large) {
+        climLazyGet(cl, &tmp, L->lbn_seed, L->lbn_large, k, n > 0 ? 2 * n : -1);
+        DoublePerlinNoise *v = &L->lbn.climate[k];
+        v->amplitude = cl->amplitude;
+        v->octA.octaves = cl->octA; v->octA.octcnt = cl->tot;
+        v->octB.octaves = cl->octB; v->octB.octcnt = cl->tot;
+        L->lbn_have |= 1 << k;
+        return;
+    }
+    if (n <= 0) n = cl->tot;
+    if (n > cl->tot) n = cl->tot;
+    if (cl->haveA < n || cl->haveB < n)
+        climLazyGet(cl, &tmp, L->lbn_seed, L->lbn_large, k, 2 * n);
+}
+static void lbn_need_all(SsaEnv *e)
+{
+    for (int k = 0; k < NP_MAX; k++) lbn_need(e, k);
+}
+static const BiomeNoise *env_bn(SsaEnv *e, void (**need)(void *, int), void **ctx)
+{
+    Generator *g = &e->g;
+    if (g->dim == DIM_OVERWORLD && g->seed == e->seed && g->bn.nptype == -1) {
+        *need = NULL; *ctx = NULL;
+        return &g->bn;
+    }
+    int large = (g->flags & LARGE_BIOMES) != 0;
+    LazyBN *L = &g_lbn;
+    if (!L->lbn_ready || L->lbn_mc != e->mc) {
+        initBiomeNoise(&L->lbn, e->mc);
+        L->lbn.nptype = -1;
+        L->lbn_mc = e->mc; L->lbn_ready = 1; L->lbn_have = 0; L->lbn_seed = ~e->seed;
+    }
+    if (L->owner != (const void *)e || L->lbn_seed != e->seed || L->lbn_large != large) {
+        L->owner = e; L->lbn_seed = e->seed; L->lbn_large = large; L->lbn_have = 0;
+    }
+    *need = lbn_need; *ctx = e;
+    return &L->lbn;
+}
+
+/* (23/12) a generator of the current seed for isViableStructurePos (1.18+ overworld), its biome noise built
+ * on demand (env_bn); only for the types whose test is the biome of one cell. NULL: g itself is ready. */
+void ssaLazyViable(const Generator *g, const BiomeNoise *bn, void (*need)(void *, int), void *ctx);
+static Generator *env_lazy_gen(SsaEnv *e)
+{
+    void (*need)(void *, int); void *ctx;
+    const BiomeNoise *bn = env_bn(e, &need, &ctx);
+    if (!need) return NULL;
+    static __thread Generator *lz;
+    if (!lz && !(lz = (Generator *)calloc(1, sizeof(Generator)))) return NULL;
+    lz->mc = e->mc; lz->dim = DIM_OVERWORLD; lz->flags = e->g.flags; lz->seed = e->seed;
+    lz->bn.nptype = -1; lz->bn.mc = e->mc;
+    ssaLazyViable(lz, bn, need, ctx);
+    return lz;
+}
+
+/* (clim) mapApproxHeight(&y, NULL, g, sn, x, z, 1, 1) for 1.18+ (a fully seeded
+ * g->bn): the same arithmetic — the shifted point, C, E, W, the depth spline —
+ * without the temperature, the humidity and the climate tree (only np[DEPTH]
+ * is read). Scattered Perlin: the same values. */
+float getSpline(const Spline *sp, const float *vals);
+static float approx_height_at(const BiomeNoise *bn, void (*need)(void *, int), void *ctx, int x, int z)
+{
+    if (need) {
+        need(ctx, NP_SHIFT); need(ctx, NP_CONTINENTALNESS); need(ctx, NP_EROSION); need(ctx, NP_WEIRDNESS);
+    }
+    float c, e, w, d;
+    double px = x, pz = z;
+    px += sampleDoublePerlinScattered(&bn->climate[NP_SHIFT], x, 0, z) * 4.0;
+    pz += sampleDoublePerlinScattered(&bn->climate[NP_SHIFT], z, x, 0) * 4.0;
+    c = sampleDoublePerlinScattered(&bn->climate[NP_CONTINENTALNESS], px, 0, pz);
+    e = sampleDoublePerlinScattered(&bn->climate[NP_EROSION], px, 0, pz);
+    w = sampleDoublePerlinScattered(&bn->climate[NP_WEIRDNESS], px, 0, pz);
+    float np_param[] = {
+        c, e, -3.0F * ( fabsf( fabsf(w) - 0.6666667F ) - 0.33333334F ), w,
+    };
+    double off = getSpline(bn->sp, np_param) + 0.015F;
+    d = 1.0 - (0 * 4) / 128.0 - 83.0/160.0 + off;
+    int64_t npd = (int64_t)(10000.0F*d);
+    return npd / 76.0;
+}
+
+#ifdef CB_ON
+/* (23/12) approx_height_at at n ≤ CB_N cells together: y[i] to HEIGHT_ERR blocks (the climates to 0.05 on the ×10000
+ * scale, the spline moves by 20 times that at most, 90 on its steep part — as ssaBiomeOfClimates —, / 76). 0: cannot. */
+#define HEIGHT_ERR 0.2f
+static int approx_heights(SsaEnv *env, const BiomeNoise *bn, void (*need)(void *, int), void *ctx,
+                          const double *x, const double *z, int n, float *y)
+{
+    double PX[CB_N], PZ[CB_N];
+    float val[3][CB_N + 1];
+    static const int K[3] = {NP_CONTINENTALNESS, NP_EROSION, NP_WEIRDNESS};
+    const uint64_t act = n >= 64 ? ~0ULL : (1ULL << n) - 1;
+    uint64_t in; int64_t work = 0;
+    if (need) need(ctx, NP_SHIFT);
+    cb_shift(&bn->climate[NP_SHIFT], x, z, n, PX, PZ);
+    for (int k = 0; k < 3; k++) {
+        const CbSpec s = { K[k], -1, 0, -INFINITY, INFINITY, need ? NULL : &bn->climate[K[k]], 0, {0}, {0} };
+        cb_range(env, &s, PX, PZ, n, act, &in, &work, val[k], NULL);
+        if (val[k][CB_N] == 0) return 0;
+    }
+    for (int i = 0; i < n; i++) {
+        const float c = val[0][i] / 10000.0F, e = val[1][i] / 10000.0F, w = val[2][i] / 10000.0F;
+        float np_param[] = {
+            c, e, -3.0F * ( fabsf( fabsf(w) - 0.6666667F ) - 0.33333334F ), w,
+        };
+        const double off = getSpline(bn->sp, np_param) + 0.015F;
+        y[i] = (float)(10000.0 * (1.0 - 83.0/160.0 + off) / 76.0);
+    }
+    return 1;
+}
+#endif
+
+/* (q504) « Surface » biome conditions (biome_match_any bit 2): each sample is taken at
+ * the approximate terrain height of its own cell (approx_height_at, the Approx Y of the
+ * Height condition) instead of the condition's Y. The y to pass with a cell (x, z) of
+ * this scale: a block y at scale 1, a quart y otherwise. */
+#define BIOME_SURFACE 4
+static inline int surf_cell_y(const BiomeNoise *bn, void (*need)(void *, int), void *ctx,
+                              int scale, int x, int z)
+{
+    int xq, zq;
+    if (scale == 1) { xq = x >> 2; zq = z >> 2; }
+    else if (scale == 4) { xq = x; zq = z; }
+    else { int s = scale / 4; xq = x * s + s / 2; zq = z * s + s / 2; }
+    int yb = (int) floorf(approx_height_at(bn, need, ctx, xq, zq));
+    if (yb < -64) yb = -64;
+    if (yb > 319) yb = 319;
+    return scale == 1 ? yb : (yb >> 2);
+}
+
+EXPORT int ssa_biome_surface(void) { return 1; }   /* (q504) the library knows « Surface » */
+
+/* (q504) The map's « Biomes at: Surface »: the biomes of a w x h grid of cells of this scale
+ * (cell coordinates, as genBiomes), each read at the terrain height of its cell: ys[i] (block
+ * y, e.g. the exact surface) when given, else the approximate height (as the conditions).
+ * g: an Overworld 1.18+ generator seeded with applySeed. Returns 0 when it cannot (older
+ * versions / other dimensions: one biome per column, nothing to show). */
+EXPORT int ssa_map_surface_biomes(const Generator *g, int scale, int x0, int z0, int w, int h,
+                                  const int *ys, int *out)
+{
+    if (!g || !out || g->mc < MC_1_18 || g->dim != DIM_OVERWORLD || w <= 0 || h <= 0)
+        return 0;
+    if (scale != 1 && scale != 4 && scale != 16 && scale != 64 && scale != 256)
+        return 0;
+    const BiomeNoise *bn = &g->bn;
+    uint64_t sha = g->sha;
+    uint64_t dat = 0;           /* shared along the rows, as genBiomes (genBiomeNoise3D, above 1:4) */
+    for (int j = 0; j < h; j++) {
+        for (int i = 0; i < w; i++) {
+            int x = x0 + i, z = z0 + j, y, id;
+            if (ys) {
+                y = ys[(int64_t)j * w + i];
+                if (y < -64) y = -64;
+                if (y > 319) y = 319;
+                if (scale != 1) y >>= 2;
+            } else {
+                y = surf_cell_y(bn, NULL, NULL, scale, x, z);
+            }
+            if (scale == 1) {                       /* the voronoi cell of this block */
+                int x4, y4, z4;
+                voronoiAccess3D(sha, x, y, z, &x4, &y4, &z4);
+                y4 = ssaClampQuartY118(y4);
+                id = sampleBiomeNoise(bn, NULL, x4, y4, z4, NULL, 0);
+            } else {
+                int s = scale > 4 ? scale / 4 : 1;
+                id = sampleBiomeNoise(bn, NULL, x * s + s / 2, y, z * s + s / 2,
+                                      scale > 4 ? &dat : NULL, scale > 4 ? SAMPLE_NO_SHIFT : 0);
+            }
+            out[(int64_t)j * w + i] = id;
+        }
+    }
+    return 1;
+}
+
+/* (bio) ssa_biome_at on an explicit biome noise (env_bn), sha = Voronoi hash */
+static inline int ssa_biome_at_bn(const BiomeNoise *bn, uint64_t sha, const BiomePrune *bp,
+                                  uint32_t alive, int scale, int x, int y, int z, uint32_t xf,
+                                  void (*need)(void *, int), void *ctx)
+{
+    if (scale == 1) {
+        int x4, y4, z4;
+        voronoiAccess3D(sha, x, y, z, &x4, &y4, &z4);
+        x = x4; y = ssaClampQuartY118(y4); z = z4; scale = 4;   /* (26.4) as genBiomeNoiseScaled */
+    }
+    if (!bp && need) {                      /* the full sampler reads every climate */
+        for (int k = 0; k < NP_MAX; k++) need(ctx, k);
+    }
+    if (scale == 4)
+        return bp ? sampleBiomeNoisePrunedLz(bn, x, y, z, NULL, xf, bp, alive, need, ctx)
+                  : sampleBiomeNoise(bn, NULL, x, y, z, NULL, 0);
+    int s = scale / 4, mid = s / 2;
+    uint64_t dat = 0;
+    x = x * s + mid; z = z * s + mid;
+    return bp ? sampleBiomeNoisePrunedLz(bn, x, y, z, &dat, SAMPLE_NO_SHIFT | xf, bp, alive, need, ctx)
+              : sampleBiomeNoise(bn, NULL, x, y, z, &dat, SAMPLE_NO_SHIFT);
+}
+
 static inline int ssa_biome_at(const Generator *g, const BiomePrune *bp,
                                uint32_t alive, int scale, int x, int y, int z,
                                uint32_t xf)
@@ -1792,7 +2528,7 @@ static inline int ssa_biome_at(const Generator *g, const BiomePrune *bp,
     if (scale == 1) {
         int x4, y4, z4;
         voronoiAccess3D(g->sha, x, y, z, &x4, &y4, &z4);
-        x = x4; y = y4; z = z4; scale = 4;
+        x = x4; y = ssaClampQuartY118(y4); z = z4; scale = 4;   /* (26.4) as genBiomeNoiseScaled */
     }
     if (scale == 4)
         return bp ? sampleBiomeNoisePruned(&g->bn, x, y, z, NULL, xf, bp, alive)
@@ -1820,6 +2556,10 @@ static void cache_setup_prune(CondCache *cache, int mc, uint64_t b, uint64_t m)
         cache->bp_state = 1;
     else
         cache->bp_state = -1;
+#ifdef CB_ON
+    cache->plan = cache->bp_state > 0 ? cbp_get(&cache->bp, mc) : NULL;
+    if (cache->plan) memcpy(cache->bp.order, cache->plan->order, sizeof(cache->bp.order));
+#endif
 }
 
 /* checkForBiomes() for the 1.18+ overworld, exact same decision: in
@@ -1832,6 +2572,20 @@ static void cache_setup_prune(CondCache *cache, int mc, uint64_t b, uint64_t m)
 /* p93: the coarse-to-fine scan visits cells far apart → scattered Perlin
  * (same values, ~2× faster here than the switch gradient) */
 #define FCB_XF SAMPLE_SSA_SCATTERED
+#ifdef FCB_DEBUG
+static long g_dbg_blk, g_dbg_imp, g_dbg_cell;
+#define FCB_DBG(x) x
+__attribute__((destructor)) static void fcb_dbg_out(void) {
+    fprintf(stderr, "[fcb] blocks %ld impossible %ld cells sampled %ld\n", g_dbg_blk, g_dbg_imp, g_dbg_cell); }
+#else
+#define FCB_DBG(x)
+#endif
+#ifndef FCB_BLOCK4
+#define FCB_BLOCK4  16
+#endif
+#ifndef FCB_BLOCK16
+#define FCB_BLOCK16 4
+#endif
 /* q440: rmax_sq != 0 → only the cells of the disk of the radial area count:
  * corner (x*scale, z*scale) strictly within the radius of (at_x, at_z), plus
  * the cell holding the centre (rmax_sq == 0: the whole box, as before). */
@@ -1846,6 +2600,209 @@ static inline int cell_in_disk(int64_t X, int64_t Z, int scale,
     return dx*dx + dz*dz < rmax_sq;
 }
 
+/* (bio) can a candidate of bp (alive) be somewhere in the cells [x0,x1]×[z0,z1]
+ * of a scan at 'scale' (4: 1:4 cells, the local shift applied; 16+: no shift,
+ * sampled at x*s+mid)? Exact bounds of every climate over the area the samples
+ * can fall in (ssaDoublePerlinBound), cheapest climate first: 0 = none can,
+ * so the whole block is skipped. */
+static int block_possible(const BiomeNoise *bn, void (*need)(void *, int), void *nctx,
+                          const BiomePrune *bp, uint32_t alive, int scale,
+                          int64_t x0, int64_t x1, int64_t z0, int64_t z1)
+{
+    double px0, px1, pz0, pz1;
+    if (scale == 4) {
+        double sl, sh, tl, th;
+        if (need) need(nctx, NP_SHIFT);
+        ssaDoublePerlinBound(&bn->climate[NP_SHIFT], (double)x0, (double)x1, 0, 0,
+                             (double)z0, (double)z1, &sl, &sh);
+        ssaDoublePerlinBound(&bn->climate[NP_SHIFT], (double)z0, (double)z1,
+                             (double)x0, (double)x1, 0, 0, &tl, &th);
+        px0 = x0 + sl * 4.0 - 1e-6; px1 = x1 + sh * 4.0 + 1e-6;
+        pz0 = z0 + tl * 4.0 - 1e-6; pz1 = z1 + th * 4.0 + 1e-6;
+    } else {
+        int64_t s = scale / 4, mid = s / 2;
+        px0 = (double)(x0 * s + mid); px1 = (double)(x1 * s + mid);
+        pz0 = (double)(z0 * s + mid); pz1 = (double)(z1 * s + mid);
+    }
+    double lo[6] = {0}, hi[6] = {0};
+    int known = 0;
+    for (int q = 0; q < 5; q++) {
+        int k = bp->order[q];
+        if (need) need(nctx, k);
+        double l, h;
+        ssaDoublePerlinBound(&bn->climate[k], px0, px1, 0, 0, pz0, pz1, &l, &h);
+        lo[k] = l * 10000.0 - 3; hi[k] = h * 10000.0 + 3;
+        known |= 1 << k;
+        if (!(alive = ssaPruneBox(bp, alive, lo, hi, known)))
+            return 0;
+    }
+    return 1;
+}
+
+/* (bio) two-level block states over the cells of a scan (0 unknown, 1 possible,
+ * 2 no candidate can be there) */
+#ifndef FCB_B1
+#define FCB_B1 16                           /* cells (1:4 or 1:16 scans; measured) */
+#endif
+#ifndef FCB_B2
+#define FCB_B2 4
+#endif
+typedef struct {
+    const BiomeNoise *bn; void (*need)(void *, int); void *nctx; const BiomePrune *bp;
+    int scale; int64_t ox, oz; int sx, sz;
+    int B[2], nx[2], nz[2]; uint8_t *st[2];
+} BlockGrid;
+
+static BlockGrid *bg_init(BlockGrid *g, const BiomeNoise *bn, void (*need)(void *, int), void *nctx,
+                          const BiomePrune *bp, int scale, const Range *r)
+{
+    if (scale != 4 && scale != 16) return NULL;   /* 1:64+: cells too far apart to pay (measured) */
+    memset(g, 0, sizeof(*g));
+    g->bn = bn; g->need = need; g->nctx = nctx; g->bp = bp; g->scale = scale;
+    g->ox = r->x; g->oz = r->z; g->sx = r->sx; g->sz = r->sz;
+    int any = 0;
+    for (int l = 0; l < 2; l++) {
+        int b = l ? FCB_B2 : FCB_B1;
+        if (b < 2 || (b >= r->sx && b >= r->sz && l)) { g->B[l] = 0; continue; }
+        g->B[l] = b;
+        g->nx[l] = (r->sx + b - 1) / b; g->nz[l] = (r->sz + b - 1) / b;
+        g->st[l] = (uint8_t *)calloc((size_t)g->nx[l] * g->nz[l], 1);
+        if (!g->st[l]) g->B[l] = 0; else any = 1;
+    }
+    return any ? g : NULL;
+}
+
+static void bg_free(BlockGrid *g)
+{
+    free(g->st[0]); free(g->st[1]);
+}
+
+/* is local cell (ci, cj) in a block where no alive candidate can be? A block is
+ * bounded when the pass of step 'step' visits at least ~16 (level 0) / 4
+ * (level 1) of its cells; before that its cells are sampled one by one. */
+static inline int bg_skip(BlockGrid *g, int ci, int cj, int step, uint32_t alive)
+{
+    for (int l = 0; l < 2; l++) {
+        int b = g->B[l];
+        if (!b) continue;
+        int bi = ci / b, bj = cj / b, k = bj * g->nx[l] + bi;
+        uint8_t s = g->st[l][k];
+        if (!s) {
+            if (step * (l ? 2 : 4) > b) return 0;
+            int64_t x0 = g->ox + (int64_t)bi * b, z0 = g->oz + (int64_t)bj * b;
+            int64_t x1 = x0 + b - 1, z1 = z0 + b - 1;
+            if (x1 > g->ox + g->sx - 1) x1 = g->ox + g->sx - 1;
+            if (z1 > g->oz + g->sz - 1) z1 = g->oz + g->sz - 1;
+            s = g->st[l][k] = block_possible(g->bn, g->need, g->nctx, g->bp, alive, g->scale,
+                                              x0, x1, z0, z1) ? 1 : 2;
+            FCB_DBG(g_dbg_blk++; if (s == 2) g_dbg_imp++;)
+        }
+        if (s == 2) return 1;
+    }
+    FCB_DBG(g_dbg_cell++;)
+    return 0;
+}
+
+#ifdef CB_ON
+/* (23/12) of the 8 × 8 cells (cx[i & 7], cz[i >> 3]) of a scan at `scale` (4: the local shift applied;
+ * 16+: no shift), those of `act` where an alive candidate of bp can be (cb_biome) */
+static uint64_t fcb_tile(SsaEnv *env, const BiomeNoise *bn, void (*need)(void *, int), void *nctx,
+                         const BiomePrune *bp, const CbPlan *plan, uint32_t alive, int scale, const double *cx, const double *cz, uint64_t act,
+                         int y, int16_t *ids)     /* (ids: their biomes, as cb_biome) */
+{
+    int64_t work = 0;
+    if (!act) return 0;
+    if (scale == 4) {
+        double PX[CB_N], PZ[CB_N];
+        if (need) need(nctx, NP_SHIFT);
+        const DoublePerlinNoise *sh = &bn->climate[NP_SHIFT];
+        const int na = __builtin_popcountll(act);
+        if (na <= 24) {                         /* a few: one by one */
+            double X[CB_N], Z[CB_N]; uint8_t id[CB_N]; int m = 0;
+            for (uint64_t b = act; b; b &= b - 1, m++) {
+                int k = __builtin_ctzll(b);
+                X[m] = cx[k & 7]; Z[m] = cz[k >> 3]; id[m] = (uint8_t)k;
+            }
+            cb_shift(sh, X, Z, m, PX, PZ);
+            int16_t bi[CB_N];
+            uint64_t k = cb_biome(env, need ? NULL : bn, bp, plan, alive, PX, PZ, m, (1ULL << m) - 1, &work, bn, y, 0, ids ? bi : NULL), out = 0;
+            for (; k; k &= k - 1) {
+                const int e = __builtin_ctzll(k);
+                out |= 1ULL << id[e];
+                if (ids) ids[id[e]] = bi[e];
+            }
+            return out;
+        }
+        cb_shift(sh, cx, cz, 0, PX, PZ);
+        return cb_biome(env, need ? NULL : bn, bp, plan, alive, PX, PZ, 64, act, &work, bn, y, 0, ids);
+    }
+    double X[8], Z[8];
+    const int s = scale / 4, mid = s / 2;
+    for (int i = 0; i < 8; i++) { X[i] = cx[i] * s + mid; Z[i] = cz[i] * s + mid; }
+    return cb_biome(env, need ? NULL : bn, bp, plan, alive, X, Z, 0, act, &work, bn, y, 1, ids);
+}
+
+/* (23/12) An area of a scan (1:4 or 1:16 cells) by squares of 8 × 8 cells: can an alive candidate be somewhere
+ * in it (cb_squares, 64 squares at a time)? The local shift moves the place read by 9.7 units at most. */
+typedef struct { uint64_t *keep; uint8_t *done; int nx, x0, z0, scale; uint32_t alive; size_t nt; } FcbSquares;
+static int fcb_sq_init(FcbSquares *Q, int scale, int x0, int z0, int sx, int sz)
+{
+    memset(Q, 0, sizeof(*Q));
+    if (scale != 4 && scale != 16) return 0;
+    Q->x0 = x0; Q->z0 = z0; Q->scale = scale; Q->nx = (sx + 63) >> 6;
+    const size_t n = Q->nt = (size_t)Q->nx * ((sz + 63) >> 6);
+    Q->keep = (uint64_t *)malloc(n * sizeof(uint64_t)); Q->done = (uint8_t *)calloc(n, 1);
+    if (Q->keep && Q->done) return 1;
+    free(Q->keep); free(Q->done); Q->keep = NULL; Q->done = NULL;
+    return 0;
+}
+/* the square of the local cell (i, j): 1 = no alive candidate there */
+static inline int fcb_sq_skip(FcbSquares *Q, SsaEnv *env, const BiomeNoise *bn, const BiomePrune *bp, const CbPlan *plan, uint32_t alive, int i, int j)
+{
+    const int k = (j >> 6) * Q->nx + (i >> 6);
+    if (Q->alive != alive) {                    /* (fewer biomes to look for: again, for those left) */
+        memset(Q->done, 0, Q->nt); Q->alive = alive;
+    }
+    if (!Q->done[k]) {
+        double cx[8], cz[8];
+        const int s = Q->scale / 4, mid = s / 2;
+        const double rad = 3.5 * s + (s == 1 ? SHIFT_MAX : 0) + 1e-3;
+        for (int q = 0; q < 8; q++) {
+            cx[q] = ((double)Q->x0 + (i & ~63) + 8 * q + 3.5) * s + mid;
+            cz[q] = ((double)Q->z0 + (j & ~63) + 8 * q + 3.5) * s + mid;
+        }
+        uint64_t keep = ~0ULL; int64_t work = 0;
+        if (plan) keep = cbp_squares(env, bn, plan, alive, cx, cz, rad, keep, &work);
+        else for (int q = 0; q < 5 && keep; q++) {
+            CbSpec c; float lo[64], hi[64];
+            if (cb_span(bp, alive, bp->order[q], bn, &c)) keep = cb_squares(env, &c, cx, cz, rad, keep, &work, lo, hi);
+        }
+        Q->keep[k] = keep; Q->done[k] = 1;
+    }
+    return !((Q->keep[k] >> (((j >> 3) & 7) * 8 + ((i >> 3) & 7))) & 1);
+}
+
+/* the same, kept for a whole area of 1:4 cells (a 1:1 scan): each tile the first time it is asked */
+typedef struct { uint64_t *keep; uint8_t *done; int nx, x0, z0, sx, sz; FcbSquares sq; } FcbMap;
+static inline int fcb_map_skip(FcbMap *M, SsaEnv *env, const BiomeNoise *bn, void (*need)(void *, int), void *nctx,
+                               const BiomePrune *bp, const CbPlan *plan, uint32_t alive, int i, int j)     /* (local cells) */
+{
+    const int k = (j >> 3) * M->nx + (i >> 3);
+    if (!M->done[k]) {
+        double cx[8], cz[8];
+        const int bi = i & ~7, bj = j & ~7;
+        for (int q = 0; q < 8; q++) { cx[q] = M->x0 + bi + q; cz[q] = M->z0 + bj + q; }
+        uint64_t all = ~0ULL;
+        if (M->sx - bi < 8) all &= 0x0101010101010101ULL * ((1u << (M->sx - bi)) - 1);
+        if (M->sz - bj < 8) all &= (1ULL << (8 * (M->sz - bj))) - 1;
+        if (M->sq.done && fcb_sq_skip(&M->sq, env, need ? NULL : bn, bp, plan, alive, i, j)) all = 0;
+        M->keep[k] = fcb_tile(env, bn, need, nctx, bp, plan, alive, 4, cx, cz, all, 0, NULL);
+        M->done[k] = 1;
+    }
+    return !((M->keep[k] >> ((j & 7) * 8 + (i & 7))) & 1);
+}
+#endif
+
 static int fast_check_biomes(SsaEnv *env, CondCache *cache, Range r, int dim,
                              int64_t rmax_sq, int32_t at_x, int32_t at_z)
 {
@@ -1855,10 +2812,10 @@ static int fast_check_biomes(SsaEnv *env, CondCache *cache, Range r, int dim,
         return -1;
     if (r.scale != 1 && r.scale != 4 && r.scale != 16 && r.scale != 64 && r.scale != 256)
         return -1;
-    if (g->dim != dim || g->seed != env->seed)
-        applySeed(g, dim, env->seed);
-    if (g->bn.nptype != -1)
-        return -1;
+    /* (bio) no applySeed: the noises are built on demand (env_bn) */
+    void (*need)(void *, int); void *nctx;
+    const BiomeNoise *bn = env_bn(env, &need, &nctx);
+    uint64_t sha = (bn == &g->bn) ? g->sha : (r.scale == 1 ? getVoronoiSHA(env->seed) : 0);
     volatile int *stop = env->stop_flag;
     if (stop && *stop) return 0;
 
@@ -1897,7 +2854,82 @@ static int fast_check_biomes(SsaEnv *env, CondCache *cache, Range r, int dim,
     }
     int top = 1;
     while (top < 16 && top * 2 <= (r.sx > r.sz ? r.sx : r.sz)) top *= 2;
+    /* (bio) blocks of cells skipped at once when no candidate can be in them
+     * (block_possible): two levels, FCB_B1 / FCB_B2 noise units (1:4 cells)
+     * wide; a block is bounded once the scan visits enough of its cells */
+    const Range *br = memo ? &s : &r;
+    BlockGrid bgd;
+#ifdef CB_ON
+    BlockGrid *bg = bp && bn->nptype != -1 ? bg_init(&bgd, bn, need, nctx, bp, memo ? 4 : r.scale, br) : NULL;
+#else
+    BlockGrid *bg = bp ? bg_init(&bgd, bn, need, nctx, bp, memo ? 4 : r.scale, br) : NULL;
+#endif
     int ret = -2, polls = 0;
+#ifdef CB_ON
+    const CbPlan *plan = cache->plan;
+    FcbMap map = {0};
+    if (bp && !memo && bn->nptype == -1) {
+        /* (23/12) by tiles of 8 × 8 cells of each step: the cells where no candidate can be are
+         * found together, the others sampled as before. The answer only depends on the set of
+         * biomes seen, not on the order. */
+        FcbSquares sq;
+        const int sqs = fcb_sq_init(&sq, r.scale, r.x, r.z, r.sx, r.sz);
+        for (int st = top; st >= 1 && ret == -2; st >>= 1) {
+            const int ts = 8 * st, sk = st >= 8 ? 1 : 8 / st;      /* (sk: cells of the tile in a square) */
+            for (int tj = 0; tj < r.sz && ret == -2; tj += ts) {
+                if (stop && *stop) { ret = 0; break; }
+                for (int ti = 0; ti < r.sx && ret == -2; ti += ts) {
+                    double cx[8], cz[8];
+                    uint64_t act = 0;
+                    for (int q = 0; q < 8; q++) { cx[q] = (double)r.x + ti + q * st; cz[q] = (double)r.z + tj + q * st; }
+                    for (int q = 0; q < 8 && tj + q * st < r.sz; q++)
+                        for (int p = 0; p < 8 && ti + p * st < r.sx; p++) {
+                            if (st < top && !(p & 1) && !(q & 1)) continue;     /* seen at a coarser step */
+                            if (rmax_sq && !cell_in_disk((int64_t)r.x + ti + p * st, (int64_t)r.z + tj + q * st,
+                                                         r.scale, at_x, at_z, rmax_sq)) continue;
+                            act |= 1ULL << (8 * q + p);
+                        }
+                    if (sqs)
+                        for (int q = 0; q < 8; q += sk)
+                            for (int p = 0; p < 8; p += sk) {
+                                const uint64_t row = ((1ULL << sk) - 1) << p;
+                                uint64_t mk = 0;
+                                for (int e = 0; e < sk; e++) mk |= row << (8 * (q + e));
+                                if ((act & mk) && fcb_sq_skip(&sq, env, need ? NULL : bn, bp, plan, alive, ti + p * st, tj + q * st))
+                                    act &= ~mk;
+                            }
+                    if (!act) continue;
+                    int16_t ids[64];
+                    act = fcb_tile(env, bn, need, nctx, bp, plan, alive, r.scale, cx, cz, act, r.y, ids);
+                    for (; act && ret == -2; act &= act - 1) {
+                        const int k = __builtin_ctzll(act), i = ti + (k & 7) * st, j = tj + (k >> 3) * st;
+                        int id = ids[k];
+                        if (id == -3) id = ssa_biome_at_bn(bn, sha, bp, alive, r.scale, r.x + i, r.y, r.z + j, FCB_XF, need, nctx);
+                        if (id < 0) continue;
+                        uint64_t ob = b, om = m;
+                        if (id < 128) b |= 1ULL << id; else m |= 1ULL << (id - 128);
+                        if (b == ob && m == om) continue;
+                        if (FCB_DONE_NEG()) { ret = 0; break; }
+                        if (!has_exc && FCB_REQ_OK() && FCB_ANY_OK()) { ret = 1; break; }
+                        FCB_ALIVE();
+                    }
+                }
+            }
+        }
+        if (sqs) { free(sq.keep); free(sq.done); }
+        top = 0;                                       /* (done) */
+    } else if (bp && memo && bn->nptype == -1) {
+        map.x0 = s.x; map.z0 = s.z; map.sx = s.sx; map.sz = s.sz; map.nx = (s.sx + 7) >> 3;
+        const size_t nt = (size_t)map.nx * ((s.sz + 7) >> 3);
+        map.keep = (uint64_t *)malloc(nt * sizeof(uint64_t)); map.done = (uint8_t *)calloc(nt, 1);
+        if (!map.keep || !map.done) { free(map.keep); free(map.done); map.keep = NULL; map.done = NULL; }
+        else fcb_sq_init(&map.sq, 4, s.x, s.z, s.sx, s.sz);
+    }
+#define FCB_MSKIP(i_, j_) (map.done ? fcb_map_skip(&map, env, bn, need, nctx, bp, plan, alive, i_, j_) \
+                                    : bg && bg_skip(bg, i_, j_, st4, alive))
+#else
+#define FCB_MSKIP(i_, j_) (bg && bg_skip(bg, i_, j_, st4, alive))
+#endif
     for (int st = top; st >= 1 && ret == -2; st >>= 1) {
         for (int j = 0; j < r.sz && ret == -2; j += st) {
             if (stop && (++polls & 63) == 0 && *stop) { ret = 0; break; }
@@ -1909,16 +2941,38 @@ static int fast_check_biomes(SsaEnv *env, CondCache *cache, Range r, int dim,
                     continue;                          /* q440: outside the disk */
                 int id;
                 if (memo) {
+                    /* (bio) the Voronoi source is one of 2×2×2 1:4 cells: when
+                     * they are all in blocks where no candidate can be, or all
+                     * already sampled with the same answer, no need to know which */
+                    int pX = (r.x + i - 2) >> 2, pY = (r.y - 2) >> 2, pZ = (r.z + j - 2) >> 2;
+                    int st4 = st >= 4 ? st / 4 : 1;
+                    if (FCB_MSKIP(pX - s.x, pZ - s.z) && FCB_MSKIP(pX + 1 - s.x, pZ - s.z)
+                           && FCB_MSKIP(pX - s.x, pZ + 1 - s.z) && FCB_MSKIP(pX + 1 - s.x, pZ + 1 - s.z))
+                        continue;
+                    int k0 = ((pY - s.y) * s.sz + (pZ - s.z)) * s.sx + (pX - s.x);
+                    int ky = s.sz * s.sx, v0 = memo[k0];
+                    if (v0 != -1 && memo[k0 + 1] == v0 && memo[k0 + s.sx] == v0 && memo[k0 + s.sx + 1] == v0 &&
+                        memo[k0 + ky] == v0 && memo[k0 + ky + 1] == v0 && memo[k0 + ky + s.sx] == v0 &&
+                        memo[k0 + ky + s.sx + 1] == v0) {
+                        id = v0;
+                        goto have_id;
+                    }
                     int x4, y4, z4;
-                    voronoiAccess3D(g->sha, r.x + i, r.y, r.z + j, &x4, &y4, &z4);
+                    voronoiAccess3D(sha, r.x + i, r.y, r.z + j, &x4, &y4, &z4);
+                    y4 = ssaClampQuartY118(y4);             /* (26.4) as genBiomeNoiseScaled */
                     int k = ((y4 - s.y) * s.sz + (z4 - s.z)) * s.sx + (x4 - s.x);
+                    if (FCB_MSKIP(x4 - s.x, z4 - s.z))
+                        continue;
                     id = memo[k];
                     if (id == -1)
-                        id = memo[k] = bp ? sampleBiomeNoisePruned(&g->bn, x4, y4, z4, NULL, FCB_XF, bp, alive)
-                                          : sampleBiomeNoise(&g->bn, NULL, x4, y4, z4, NULL, 0);
+                        id = memo[k] = ssa_biome_at_bn(bn, sha, bp, alive, 4, x4, y4, z4, FCB_XF, need, nctx);
                 } else {
-                    id = ssa_biome_at(g, bp, alive, r.scale, r.x + i, r.y, r.z + j, FCB_XF);
+                    if (bg && bg_skip(bg, i, j, st, alive))
+                        continue;
+                    FCB_DBG(g_dbg_cell++;)
+                    id = ssa_biome_at_bn(bn, sha, bp, alive, r.scale, r.x + i, r.y, r.z + j, FCB_XF, need, nctx);
                 }
+            have_id:
                 if (id < 0) continue;
                 uint64_t ob = b, om = m;
                 if (id < 128) b |= 1ULL << id; else m |= 1ULL << (id - 128);
@@ -1930,6 +2984,10 @@ static int fast_check_biomes(SsaEnv *env, CondCache *cache, Range r, int dim,
         }
     }
     free(memo);
+#ifdef CB_ON
+    free(map.keep); free(map.done); free(map.sq.keep); free(map.sq.done);
+#endif
+    if (bg) bg_free(bg);
     if (ret == -2)
         ret = (!FCB_DONE_NEG() && FCB_REQ_OK() && FCB_ANY_OK()) ? 1 : 0;
     if (stop && *stop) ret = 0;
@@ -1938,6 +2996,436 @@ static int fast_check_biomes(SsaEnv *env, CondCache *cache, Range r, int dim,
 #undef FCB_ANY_OK
 #undef FCB_ALIVE
     return ret;
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ * (bio) getBiomeCenters() for the 1.18+ overworld, same answer, faster:
+ *  - candidates: the same getBiomeParaLimits test per cell, each climate summed
+ *    octave pair by octave pair and decided as soon as the partial sum ± what
+ *    the remaining octaves can add is surely in or surely out (sdp_decide);
+ *  - the noises built on demand (env_bn), no applySeed;
+ *  - the flood fill (same LIFO order, same tolerance walk) tests "is it the
+ *    biome?" with the pruned sampler (an impossible cell is not the biome).
+ * disk != NULL: the cells whose centre is not strictly within the disk
+ * (getBiomeCentersDisk) are neither candidates nor crossed.
+ * ═══════════════════════════════════════════════════════════════════════════ */
+#define BC_PMAX 1.08                        /* as PERLIN_ABS_MAX (biomenoise.c) */
+/* the sum of the octave amplitudes of climate k (A + B), from its definition
+ * (the octaves are built on demand: their own amplitude may not be set yet) */
+static double bc_amp_sum(int k)
+{
+    static const double a_t[] = {1.5, 0, 1, 0, 0, 0}, a_h[] = {1, 1, 0, 0, 0, 0};
+    static const double a_c[] = {1, 1, 2, 2, 2, 1, 1, 1, 1}, a_e[] = {1, 1, 0, 1, 1};
+    static const double a_w[] = {1, 2, 1, 0, 0, 0};
+    static const double persist_ini[] = { 0, 1, 2./3, 4./7, 8./15, 16./31, 32./63, 64./127, 128./255, 256./511 };
+    const double *a; int len;
+    switch (k) {
+    case NP_TEMPERATURE: a = a_t; len = 6; break;
+    case NP_HUMIDITY: a = a_h; len = 6; break;
+    case NP_CONTINENTALNESS: a = a_c; len = 9; break;
+    case NP_EROSION: a = a_e; len = 5; break;
+    default: a = a_w; len = 6; break;
+    }
+    double persist = persist_ini[len], s = 0;
+    for (int i = 0; i < len; i++, persist *= 0.5)
+        s += a[i] * persist;
+    return 2 * s * (1 + 1e-12);
+}
+#ifndef BC_FLOOD_XF
+#define BC_FLOOD_XF SAMPLE_SSA_SCATTERED    /* measured faster than the switch gradient here */
+#endif
+#ifndef BC_BLOCK
+#define BC_BLOCK 16                         /* 1:4 cells */
+#endif
+#ifndef BC_MINPTS
+#define BC_MINPTS 4                         /* grid cells for a block bound to pay */
+#endif
+static int sdp_decide(const DoublePerlinNoise *dp, double x, double z, int lo, int hi,
+                      int k, void (*need)(void *, int), void *nctx)
+{
+    const double f = 337.0 / 331.0;
+    if (need) need(nctx, k | (1 << 4));
+    const OctaveNoise *oa = &dp->octA, *ob = &dp->octB;
+    int na = oa->octcnt, nb = ob->octcnt, n = na > nb ? na : nb;
+    double pa[16], pb[16], rem = 0, s = 0, A = dp->amplitude * 10000.0;
+    rem = bc_amp_sum(k);
+    const double xb = x * f, zb = z * f;
+    for (int i = 0; i < n; i++) {
+        if (need && i) need(nctx, k | ((i + 1) << 4));
+        if (i < na) {
+            const PerlinNoise *p = oa->octaves + i;
+            double lf = p->lacunarity;
+            pa[i] = samplePerlinScattered(p, maintainPrecision(x * lf), 0, maintainPrecision(z * lf));
+            s += p->amplitude * pa[i]; rem -= p->amplitude;
+        }
+        if (i < nb) {
+            const PerlinNoise *p = ob->octaves + i;
+            double lf = p->lacunarity;
+            pb[i] = samplePerlinScattered(p, maintainPrecision(xb * lf), 0, maintainPrecision(zb * lf));
+            s += p->amplitude * pb[i]; rem -= p->amplitude;
+        }
+        if (i + 1 < n) {
+            double r = (rem > 0 ? rem : 0) * BC_PMAX;
+            double vl = (s - r) * A, vh = (s + r) * A;
+            if (vh < (double)lo - 2 || vl > (double)hi + 2) return 0;
+            if (vl > (double)lo + 2 && vh < (double)hi - 2) return 1;
+        }
+    }
+    double va = 0, vb = 0;
+    for (int i = 0; i < na; i++) va += oa->octaves[i].amplitude * pa[i];
+    for (int i = 0; i < nb; i++) vb += ob->octaves[i].amplitude * pb[i];
+    double v = 0;
+    v += va;
+    v += vb;
+    int p = 10000 * (v * dp->amplitude);
+    return p >= lo && p <= hi;
+}
+
+typedef struct { int i, j, d; } BcEntry;
+
+#ifdef CB_ON
+/* (23/12) which cells of an area are the biome, by tiles of 8 × 8 cells read whole the first time (fcb_tile) */
+typedef struct { uint64_t *is, *unsure; uint8_t *done; int nx; SsaEnv *env; const CbPlan *plan; } BcMap;
+static inline int bc_map_is(BcMap *M, const BiomeNoise *bn, void (*need)(void *, int), void *nctx, const BiomePrune *bp,
+                            const Range *r, int match, int i, int j)       /* 1 / 0, -1: the exact sampler says */
+{
+    const int k = (j >> 3) * M->nx + (i >> 3);
+    if (!M->done[k]) {
+        double cx[8], cz[8];
+        const int bi = i & ~7, bj = j & ~7;
+        for (int q = 0; q < 8; q++) { cx[q] = (double)r->x + bi + q; cz[q] = (double)r->z + bj + q; }
+        uint64_t all = ~0ULL, is = 0, un = 0;
+        if (r->sx - bi < 8) all &= 0x0101010101010101ULL * ((1u << (r->sx - bi)) - 1);
+        if (r->sz - bj < 8) all &= (1ULL << (8 * (r->sz - bj))) - 1;
+        int16_t ids[64];
+        all = fcb_tile(M->env, bn, need, nctx, bp, M->plan, 1u, 4, cx, cz, all, r->y, ids);
+        for (; all; all &= all - 1) {
+            const int q = __builtin_ctzll(all);
+            if (ids[q] == match) is |= 1ULL << q;
+            else if (ids[q] < 0) un |= 1ULL << q;
+        }
+        M->is[k] = is; M->unsure[k] = un; M->done[k] = 1;
+    }
+    const int q = (j & 7) * 8 + (i & 7);
+    return (M->unsure[k] >> q) & 1 ? -1 : (int)((M->is[k] >> q) & 1);
+}
+#else
+typedef struct { int nx; } BcMap;
+#endif
+
+static int bc_flood(const BiomeNoise *bn, uint64_t sha, const BiomePrune *bp,
+                    void (*need)(void *, int), void *nctx, int *ids, BcEntry **pq, size_t *pcap,
+                    Range r, int match, int tol, int i, int j, Pos *p, int surface, BcMap *map)
+{
+    BcEntry *queue = *pq;
+    int qn = 1;
+    queue->i = i; queue->j = j; queue->d = 0;
+    int64_t sumx = 0, sumz = 0;
+    int n = 0;
+    while (--qn >= 0) {
+        int d = queue[qn].d;
+        i = queue[qn].i;
+        j = queue[qn].j;
+        int k = j * r.sx + i;
+        int id = ids[k];
+        if (id == INT_MAX)
+            continue;
+        ids[k] = INT_MAX;
+        int x = r.x + i, z = r.z + j;
+#ifdef CB_ON
+        const int known = map ? bc_map_is(map, bn, need, nctx, bp, &r, match, i, j) : -1;
+        if (known >= 0) id = known ? match : -2;
+        else
+#endif
+        id = ssa_biome_at_bn(bn, sha, bp, 1u, 4, x,
+                             surface ? surf_cell_y(bn, need, nctx, 4, x, z) : r.y, z, BC_FLOOD_XF, need, nctx);
+        if (id == match) {
+            sumx += x; sumz += z;
+            n++;
+            d = 0;
+        } else {
+            if (++d >= tol)
+                continue;
+        }
+        BcEntry next[] = { {i,j-1,d}, {i,j+1,d}, {i-1,j,d}, {i+1,j,d} };
+        for (k = 0; k < 4; k++) {
+            i = next[k].i; j = next[k].j;
+            if (i < 0 || i >= r.sx || j < 0 || j >= r.sz)
+                continue;
+            if (ids[j * r.sx + i] == INT_MAX)
+                continue;
+            if ((size_t)qn >= *pcap) {          /* (cubiomes' stack of sx*sz can overflow) */
+                size_t nc = *pcap * 2;
+                BcEntry *q2 = (BcEntry *)realloc(queue, nc * sizeof(BcEntry));
+                if (!q2) { *pq = queue; return 0; }
+                queue = q2; *pq = q2; *pcap = nc;
+            }
+            queue[qn++] = next[k];
+        }
+    }
+    *pq = queue;
+    if (n) {
+        p->x = (int) round((sumx / (double)n + 0.5) * r.scale);
+        p->z = (int) round((sumz / (double)n + 0.5) * r.scale);
+    }
+    return n;
+}
+
+/* -1: not applicable (the caller uses cubiomes' getBiomeCenters) */
+static int ssa_biome_centers(SsaEnv *env, CondCache *cache, Pos *pos, int nmax, Range r,
+                             int match, int minsiz, int tol, const int64_t *disk, int surface)
+{
+    if (env->mc < MC_1_18 || r.scale != 4)
+        return -1;
+    void (*need)(void *, int); void *nctx;
+    const BiomeNoise *bn = env_bn(env, &need, &nctx);
+    if (bn->nptype != -1)
+        return -1;
+    if (!cache->bp_state) {
+        uint64_t bb = 0, mm = 0;
+        if (match >= 0 && match < 64) bb = 1ULL << match;
+        else if (match >= 128 && match < 192) mm = 1ULL << (match - 128);
+        if (bb | mm) cache_setup_prune(cache, env->mc, bb, mm);
+        else cache->bp_state = -1;
+    }
+    const BiomePrune *bp = cache->bp_state > 0 ? &cache->bp : NULL;
+    if (minsiz <= 0) minsiz = 1;
+    if (tol <= 0) tol = 1;
+    int step = tol;
+    size_t ncell = (size_t)r.sx * r.sz;
+    int *ids = (int *)malloc(ncell * sizeof(int));
+    size_t qcap = ncell + 16;
+    BcEntry *queue = (BcEntry *)malloc(qcap * sizeof(BcEntry));
+    if (!ids || !queue) { free(ids); free(queue); return -1; }
+    memset(ids, -1, ncell * sizeof(int));
+    const int *lim = getBiomeParaLimits(env->mc, match);
+    if (!lim) {                             /* a biome this version doesn't have (cubiomes crashed) */
+        free(ids); free(queue);
+        return 0;
+    }
+    static const int para[] = { NP_TEMPERATURE, NP_HUMIDITY, NP_EROSION, NP_CONTINENTALNESS, NP_WEIRDNESS };
+    if (tol == 1)
+        step = 1 + floor(sqrt(minsiz) * 0.5);
+    volatile int *stop = env->stop_flag;
+    /* blocks of BC_BLOCK × BC_BLOCK cells: the exact bounds of each limited
+     * climate over the block decide all its grid cells at once when they are
+     * surely out (-2) or surely in for every climate (-1 stays) */
+    int BB = BC_BLOCK;
+    BcMap *mp = NULL;
+#ifdef CB_ON
+    BcMap map = {0};
+    if (bp && !surface) {                       /* (23/12) */
+        map.nx = (r.sx + 7) >> 3; map.env = env; map.plan = cache->plan;
+        const size_t nt = (size_t)map.nx * ((r.sz + 7) >> 3);
+        map.is = (uint64_t *)malloc(nt * sizeof(uint64_t)); map.unsure = (uint64_t *)malloc(nt * sizeof(uint64_t));
+        map.done = (uint8_t *)calloc(nt, 1);
+        if (map.is && map.unsure && map.done) mp = &map;
+    }
+    /* (23/12) the candidates by tiles of 8 × 8 grid cells: each climate of the 64 at once (cb_range), the ones too
+     * close to a limit one by one (sdp_decide); before, by squares of 8 × 8 tiles' cells (cb_squares) */
+    const int ts = 8 * step, sq = 64 * step;
+    for (int bj = 0; bj < r.sz; bj += sq) {
+        if (stop && *stop) break;
+        for (int bi = 0; bi < r.sx; bi += sq) {
+            int64_t work = 0;
+            uint64_t sqk = ~0ULL;
+            double X[8], Z[8];
+            if (r.sx - bi > 2 * ts || r.sz - bj > 2 * ts) {
+                float a_[64], b_[64];
+                for (int q = 0; q < 8; q++) { X[q] = (double)r.x + bi + q * ts + 3.5 * step; Z[q] = (double)r.z + bj + q * ts + 3.5 * step; }
+                for (int k = 0; k < 5 && sqk; k++) {
+                    const int *plim = lim + 2 * para[k];
+                    if (plim[0] == INT_MIN && plim[1] == INT_MAX) continue;
+                    CbSpec s = { para[k], -1, 0, plim[0] == INT_MIN ? -INFINITY : plim[0] - 1.0, plim[1] == INT_MAX ? INFINITY : plim[1] + 1.0,
+                                 need ? NULL : &bn->climate[para[k]], 0, {0}, {0} };
+                    sqk = cb_squares(env, &s, X, Z, 3.5 * step + 1e-3, sqk, &work, a_, b_);
+                }
+            }
+            for (int tj = bj; tj < bj + sq && tj < r.sz; tj += ts)
+                for (int ti = bi; ti < bi + sq && ti < r.sx; ti += ts) {
+                    uint64_t all = ~0ULL;
+                    const int nx = (r.sx - ti + step - 1) / step, nz = (r.sz - tj + step - 1) / step;
+                    if (nx < 8) all &= 0x0101010101010101ULL * ((1u << nx) - 1);
+                    if (nz < 8) all &= (1ULL << (8 * nz)) - 1;
+                    uint64_t keep = (sqk >> (((tj - bj) / ts) * 8 + (ti - bi) / ts)) & 1 ? all : 0;
+                    for (int q = 0; q < 8; q++) { X[q] = (double)r.x + ti + q * step; Z[q] = (double)r.z + tj + q * step; }
+                    for (int k = 0; k < 5 && keep; k++) {
+                        const int *plim = lim + 2 * para[k];
+                        if (plim[0] == INT_MIN && plim[1] == INT_MAX) continue;
+                        CbSpec s = { para[k], -1, 0, plim[0] == INT_MIN ? -INFINITY : plim[0], plim[1] == INT_MAX ? INFINITY : plim[1],
+                                     need ? NULL : &bn->climate[para[k]], 0, {0}, {0} };
+                        uint64_t in, und = cb_range(env, &s, X, Z, 0, keep, &in, &work, NULL, NULL);
+                        for (uint64_t b = und; b; b &= b - 1) {
+                            const int q = __builtin_ctzll(b);
+                            if (need) need(nctx, para[k]);
+                            if (sdp_decide(&bn->climate[para[k]], X[q & 7], Z[q >> 3], plim[0], plim[1], para[k], need, nctx)) in |= 1ULL << q;
+                        }
+                        keep = in;
+                    }
+                    for (uint64_t b = all & ~keep; b; b &= b - 1) {
+                        const int q = __builtin_ctzll(b);
+                        ids[(size_t)(tj + (q >> 3) * step) * r.sx + ti + (q & 7) * step] = -2;
+                    }
+                }
+        }
+    }
+    BB = r.sz + r.sx;                           /* (done) */
+#endif
+    for (int bj = 0; bj < r.sz && BB == BC_BLOCK; bj += BB) {
+        if (stop && *stop) break;
+        for (int bi = 0; bi < r.sx; bi += BB) {
+            int i0 = (bi + step - 1) / step * step, j0 = (bj + step - 1) / step * step;
+            int i1 = bi + BB - 1 < r.sx - 1 ? bi + BB - 1 : r.sx - 1;
+            int j1 = bj + BB - 1 < r.sz - 1 ? bj + BB - 1 : r.sz - 1;
+            if (i0 > i1 || j0 > j1) continue;           /* no grid cell in this block */
+            int npts = ((i1 - i0) / step + 1) * ((j1 - j0) / step + 1);
+            int out = 0, allin = 1;
+            uint8_t chk = 0;                            /* climates to test cell by cell */
+            if (npts >= BC_MINPTS) {
+                for (int k = 0; k < 5 && !out; k++) {
+                    const int *plim = lim + 2 * para[k];
+                    if (plim[0] == INT_MIN && plim[1] == INT_MAX)
+                        continue;
+                    if (need) need(nctx, para[k]);
+                    double l, h;
+                    ssaDoublePerlinBound(&bn->climate[para[k]], (r.x + i0) * r.scale / 4.0,
+                                         (r.x + i1) * r.scale / 4.0, 0, 0, (r.z + j0) * r.scale / 4.0,
+                                         (r.z + j1) * r.scale / 4.0, &l, &h);
+                    l *= 10000.0; h *= 10000.0;
+                    if (h < (double)plim[0] - 2 || l > (double)plim[1] + 2) out = 1;
+                    else if (!(l > (double)plim[0] + 2 && h < (double)plim[1] - 2)) { allin = 0; chk |= 1 << k; }
+                }
+            } else {
+                allin = 0; chk = 0x1f;
+            }
+            if (out) {
+                for (int j = j0; j <= j1; j += step)
+                    for (int i = i0; i <= i1; i += step)
+                        ids[j * r.sx + i] = -2;
+                continue;
+            }
+            if (allin) continue;
+            for (int j = j0; j <= j1; j += step) {
+                for (int i = i0; i <= i1; i += step) {
+                    for (int k = 0; k < 5; k++) {
+                        if (!((chk >> k) & 1)) continue;
+                        const int *plim = lim + 2 * para[k];
+                        if (plim[0] == INT_MIN && plim[1] == INT_MAX)
+                            continue;
+                        double px = (r.x + i) * r.scale / 4.0;
+                        double pz = (r.z + j) * r.scale / 4.0;
+                        if (!sdp_decide(&bn->climate[para[k]], px, pz, plim[0], plim[1], para[k], need, nctx)) {
+                            ids[j * r.sx + i] = -2;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (disk) {
+        for (int j = 0; j < r.sz; j++) {
+            int64_t dz = (int64_t)(r.z + j) * r.scale + r.scale / 2 - disk[1];
+            for (int i = 0; i < r.sx; i++) {
+                int64_t dx = (int64_t)(r.x + i) * r.scale + r.scale / 2 - disk[0];
+                if (dx*dx + dz*dz >= disk[2])
+                    ids[j * r.sx + i] = INT_MAX;
+            }
+        }
+    }
+    uint64_t sha = 0;                       /* scale 4: no Voronoi */
+    int n = 0;
+    for (int j = 0; j < r.sz && n < nmax; j += step) {
+        for (int i = 0; i < r.sx; i += step) {
+            if (ids[j * r.sx + i] != -1)
+                continue;
+            Pos center;
+            int area = bc_flood(bn, sha, bp, need, nctx, ids, &queue, &qcap, r, match, tol, i, j, &center, surface, mp);
+            if (area >= minsiz) {
+                pos[n] = center;
+                if (++n >= nmax)
+                    break;
+            }
+        }
+    }
+    free(ids); free(queue);
+#ifdef CB_ON
+    free(map.is); free(map.unsure); free(map.done);
+#endif
+    return n;
+}
+
+/* (bio) the 1.17- overworld layers: a reusable work buffer for checkForBiomes /
+ * genBiomes, per thread. cubiomes allocates it with calloc at every call: a
+ * memset of megabytes per seed (74 % of a 1.16 « mushroom ±1000 » filter). The
+ * layers write every cell before reading it — checked: 6 000 random filters
+ * (1.7 – 1.17, every scale, exclusions) give the same answer whatever the
+ * buffer holds. NULL (cubiomes allocates) for the other generators. */
+static __thread int *g_lcache;
+static __thread size_t g_lcache_n;
+static int *layer_cache(const Generator *g, Range r, int dim)
+{
+    if (!(g->mc <= MC_1_17 && g->mc > MC_B1_7 && dim == DIM_OVERWORLD))
+        return NULL;
+    size_t n = getMinCacheSize(g, r.scale, r.sx, r.sy > 0 ? r.sy : 1, r.sz);
+    const Layer *en = getLayerForScale(g, r.scale);
+    size_t n2 = en ? getMinLayerCacheSize(en, r.sx, r.sz) : 0;
+    if (n2 > n) n = n2;
+    if (n == 0) return NULL;
+    n += 64;
+    if (n > g_lcache_n) {
+        int *p = (int *)realloc(g_lcache, n * sizeof(int));
+        if (!p) return NULL;
+        g_lcache = p; g_lcache_n = n;
+    }
+    return g_lcache;
+}
+
+/* (q504) the biome filter with « Surface »: every cell at its approximate terrain height
+ * (1.18+ overworld), coarse grid first, stop as soon as the answer is known (as
+ * disk_check_biomes; the disk too when rmax_sq). */
+static int surface_check_biomes(SsaEnv *env, Range r, const BiomeFilter *bf, int64_t rmax_sq,
+                                int32_t at_x, int32_t at_z)
+{
+    volatile int *stop = env->stop_flag;
+    void (*need)(void *, int); void *nctx;
+    const BiomeNoise *bn = env_bn(env, &need, &nctx);
+    uint64_t sha = (bn == &env->g.bn) ? env->g.sha : (r.scale == 1 ? getVoronoiSHA(env->seed) : 0);
+    const uint64_t breq = bf->biomeToFind, mreq = bf->biomeToFindM;
+    const uint64_t bexc = bf->biomeToExcl, mexc = bf->biomeToExclM;
+    const uint64_t bany = bf->biomeToPick, many = bf->biomeToPickM;
+    const int has_exc = (bexc | mexc) != 0;
+    uint64_t b = 0, m = 0;
+#define SCB_NEG()  (((b & bexc) | (m & mexc)) != 0)
+#define SCB_OK()   ((b & breq) == breq && (m & mreq) == mreq && \
+                    ((bany | many) == 0 || (b & bany) || (m & many)))
+    if (!has_exc && SCB_OK())
+        return 1;
+    int top = 1;
+    while (top < 16 && top * 2 <= (r.sx > r.sz ? r.sx : r.sz)) top *= 2;
+    int polls = 0;
+    for (int st = top; st >= 1; st >>= 1) {
+        for (int j = 0; j < r.sz; j += st) {
+            if (stop && (++polls & 63) == 0 && *stop) return 0;
+            for (int i = 0; i < r.sx; i += st) {
+                if (st < top && (i % (2*st)) == 0 && (j % (2*st)) == 0)
+                    continue;                       /* seen at a coarser step */
+                if (rmax_sq && !cell_in_disk((int64_t)r.x + i, (int64_t)r.z + j, r.scale,
+                                             at_x, at_z, rmax_sq))
+                    continue;
+                int x = r.x + i, z = r.z + j;
+                int y = surf_cell_y(bn, need, nctx, r.scale, x, z);
+                int id = ssa_biome_at_bn(bn, sha, NULL, 0, r.scale, x, y, z, 0, need, nctx);
+                if (id < 0) continue;
+                if (id < 128) b |= 1ULL << id; else m |= 1ULL << (id - 128);
+                if (SCB_NEG()) return 0;
+                if (!has_exc && SCB_OK()) return 1;
+            }
+        }
+    }
+    return SCB_OK() ? 1 : 0;
+#undef SCB_NEG
+#undef SCB_OK
 }
 
 /* q440: checkForBiomes restricted to the disk of a radial area (any version /
@@ -1972,7 +3460,7 @@ static int disk_check_biomes(Generator *g, Range r, int dim, uint64_t seed,
     if (layered) {
         /* nothing excluded: the disk is inside its box, so the box failing
          * (checkForBiomes and its layer pruning, the old cost) fails it too */
-        if (!has_exc && checkForBiomes(g, NULL, r, dim, seed, bf, (volatile char*)stop) <= 0)
+        if (!has_exc && checkForBiomes(g, layer_cache(g, r, dim), r, dim, seed, bf, (volatile char*)stop) <= 0)
             return 0;
         if (!has_exc) {                             /* the inscribed square */
             int64_t s = r.scale;
@@ -1988,13 +3476,14 @@ static int disk_check_biomes(Generator *g, Range r, int dim, uint64_t seed,
                     int64_t dx = X * s - at_x, dz = Z * s - at_z;
                     inside = dx*dx + dz*dz < rmax_sq;
                 }
-                if (inside && checkForBiomes(g, NULL, q, dim, seed, bf, (volatile char*)stop) > 0)
+                if (inside && checkForBiomes(g, layer_cache(g, q, dim), q, dim, seed, bf, (volatile char*)stop) > 0)
                     return 1;
             }
         }
-        int *ids = allocCache(g, r);
+        int *lc = layer_cache(g, r, dim);
+        int *ids = lc ? lc : allocCache(g, r);
         if (!ids) return 0;
-        if (genBiomes(g, ids, r)) { free(ids); return 0; }
+        if (genBiomes(g, ids, r)) { if (!lc) free(ids); return 0; }
         int ret = -2;
         for (int j = 0; j < r.sz && ret == -2; j++)
             for (int i = 0; i < r.sx; i++) {
@@ -2007,11 +3496,56 @@ static int disk_check_biomes(Generator *g, Range r, int dim, uint64_t seed,
                 if (DCB_NEG()) { ret = 0; break; }
                 if (!has_exc && DCB_OK()) { ret = 1; break; }
             }
-        free(ids);
+        if (!lc) free(ids);
         if (stop && *stop) return 0;
         if (ret != -2) return ret;
         return DCB_OK() ? 1 : 0;
     }
+#ifdef CB_ON
+    const int end_ = dim == DIM_END && g->mc >= MC_1_9 && (r.scale == 4 || r.scale == 16);
+    if ((end_ || (dim == DIM_NETHER && g->mc >= MC_1_16_1 && r.scale >= 4)) && r.sx * r.sz >= 8) {     /* (23/12) by tiles, spread over the area */
+        for (int e = 0; e < 5; e++) {                /* a few cells first: they often settle it */
+            static const double fx[5] = {0.5, 0.2, 0.8, 0.2, 0.8}, fz[5] = {0.5, 0.2, 0.8, 0.8, 0.2};
+            const int X = r.x + (int)(fx[e] * r.sx), Z = r.z + (int)(fz[e] * r.sz);
+            if (!cell_in_disk(X, Z, r.scale, at_x, at_z, rmax_sq)) continue;
+            if (end_ && e == 2) break;              /* (an End cell costs a third of a tile) */
+            const int id = end_ ? getBiomeAt(g, r.scale, X, r.y, Z)
+                                : getNetherBiome(&g->nn, X * (r.scale / 4), 0, Z * (r.scale / 4), NULL);
+            if (id < 0) continue;
+            if (id < 128) b |= 1ULL << id; else m |= 1ULL << (id - 128);
+            if (DCB_NEG()) return 0;
+            if (!has_exc && DCB_OK()) return 1;
+        }
+        const int tx = (r.sx + 7) / 8, tz = (r.sz + 7) / 8;
+        const int64_t nt = (int64_t)tx * tz;
+        int64_t step = (int64_t)(nt * 0.618034) | 1, ga = nt, gb = step, at = 0;
+        while (gb) { int64_t c = ga % gb; ga = gb; gb = c; }
+        if (ga != 1) step = 1;
+        for (int64_t t = 0; t < nt; t++, at = (at + step) % nt) {
+            if (stop && *stop) return 0;
+            int part[256]; uint64_t pb = 0, pm = 0;  /* (genBiomes: 64 and its own room) */
+            const int ox = 8 * (int)(at % tx), oz = 8 * (int)(at / tx);
+            Range q = r;
+            q.x = r.x + ox; q.z = r.z + oz; q.sy = 1;
+            q.sx = r.sx - ox < 8 ? r.sx - ox : 8; q.sz = r.sz - oz < 8 ? r.sz - oz : 8;
+            uint64_t in = 0;
+            for (int i = 0; i < q.sx * q.sz; i++)
+                if (cell_in_disk((int64_t)q.x + i % q.sx, (int64_t)q.z + i / q.sx, r.scale, at_x, at_z, rmax_sq))
+                    in |= 1ULL << i;
+            if (!in) continue;
+            if (end_) { if (genBiomes(g, part, q)) continue; }
+            else cb_nether_grid(&g->nn, part, q);
+            for (uint64_t w = in; w; w &= w - 1) {
+                const int id = part[__builtin_ctzll(w)];
+                if (id < 128) pb |= 1ULL << id; else pm |= 1ULL << (id - 128);
+            }
+            b |= pb; m |= pm;
+            if (DCB_NEG()) return 0;
+            if (!has_exc && DCB_OK()) return 1;
+        }
+        return (!DCB_NEG() && DCB_OK()) ? 1 : 0;
+    }
+#endif
     Range one = r;
     one.sx = one.sz = 1; one.sy = 1;
     int *cache = allocCache(g, one);
@@ -2059,8 +3593,32 @@ typedef struct {
     int64_t rmax_sq;
     Pos *out; int *nout; int cap;   /* yield: accepted positions (nullable) */
     int fast;                       /* p92: ssa_biome_at (1.18+ overworld) */
-    const BiomePrune *bp; uint32_t alive;
+    const BiomePrune *bp; uint32_t alive; const struct CbPlan *plan;
+    const BiomeNoise *bn; uint64_t sha;            /* (bio) fast: the noise (env_bn) */
+    void (*need)(void *, int); void *nctx;
+    int mode;                                      /* (bio) CondCache.ms_mode */
+    int surface;                                   /* (q504) at the cell's approximate surface */
+    SsaEnv *env;                                   /* (23/12) monte_pre (NULL: sample by sample) */
+    int known;                                     /* (23/12) this sample's answer, already known (else -1) */
 } MonteData;
+
+/* a sample of an included biome: counted (and its position kept) */
+static inline int monte_count(MonteData *d, int scale, int x, int z) {
+    d->xsum += (int64_t)x * scale;
+    d->zsum += (int64_t)z * scale;
+    if (d->out && *d->nout < d->cap) {
+        d->out[*d->nout].x = x * scale; d->out[*d->nout].z = z * scale; (*d->nout)++;
+    }
+    d->n++;
+    return 1;
+}
+
+/* does this biome count (included, not excluded)? */
+static inline int monte_wanted(const MonteData *d, int id) {
+    for (int i = 0; i < d->n_excl; i++) if (d->excl[i] == id) return 0;
+    for (int i = 0; i < d->n_incl; i++) if (d->incl[i] == id) return 1;
+    return 0;
+}
 
 static int monte_eval(Generator *g, int scale, int x, int y, int z, void *data) {
     MonteData *d = (MonteData*)data;
@@ -2078,25 +3636,21 @@ static int monte_eval(Generator *g, int scale, int x, int y, int z, void *data) 
     /* Use y from the range as cubiomes-viewer does (was hardcoded 320 before
      * which is above the world ceiling and gave garbage biome IDs). */
     int id;
+    if (d->known >= 0)
+        return d->known ? monte_count(d, scale, x, z) : 0;
+    if (d->fast && d->mode == 3)
+        return monte_count(d, scale, x, z);   /* (bio) every biome there can be is included */
     if (d->fast) {
-        id = ssa_biome_at(g, d->bp, d->alive, scale, x, y, z, SAMPLE_SSA_SCATTERED);
-        if (id == -2) return 0;            /* neither included nor excluded */
+        if (d->surface)
+            y = surf_cell_y(d->bn, d->need, d->nctx, scale, x, z);
+        id = ssa_biome_at_bn(d->bn, d->sha, d->bp, d->alive, scale, x, y, z, SAMPLE_SSA_SCATTERED,
+                             d->need, d->nctx);
+        if (id == -2)                         /* (bio) mode 2: none of the others, an included one */
+            return d->mode == 2 ? monte_count(d, scale, x, z) : 0;
     } else {
-        id = getBiomeAt(g, scale, x, y, z);
+        id = ssaBiomeAtOld(g, scale, x, y, z);   /* (vil) getBiomeAt, ≤ 1.17 faster */
     }
-    for (int i = 0; i < d->n_excl; i++) if (d->excl[i] == id) return 0;
-    for (int i = 0; i < d->n_incl; i++) {
-        if (d->incl[i] == id) {
-            d->xsum += (int64_t)x * scale;
-            d->zsum += (int64_t)z * scale;
-            if (d->out && *d->nout < d->cap) {
-                d->out[*d->nout].x = x * scale; d->out[*d->nout].z = z * scale; (*d->nout)++;
-            }
-            d->n++;
-            return 1;
-        }
-    }
-    return 0;
+    return monte_wanted(d, id) ? monte_count(d, scale, x, z) : 0;
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -2116,6 +3670,9 @@ typedef struct {
     int32_t  at_x, at_z;
     int64_t  rmax_sq;
     Pos *out; int *nout; int cap;   /* yield: accepted positions (nullable) */
+    const ClimExtras *xe;           /* (18/12) extra climates (nullable) */
+    SsaEnv *env; int nmax; uint32_t omask;      /* (23/12) monte_noise_pre (NULL: sample by sample) */
+    int known;                      /* (23/12) this sample's answer, already known (else -1) */
 } MonteNoiseData;
 
 static int monte_noise_eval(Generator *g, int scale, int x, int y, int z, void *data) {
@@ -2128,9 +3685,15 @@ static int monte_noise_eval(Generator *g, int scale, int x, int y, int z, void *
     }
     (void)g;
     /* p93: scattered samples → table-gradient Perlin (same value, ~4× faster) */
+    int ok;
+    if (d->known >= 0) ok = d->known;
+    else {
     double v = sampleDoublePerlinScattered(d->dp, x, 0, z) * 10000.0;
-    int ok = (v > d->vmin && v < d->vmax);
+    ok = (v > d->vmin && v < d->vmax);
     if (d->invert) ok = !ok;
+    }
+    if (d->known < 0 && ok && d->xe && d->xe->n && !clim_extras_ok(d->xe, x, z))
+        ok = 0;                         /* (18/12) an extra climate out of its range */
     if (ok) {
         d->xsum += (int64_t)x * scale;
         d->zsum += (int64_t)z * scale;
@@ -2142,6 +3705,188 @@ static int monte_noise_eval(Generator *g, int scale, int x, int y, int z, void *
     }
     return 0;
 }
+/* (23/12) monteCarloBiomes with its samples taken by groups: the same draws in the same order, the same
+ * decisions after each one. pre(data, scale, x, y, z, n, known) answers together the samples it can
+ * (known[i] = 0 / 1; -1: eval does it, only if the test gets that far). */
+double inverf(double x);
+void wilson(double n, double p, double z, double *lo, double *hi);
+/* The decision after m samples, x of them good: the same comparisons as monteCarloBiomes, kept by (coverage,
+ * confidence, number of cells): for each m, 0 … rej[m] good ones say no and acc[m] … m say yes (every x was
+ * tried when the row was made; a row that is not made that way is marked: compared as before). */
+#define MD_ROWS 512
+typedef struct {
+    double cov, conf; size_t n; int used, rows;
+    double z, wlo, whi;
+    int16_t rej[MD_ROWS + 1], acc[MD_ROWS + 1];
+    int first;                                  /* samples before the first possible « no » (all bad), ≤ 64 */
+} MonteDec;
+static inline int md_code(const MonteDec *D, double m, double x)        /* 0 / 1: decided; -1: go on */
+{
+    double per_m = 1.0 / m, lo, hi;
+    wilson(m, x * per_m, D->z, &lo, &hi);
+    if (lo - per_m > D->cov) return 1;
+    if (hi + per_m < D->cov) return 0;
+    if (hi - lo < D->whi - D->wlo) return x * per_m > D->cov;
+    return -1;
+}
+static void md_row(MonteDec *D)
+{
+    const int m = ++D->rows;
+    int a = -1, b = m + 1, ok = 1;
+    for (int x = 0; x <= m; x++) {
+        const int c = md_code(D, m, x);
+        if (c == 0) { if (a != x - 1 || b <= m) ok = 0; a = x; }
+        else if (c == 1) { if (b > m) b = x; }
+        else if (b <= m) ok = 0;
+    }
+    D->rej[m] = ok ? (int16_t)a : -2; D->acc[m] = (int16_t)b;
+}
+static MonteDec *md_get(double cov, double conf, size_t n)
+{
+    static __thread MonteDec *T; static __thread int next;
+    if (!T && !(T = (MonteDec *)calloc(8, sizeof(MonteDec)))) return NULL;
+    for (int i = 0; i < 8; i++)
+        if (T[i].used && T[i].cov == cov && T[i].conf == conf && T[i].n == n) return &T[i];
+    MonteDec *D = &T[next];
+    next = (next + 1) & 7;
+    D->cov = cov; D->conf = conf; D->n = n; D->used = 1; D->rows = 0;
+    D->z = sqrt(2.0) * inverf(conf);
+    wilson(D->z * sqrt(n), cov, D->z, &D->wlo, &D->whi);
+    for (D->first = 1; D->first < 64 && md_code(D, D->first, 0) < 0; D->first++) {}
+    return D;
+}
+static int ssa_monte(Generator *g, Range r, uint64_t *rng, double coverage, double confidence,
+                     int (*eval)(Generator *g, int scale, int x, int y, int z, void *), void *data, int *known,
+                     void (*pre)(void *data, int scale, const int *x, int y, const int *z, int n, int8_t *known))
+{
+    if (r.sy == 0) r.sy = 1;
+    if (!pre || r.sy != 1)
+        return monteCarloBiomes(g, r, rng, coverage, confidence, eval, data);
+    struct cell { int x, z; } *buf = NULL;
+    const size_t n = (size_t)r.sx * r.sz;
+    MonteDec *D = md_get(coverage, confidence, n);
+    if (!D) return monteCarloBiomes(g, r, rng, coverage, confidence, eval, data);
+    const double wn = D->z * sqrt(n);
+    if (n < 4 * wn && n < INT_MAX) {
+        buf = (struct cell *)malloc(n * sizeof(*buf));
+        if (!buf) return monteCarloBiomes(g, r, rng, coverage, confidence, eval, data);
+        size_t k = 0;
+        for (int j = 0; j < r.sz; j++) for (int i = 0; i < r.sx; i++, k++) { buf[k].x = i; buf[k].z = j; }
+    }
+    int X[64], Z[64]; int8_t kn[64];
+    int have = 0, at = 0, group = (D->first + 7) & ~7;
+    size_t i = 0, drawn = 0;
+    int m = 0, x = 0;
+    int ret = 1;
+    for (i = 0; i < n; i++) {
+        if (at == have) {
+            for (have = 0; have < group && drawn < n; have++, drawn++) {
+                struct cell t;
+                if (buf) {
+                    int j = (int)(n - drawn), k = nextInt(rng, j);
+                    t = buf[k];
+                    if (k != j - 1) { buf[k] = buf[j - 1]; buf[j - 1] = t; }
+                } else {
+                    t.x = nextInt(rng, r.sx); (void)nextInt(rng, r.sy); t.z = nextInt(rng, r.sz);
+                }
+                X[have] = r.x + t.x; Z[have] = r.z + t.z;
+            }
+            pre(data, r.scale, X, r.y, Z, have, kn);
+            at = 0; group = drawn < 16 ? 8 : drawn < 48 ? 16 : 32;
+        }
+        *known = kn[at];
+        int status = eval(g, r.scale, X[at], r.y, Z[at], data);
+        at++;
+        if (status == -1) continue;
+        if (status == 1) x++;
+        else if (status != 0) { ret = 0; break; }
+        m++;
+        if (m <= MD_ROWS) {
+            while (D->rows < m) md_row(D);
+            if (D->rej[m] != -2) {
+                if (x <= D->rej[m]) { ret = 0; break; }
+                if (x >= D->acc[m]) { ret = 1; break; }
+                continue;
+            }
+        }
+        const int c = md_code(D, m, x);
+        if (c >= 0) { ret = c; break; }
+    }
+    if (i == n && ret == 1) ret = m > 0 && (double)x / m >= coverage - 1e-9;     /* (23/12) no cell in the circle: no */
+    free(buf);
+    *known = -1;
+    return ret;
+}
+
+/* the biome of the samples: where none of the biomes that count can be (cb_biome), known at once */
+static void monte_pre(void *data, int scale, const int *x, int y, const int *z, int n, int8_t *known)
+{
+    memset(known, -1, n);
+#ifdef CB_ON
+    MonteData *d = (MonteData *)data;
+    if (!d->env || !d->fast || !d->bp || d->mode == 3 || scale == 1 || d->bn->nptype != -1) return;
+    double X[CB_N], Z[CB_N], PX[CB_N], PZ[CB_N];
+    uint64_t keep = 0;
+    for (int i = 0; i < n; i++) {
+        X[i] = x[i]; Z[i] = z[i];
+        if (d->rmax_sq) {
+            int64_t dx = (int64_t)(x[i] * scale - d->at_x), dz = (int64_t)(z[i] * scale - d->at_z);
+            if (dx*dx + dz*dz >= d->rmax_sq) continue;
+        }
+        keep |= 1ULL << i;
+    }
+    const uint64_t in = keep;
+    if (!keep) return;
+    if (scale == 4) {
+        if (d->need) d->need(d->nctx, NP_SHIFT);
+        cb_shift(&d->bn->climate[NP_SHIFT], X, Z, n, PX, PZ);
+    } else {
+        const int s = scale / 4, mid = s / 2;
+        for (int i = 0; i < n; i++) { PX[i] = x[i] * s + mid; PZ[i] = z[i] * s + mid; }
+    }
+    int64_t work = 0;
+    int16_t ids[CB_N];
+    keep = cb_biome(d->env, d->need ? NULL : d->bn, d->bp, d->plan, d->alive, PX, PZ, n, keep, &work, d->bn, y, scale > 4, ids);
+    for (uint64_t b = in & ~keep; b; b &= b - 1) known[__builtin_ctzll(b)] = d->mode == 2;
+    for (uint64_t b = keep; b; b &= b - 1) {
+        const int i = __builtin_ctzll(b);
+        if (ids[i] >= 0) known[i] = (int8_t)monte_wanted(d, ids[i]);
+    }
+#endif
+}
+
+/* the climate of the samples (cb_range) */
+static void monte_noise_pre(void *data, int scale, const int *x, int y, const int *z, int n, int8_t *known)
+{
+    (void)y;
+    memset(known, -1, n);
+#ifdef CB_ON
+    MonteNoiseData *d = (MonteNoiseData *)data;
+    if (!d->env) return;
+    double X[CB_N], Z[CB_N];
+    uint64_t act = 0, in, und; int64_t work = 0;
+    for (int i = 0; i < n; i++) {
+        X[i] = x[i]; Z[i] = z[i];
+        if (d->rmax_sq) {
+            int64_t dx = (int64_t)(x[i] * scale - d->at_x), dz = (int64_t)(z[i] * scale - d->at_z);
+            if (dx*dx + dz*dz >= d->rmax_sq) continue;
+        }
+        act |= 1ULL << i;
+    }
+    CbSpec s = { d->para, d->nmax, d->omask, d->vmin, d->vmax, NULL, 0, {0}, {0} };
+    und = cb_range(d->env, &s, X, Z, n, act, &in, &work, NULL, NULL);
+    uint64_t ok = d->invert ? act & ~(in | und) : in, no = d->invert ? in : act & ~(in | und);
+    for (int k = 0; d->xe && k < d->xe->n && ok; k++) {
+        CbSpec e = { d->xe->para[k], d->xe->nmax, 0, d->xe->lo[k], d->xe->hi[k], NULL, 0, {0}, {0} };
+        und = cb_range(d->env, &e, X, Z, n, ok, &in, &work, NULL, NULL);
+        const uint64_t out = ok & ~(in | und);
+        no |= d->xe->inv[k] ? in : out;
+        ok = d->xe->inv[k] ? out : in;
+    }
+    for (uint64_t b = ok; b; b &= b - 1) known[__builtin_ctzll(b)] = 1;
+    for (uint64_t b = no; b; b &= b - 1) known[__builtin_ctzll(b)] = 0;
+#endif
+}
 typedef struct {
     int rx,rz,rx1,rz1,rx2,rz2,dx,dz,i,dl;
     int step;
@@ -2149,6 +3894,7 @@ typedef struct {
     int64_t rmax_sq;
     int32_t at_x,at_z;
     int32_t ox,oz;          /* (q446) grid origin: 0,0 (world grid) or the reference */
+    int lrx,lrz;            /* (23/12) the grid cell of the position last returned */
     int done;
 } SpiralIter;
 
@@ -2191,6 +3937,7 @@ static int spiral_next(SpiralIter *s, int32_t *px, int32_t *pz) {
                 inside=(bx>=s->ax&&bx<=s->ax2&&bz>=s->az&&bz<=s->az2);
             }
         }
+        s->lrx=s->rx; s->lrz=s->rz;
         s->rx+=s->dx; s->rz+=s->dz; s->i++;
         if (s->i==s->dl) {
             s->i=0;
@@ -2298,7 +4045,7 @@ static int variant_pass(SsaEnv *env, const SsaCond *c, int struct_id,
     case VARIANT_END_SHIP: case VARIANT_NO_END_SHIP: {
         if (struct_id != End_City) return 1;
         Piece pieces[END_CITY_PIECES_MAX];
-        int n = getEndCityPieces(pieces, env->seed, bx >> 4, bz >> 4);
+        int n = ssaEndCityPieces(pieces, env->g.mc, env->seed, bx >> 4, bz >> 4);
         int ship = 0;
         for (int i = 0; i < n; i++)
             if (pieces[i].type == END_SHIP) { ship = 1; break; }
@@ -2431,6 +4178,246 @@ static int clust_node(SsaEnv *env, const SsaCond *conds, int n_conds, CondCache 
  * scan everything), accumulates the coordinate sums when xs/zs are given.
  * Returns the number of instances found, or -1 if the structure is unknown.
  * ═══════════════════════════════════════════════════════════════════════════ */
+/* (17/12) 1.18+ overworld structures: their biome is checked at one point (finders.c,
+ * isViableStructurePos / viableBiomeAt). A NECESSARY test first, with only the climate
+ * noises it needs, built lazily for the seed (shift, then the parameters in the order of
+ * the structure's BiomePrune, most selective first): the same arithmetic as
+ * sampleBiomeNoisePruned, without the depth. When no accepted biome can be at that point
+ * the instance cannot be viable and the seed's full biome setup (applySeed, ~20 µs) is not
+ * needed for it. Same results (checked on random points, every version, large biomes). */
+static volatile int g_struct_clim = 1;
+EXPORT void ssa_set_struct_clim(int on) { g_struct_clim = on != 0; }
+typedef struct {
+    uint64_t seed; int large, ok, have;     /* have: bit k = noise k built (4 = shift) */
+    ClimLazy cl[6]; DoublePerlinNoise dp[6];
+    PerlinNoise shift_oct[8];
+} StructPre;
+static __thread StructPre t_spre;             /* per thread (zeroed) */
+
+static const DoublePerlinNoise *spre_noise(const SsaEnv *env, StructPre *m, int k)
+{
+    if (!((m->have >> k) & 1)) {
+        if (k == NP_SHIFT) {     /* as init_climate_seed (biomenoise.c): ClimLazy has no shift */
+            Xoroshiro pxr; static const double amp[] = {1, 1, 1, 0};
+            xSetSeed(&pxr, env->seed);
+            uint64_t xlo = xNextLong(&pxr), xhi = xNextLong(&pxr);
+            pxr.lo = xlo ^ 0x080518cf6af25384ULL; pxr.hi = xhi ^ 0x3f3dfb40a54febd5ULL;
+            xDoublePerlinInit(&m->dp[k], &pxr, m->shift_oct, amp, -3, 4, -1);
+        } else {
+            climLazyGet(&m->cl[k], &m->dp[k], env->seed, env->large, k, -1);
+        }
+        m->have |= 1 << k;
+    }
+    return &m->dp[k];
+}
+
+static inline StructPre *spre_state(const SsaEnv *env)
+{
+    StructPre *m = &t_spre;
+    if (!m->ok || m->seed != env->seed || m->large != env->large) {
+        m->seed = env->seed; m->large = env->large; m->ok = 1; m->have = 0;
+    }
+    return m;
+}
+
+/* (23/12) Perlin(x, 0, z) and how much it can change within `rad` lattice units along each axis (its slopes, + the
+ * curvature: |Pxx| + 2|Pxz| + |Pzz| ≤ 28.125 whatever the gradients) */
+static double perlin_slope(const PerlinNoise *p, double x, double z, double rad, double *w)
+{
+    static const double gx[16] = {1,-1,1,-1,1,-1,1,-1,0,0,0,0,1,0,-1,0};
+    static const double gy[16] = {1,1,-1,-1,0,0,0,0,1,-1,1,-1,1,-1,1,-1};
+    static const double gz[16] = {0,0,0,0,1,1,-1,-1,1,1,-1,-1,0,1,0,-1};
+    x += p->a; z += p->c;
+    const double ix = floor(x), iz = floor(z), y = p->d2, t2 = p->t2;
+    x -= ix; z -= iz;
+    const uint8_t *d = p->d, h1 = (uint8_t)(int)ix, h2 = p->h2, h3 = (uint8_t)(int)iz;
+    const double tx = x*x*x * (x * (x*6-15) + 10), tz = z*z*z * (z * (z*6-15) + 10);
+    const double dx = 30*x*x * (1-x)*(1-x), dz = 30*z*z * (1-z)*(1-z);
+    double v[2], u[2], e[2];
+    for (int k = 0; k < 2; k++) {
+        double l[2], a[2], b[2];
+        for (int i = 0; i < 2; i++) {
+            const uint8_t q = d[(uint8_t)(h1 + i)] + h2;
+            const int g0 = d[(uint8_t)(d[q] + h3 + k)] & 15, g1 = d[(uint8_t)(d[(uint8_t)(q + 1)] + h3 + k)] & 15;
+            a[i] = gx[g0] + t2 * (gx[g1] - gx[g0]);
+            b[i] = gz[g0] + t2 * (gz[g1] - gz[g0]);
+            l[i] = a[i] * (x - i) + b[i] * (z - k) + (1 - t2) * gy[g0] * y + t2 * gy[g1] * (y - 1);
+        }
+        v[k] = l[0] + tx * (l[1] - l[0]);
+        u[k] = dx * (l[1] - l[0]) + a[0] + tx * (a[1] - a[0]);
+        e[k] = b[0] + tx * (b[1] - b[0]);
+    }
+    *w = rad * (fabs(u[0] + tz * (u[1] - u[0])) + fabs(dz * (v[1] - v[0]) + e[0] + tz * (e[1] - e[0]))) + 14.3 * rad * rad;
+    return v[0] + tz * (v[1] - v[0]);
+}
+
+/* (23/12) can one of bp's biomes be at the 1:4 cell (x, z), whatever its local shift (9.7 units at most)? Only
+ * asked to the temperature or the humidity, when one of them comes first for these biomes: 4 octaves instead of
+ * the 6 of the shift and those 4 (which stay built for what follows). */
+static int spre_near(SsaEnv *env, const BiomePrune *bp, int x, int z)
+{
+    const int k = bp->order[0];
+    if (k != NP_TEMPERATURE && k != NP_HUMIDITY) return 1;
+    DoublePerlinNoise v;
+    if (!climLazyGet(&env->clazy[k], &v, env->seed, env->large, k, -1)) return 1;
+    const double f = 337.0 / 331.0;
+    double s = 0, w = 0;
+    for (int q = 0; q < 2; q++) {
+        const OctaveNoise *o = q ? &v.octB : &v.octA;
+        for (int i = 0; i < o->octcnt; i++) {
+            const PerlinNoise *p = o->octaves + i;
+            const double lf = q ? p->lacunarity * f : p->lacunarity;
+            double e;
+            s += p->amplitude * perlin_slope(p, x * lf, z * lf, SHIFT_MAX * lf, &e);
+            w += p->amplitude * e;
+        }
+    }
+    s *= v.amplitude * 10000; w = w * v.amplitude * 10000 + 2;
+    for (int i = 0; i < bp->n; i++) {
+        const int *h = bp->b[i]->hull;
+        if (s + w >= h[2*k] && s - w <= h[2*k+1]) return 1;
+    }
+    return 0;
+}
+
+/* can one of bp's biomes be at the 1:4 cell (x, z)? (sampleBiomeNoisePruned, no depth) */
+static int spre_point(SsaEnv *env, StructPre *m, const BiomePrune *bp, int x, int z)
+{
+    if (!m) return spre_near(env, bp, x, z);
+    const DoublePerlinNoise *sh = spre_noise(env, m, NP_SHIFT);
+    double px = x, pz = z;
+    px += sampleDoublePerlin(sh, x, 0, z) * 4.0;
+    pz += sampleDoublePerlin(sh, z, x, 0) * 4.0;
+    uint32_t alive = bp->n >= 32 ? 0xffffffffu : ((1u << bp->n) - 1);
+    int64_t v[6] = {0};
+    int th = 0;
+    for (int q = 0; q < 5; q++) {
+        int k = bp->order[q];
+        if (k == NP_CONTINENTALNESS || k == NP_EROSION)
+            continue;          /* 9 / 4 octaves: as dear as the full setup — the full check decides */
+        float f = sampleDoublePerlin(spre_noise(env, m, k), px, 0, pz);
+        v[k] = (int64_t)(10000.0F*f);
+        for (uint32_t a = alive; a; a &= a - 1) {
+            int i = __builtin_ctz(a);
+            const int *h = bp->b[i]->hull;
+            if (v[k] < h[2*k] || v[k] > h[2*k+1]) alive &= ~(1u << i);
+        }
+        if (!alive) return 0;
+        th |= (k == 0) + 2*(k == 1);
+        if (th == 3) {                       /* T and H known: a T×H rectangle must hold them */
+            th = 4;
+            for (uint32_t a = alive; a; a &= a - 1) {
+                int i = __builtin_ctz(a), j;
+                const BiomeLeafInfo *bi = bp->b[i];
+                for (j = 0; j < bi->nth; j++) {
+                    const int *r = bi->th[j];
+                    if (v[0] >= r[0] && v[0] <= r[1] && v[1] >= r[2] && v[1] <= r[3]) break;
+                }
+                if (j == bi->nth) alive &= ~(1u << i);
+            }
+            if (!alive) return 0;
+        }
+    }
+    return 1;
+}
+
+/* Share of the points where the pre-test lets a structure through (measured on random
+ * points, 1.18 / 1.21 / 26.3, large biomes too); >= 0.9: not worth it. */
+static double spre_rate(int stype)
+{
+    /* with the cheap noises only (T, H, W): swamp hut 0.6-0.9, village 0.83, monument 0.93,
+     * treasure 0.72, outpost / ocean ruin / shipwreck 1 → measured slower, left out */
+    switch (stype) {
+    case Mansion: return 0.04;   case Desert_Pyramid: return 0.07;   case Jungle_Pyramid: return 0.08;
+    case Trail_Ruins: return 0.28;   case Igloo: return 0.32;
+    default: return 1.0;
+    }
+}
+
+/* Worth it for n instances in the area? The seed's full biome setup (A) is avoided when
+ * none passes, at the price of the pre-test's noises (I) and one pre-test per instance (c)
+ * — the full check's own per-instance cost is about the same. Units ~ µs (measured). */
+static int spre_worth_p(double p, int n)
+{
+    const double A = 20.0, I = 5.0, c = 1.5;
+    if (p >= 0.9 || n <= 0) return 0;
+    return A * pow(1.0 - p, n) - I - c * n > 1.0;
+}
+static int spre_worth(int stype, int n) { return spre_worth_p(spre_rate(stype), n); }
+#define SPRE_RATE_ABANDONED 0.22       /* abandoned villages, after the 48-bit draw (measured) */
+
+/* (17/12) 1.18+ abandoned village at block (bx, bz): the 48-bit draw (getVariant) says
+ * which village types would be abandoned; the village is of a type only where the biome
+ * at that type's own check point is that type (finders.c) — so one of those biomes must be
+ * possible there. 0: it cannot be an abandoned village. */
+static int village_abandoned_climate_ok(SsaEnv *env, int bx, int bz)
+{
+    static const int vv[] = { plains, desert, savanna, taiga, snowy_tundra };
+    int mc = env->mc;
+    if (mc < MC_1_18) return 1;
+    StructPre *m = spre_state(env);
+    int64_t cx = bx >> 4, cz = bz >> 4;
+    for (int i = 0; i < 5; i++) {
+        StructureVariant sv;
+        getVariant(&sv, Village, mc, env->seed, bx, bz, vv[i]);
+        if (!sv.abandoned) continue;
+        const BiomePrune *bp = getViableBiomePrune(mc, Village, i + 1);
+        if (!bp) return 1;
+        int x = (int)((cx * 32 + 2 * sv.x + sv.sx - 1) / 2 >> 2);
+        int z = (int)((cz * 32 + 2 * sv.z + sv.sz - 1) / 2 >> 2);
+        if (spre_point(env, m, bp, x, z)) return 1;
+    }
+    return 0;
+}
+
+/* 0: the structure at block (bx, bz) cannot be viable (its biome is impossible); 1: maybe */
+static int struct_climate_ok(SsaEnv *env, int stype, int bx, int bz, int near_only)
+{
+    int mc = env->mc;
+    if (mc < MC_1_18) return 1;
+    StructPre *m = near_only ? NULL : spre_state(env);      /* (23/12) spre_near */
+    int64_t cx = bx >> 4, cz = bz >> 4;
+    const BiomePrune *bp;
+    switch (stype) {
+    case Mansion:
+        if (!(bp = getViableBiomePrune(mc, Mansion, 0))) return 1;
+        return spre_point(env, m, bp, (int)((cx * 16 + 7) >> 2), (int)((cz * 16 + 7) >> 2));
+    case Desert_Pyramid: case Jungle_Pyramid: case Swamp_Hut: case Igloo:
+    case Ocean_Ruin: case Shipwreck: case Treasure: case Trail_Ruins:
+        if (!(bp = getViableBiomePrune(mc, stype, 0))) return 1;
+        return spre_point(env, m, bp, (int)(cx * 4 + 2), (int)(cz * 4 + 2));
+    case Monument:                           /* the deep-ocean centre (first of its checks) */
+        if (!(bp = getViableBiomePrune(mc, Monument, 6))) return 1;
+        return spre_point(env, m, bp, (int)((cx * 16 + 8) >> 2), (int)((cz * 16 + 8) >> 2));
+    case Outpost: {
+        if (!(bp = getViableBiomePrune(mc, Outpost, 0))) return 1;
+        uint64_t rng = chunkGenerateRnd(env->seed, (int)cx, (int)cz);
+        int sx, sz;
+        switch (nextInt(&rng, 4)) {
+            case 0: sx = +15; sz = +15; break;
+            case 1: sx = -15; sz = +15; break;
+            case 2: sx = -15; sz = -15; break;
+            default: sx = +15; sz = -15; break;
+        }
+        return spre_point(env, m, bp, (int)((cx * 32 + sx) / 2 >> 2), (int)((cz * 32 + sz) / 2 >> 2));
+    }
+    case Village: {                          /* one of the 5 village types must be possible */
+        static const int vv[] = { plains, desert, savanna, taiga, snowy_tundra };
+        for (int i = 0; i < 5; i++) {
+            if (!(bp = getViableBiomePrune(mc, Village, i + 1))) return 1;
+            StructureVariant sv;
+            getVariant(&sv, Village, mc, env->seed, bx, bz, vv[i]);
+            int x = (int)((cx * 32 + 2 * sv.x + sv.sx - 1) / 2 >> 2);
+            int z = (int)((cz * 32 + 2 * sv.z + sv.sz - 1) / 2 >> 2);
+            if (spre_point(env, m, bp, x, z)) return 1;
+        }
+        return 0;
+    }
+    default:
+        return 1;
+    }
+}
+
 static int struct_collect(SsaEnv *env, const SsaCond *c, int cond_idx,
                           CondCache *caches, int32_t at_x, int32_t at_z,
                           Pos *out, int maxn, int stop_at,
@@ -2467,8 +4454,59 @@ static int struct_collect(SsaEnv *env, const SsaCond *c, int cond_idx,
         rx2 = (x2 >= 0) ? (x2 / csz) : -((-x2 + csz - 1) / csz);
         rz2 = (z2 >= 0) ? (z2 / csz) : -((-z2 + csz - 1) / csz);
     }
-    Generator *g = env_dim_gen(env, dim);
+    Generator *g = NULL;                 /* (17/12) the seed's biomes: set up only when needed */
     int hits = 0;
+    /* (23/12) 1.18+: the types whose place only depends on the biome of one cell are tested with the
+     * noises built on demand — most are refused by the first climates — instead of the whole
+     * biome noise of the seed (46 octaves) */
+    Generator *lz = NULL;
+    int nearby = g_struct_clim != 0;
+    if (dim == DIM_OVERWORLD && env->mc >= MC_1_18 && env->current_dim != DIM_OVERWORLD
+        && (stype == Village || stype == Outpost || stype == Shipwreck || stype == Ocean_Ruin || stype == Treasure
+            || stype == Igloo || stype == Swamp_Hut || stype == Trail_Ruins || stype == Abandoned_Camp
+            || stype == Desert_Pyramid || stype == Jungle_Pyramid || stype == Mansion))
+        lz = env_lazy_gen(env);
+    /* (17/12) the climate pre-test, when it pays: the seed's biomes not set up yet and few
+     * instances in the area (with many, one of them nearly always passes it) */
+    int pre = 0;
+    if (!lz && g_struct_clim && dim == DIM_OVERWORLD && env->mc >= MC_1_18
+        && env->current_dim != DIM_OVERWORLD && spre_rate(stype) < 0.9
+        && (int64_t)(rx2 - rx1 + 1) * (rz2 - rz1 + 1) <= 64) {     /* else: many instances */
+        int nmax = 0;                        /* the most instances it still pays for */
+        while (nmax < 24 && spre_worth(stype, nmax + 1)) nmax++;
+        int n = 0;
+        for (int32_t rz = rz1; rz <= rz2 && n <= nmax; rz++)
+            for (int32_t rx = rx1; rx <= rx2 && n <= nmax; rx++) {
+                Pos p;
+                if (!getStructurePos(stype, env->mc, env->seed, rx, rz, &p)) continue;
+                if (rmax_sq) {
+                    int64_t dx = p.x - at_x, dz = p.z - at_z;
+                    if (dx*dx + dz*dz >= rmax_sq) continue;
+                } else if (!(p.x >= x1 && p.x <= x2 && p.z >= z1 && p.z <= z2)) continue;
+                n++;
+            }
+        pre = n > 0 && n <= nmax;
+    }
+    /* (17/12) abandoned villages: the same, counting the instances whose draw may be one */
+    int pre_ab = 0;
+    if (stype == Village && c->variant_filter == VARIANT_ABANDONED && g_struct_clim
+        && dim == DIM_OVERWORLD && env->mc >= MC_1_18 && env->current_dim != DIM_OVERWORLD
+        && (int64_t)(rx2 - rx1 + 1) * (rz2 - rz1 + 1) <= 64) {
+        int nmax = 0;
+        while (nmax < 24 && spre_worth_p(SPRE_RATE_ABANDONED, nmax + 1)) nmax++;
+        int n = 0;
+        for (int32_t rz = rz1; rz <= rz2 && n <= nmax; rz++)
+            for (int32_t rx = rx1; rx <= rx2 && n <= nmax; rx++) {
+                Pos p;
+                if (!getStructurePos(stype, env->mc, env->seed, rx, rz, &p)) continue;
+                if (rmax_sq) {
+                    int64_t dx = p.x - at_x, dz = p.z - at_z;
+                    if (dx*dx + dz*dz >= rmax_sq) continue;
+                } else if (!(p.x >= x1 && p.x <= x2 && p.z >= z1 && p.z <= z2)) continue;
+                if (village_maybe_abandoned(env->mc, env->seed, p.x, p.z)) n++;
+            }
+        pre_ab = n > 0 && n <= nmax;
+    }
     for (int32_t rz = rz1; rz <= rz2; rz++) {
         for (int32_t rx = rx1; rx <= rx2; rx++) {
             Pos p;
@@ -2484,9 +4522,25 @@ static int struct_collect(SsaEnv *env, const SsaCond *c, int cond_idx,
                 inside = (p.x >= x1 && p.x <= x2 && p.z >= z1 && p.z <= z2);
             }
             if (!inside) continue;
-            if (stype == Village && c->variant_filter == VARIANT_ABANDONED &&
-                !village_maybe_abandoned(env->mc, env->seed, p.x, p.z))
-                continue;                          /* cheap, before the biome */
+            if (stype == Village && c->variant_filter == VARIANT_ABANDONED) {
+                if (!village_maybe_abandoned(env->mc, env->seed, p.x, p.z))
+                    continue;                      /* cheap, before the biome */
+                if (pre_ab && !g && !village_abandoned_climate_ok(env, p.x, p.z))
+                    continue;                      /* (17/12) none of its abandoned types can be there */
+            }
+            if (pre && !g && !struct_climate_ok(env, stype, p.x, p.z, 0))
+                continue;                          /* (17/12) its biome is impossible there */
+            int biome_id = 0;
+            if (lz && !g) {
+                if (nearby && !struct_climate_ok(env, stype, p.x, p.z, 1)) continue;
+                nearby = 0;                                /* (the shift is built now) */
+                biome_id = isViableStructurePos(stype, lz, p.x, p.z, 0);
+                if (!biome_id) continue;
+                if (stype == Desert_Pyramid || stype == Jungle_Pyramid || stype == Mansion
+                    || c->variant_filter == VARIANT_START)
+                    g = env_dim_gen(env, dim);             /* (their ground, their variant: the whole noise) */
+            }
+            if (!g && !lz) g = env_dim_gen(env, dim);
             if (stype == Desert_Well) {            /* (30/10) where the game tests */
                 if (!well_exists(env->mc, env->seed, g, p.x, p.z, NULL)) continue;
                 if (hits < maxn) out[hits] = p;
@@ -2495,7 +4549,7 @@ static int struct_collect(SsaEnv *env, const SsaCond *c, int cond_idx,
                 if (stop_at > 0 && hits >= stop_at) goto done;
                 continue;
             }
-            int biome_id = isViableStructurePos(stype, g, p.x, p.z, 0);
+            if (!biome_id) biome_id = isViableStructurePos(stype, g, p.x, p.z, 0);
             if (!biome_id) continue;
             if (stype == End_City) {
                 if (!env->sn_end_ready) {
@@ -2508,7 +4562,7 @@ static int struct_collect(SsaEnv *env, const SsaCond *c, int cond_idx,
             if (c->variant_filter != VARIANT_NONE &&
                 !variant_pass(env, c, stype, biome_id, g, &p))
                 continue;
-            if (env->mc >= MC_1_18 && dim == DIM_OVERWORLD &&
+            if (g && env->mc >= MC_1_18 && dim == DIM_OVERWORLD &&
                 !isViableStructureTerrain(stype, g, p.x, p.z))
                 continue;
             if (hits < maxn) out[hits] = p;
@@ -2538,7 +4592,9 @@ done:
  * condition's octave limit — the same sampling as « Locate climate extreme ».
  *   pass  : region ≥ need cells (c->biome_min_size)
  *           and, with a maximum (c->biome_tolerance > 0), ≤ max cells and not
- *           cut by the area border (its real size would be unknown)
+ *           cut by the area border (its real size would be unknown) — unless
+ *           « Count only inside the area » (climate_mode & 16, 18/12): then the
+ *           part inside the area is the region
  *   push  : the centroid of the region (centre block of the mean cell) — the
  *           children are tested there. Without children (c->min_count == 0)
  *           and without a maximum, the fill stops as soon as `need` cells are
@@ -2547,7 +4603,8 @@ done:
  * shared state); Stop is checked every 4 096 cells.
  * ═══════════════════════════════════════════════════════════════════════════ */
 #define CA_DEFAULT_HALF 128              /* cells each side when the area is 0 */
-#define CA_MAX_CELLS    (1 << 20)        /* exploration window cap (1024 × 1024) */
+#define CA_MAX_CELLS    (1 << 24)        /* exploration window cap (4096 × 4096; 18/12: was 1024 × 1024 —
+                                          * regions up to 10 M cells, ShowMe7) */
 
 static inline int64_t ca_floordiv(int64_t a, int64_t b) {
     int64_t q = a / b;
@@ -2601,9 +4658,12 @@ static int eval_climate_area(SsaEnv *env, const SsaCond *c, int cond_idx,
 #define CA_IN_WINDOW(i, j) ((i) >= gx1 && (i) <= gx2 && (j) >= gz1 && (j) <= gz2 && \
         (!rmax_sq || ({ int64_t _dx = (i) * s + s / 2 - at_x, _dz = (j) * s + s / 2 - at_z; \
                         _dx * _dx + _dz * _dz < rmax_sq; })))
-#define CA_SAMPLE_OK(i, j) ({ double _v = sampleDoublePerlinScattered(dp, \
-        (double)(((i) * s + s / 2) >> 2), 0, (double)(((j) * s + s / 2) >> 2)) * 10000.0; \
-        int _in = (_v >= vmin && _v <= vmax); inv ? !(_v > vmin && _v < vmax) : _in; })
+    ClimExtras xe; clim_extras_init(env, c, &xe);       /* (18/12) the extra climates */
+#define CA_SAMPLE_OK(i, j) ({ double _x = (double)(((i) * s + s / 2) >> 2), \
+        _z = (double)(((j) * s + s / 2) >> 2); \
+        double _v = sampleDoublePerlinScattered(dp, _x, 0, _z) * 10000.0; \
+        int _in = (_v >= vmin && _v <= vmax); _in = inv ? !(_v > vmin && _v < vmax) : _in; \
+        (_in && (xe.n == 0 || clim_extras_ok(&xe, _x, _z))); })
 
     /* the start cell first: rejects most seeds for the price of one sample */
     if (!CA_SAMPLE_OK(ci0, cj0)) return 0;
@@ -2655,7 +4715,9 @@ static int eval_climate_area(SsaEnv *env, const SsaCond *c, int cond_idx,
         if (aborted) break;
     }
     if (!ok && !aborted && qh >= qt) {                    /* whole region seen */
-        ok = count >= need && (!maxc || (count <= maxc && !border));
+        /* (18/12, ShowMe7) climate_mode & 16 « Count only inside the area »: a region
+         * cut by the border passes, measured inside the area */
+        ok = count >= need && (!maxc || (count <= maxc && (!border || (c->climate_mode & 16))));
     }
     free(seen); free(q);
 #undef CA_MARK
@@ -2671,6 +4733,48 @@ static int eval_climate_area(SsaEnv *env, const SsaCond *c, int cond_idx,
         env_push(env, cond_idx, (int32_t)(ci0 * s + s / 2), (int32_t)(cj0 * s + s / 2));
     }
     return 1;
+}
+
+/* ── (q532) Difference: a value here minus the same value at the reference ──────────────────
+ * climate_para -1: the approximate surface height (Approx Y), else a climate (× 10000, every octave);
+ * climate_mode 0: the mean of the area, 1 its lowest, 2 its highest value. The area is sampled on
+ * n × n even places (n odd, one per 16 blocks, at most 9): the same area around both places. */
+static int diff_grid(const SsaCond *c)
+{
+    int64_t w = c->rmax > 0 ? 2 * (int64_t)(c->rmax - 1) : (int64_t)c->x2 - c->x1;
+    int64_t h = c->rmax > 0 ? w : (int64_t)c->z2 - c->z1;
+    if (w < 0) w = -w;
+    if (h < 0) h = -h;
+    if (h > w) w = h;
+    if (w < 8) return 1;
+    w = (w / 16 + 2) | 1;
+    return w > 9 ? 9 : (int)w;
+}
+static double diff_value(SsaEnv *env, const SsaCond *c, int32_t x, int32_t z)
+{
+    int n = diff_grid(c), got = 0;
+    int64_t w = c->rmax > 0 ? 2 * (int64_t)(c->rmax - 1) : (int64_t)c->x2 - c->x1;
+    int64_t h = c->rmax > 0 ? w : (int64_t)c->z2 - c->z1, r = c->rmax > 0 ? c->rmax - 1 : 0;
+    if (w < 0) w = -w;
+    if (h < 0) h = -h;
+    void (*need)(void *, int) = NULL; void *ctx = NULL;
+    const BiomeNoise *bn = c->climate_para < 0 ? env_bn(env, &need, &ctx) : NULL;
+    const DoublePerlinNoise *dp = c->climate_para < 0 ? NULL : clim_dp(env, c->climate_para, -1);
+    double sum = 0, lo = INFINITY, hi = -INFINITY;
+    for (int j = 0; j < n; j++) {
+        int64_t dz = n == 1 ? 0 : h * j / (n - 1) - h / 2;
+        for (int i = 0; i < n; i++) {
+            int64_t dx = n == 1 ? 0 : w * i / (n - 1) - w / 2;
+            if (r > 0 && dx * dx + dz * dz > r * r) continue;
+            int qx = (int)((x + dx) >> 2), qz = (int)((z + dz) >> 2);
+            double v = dp ? sampleDoublePerlinScattered(dp, qx, 0, qz) * 10000.0
+                          : (double)approx_height_at(bn, need, ctx, qx, qz);
+            sum += v; got++;
+            if (v < lo) lo = v;
+            if (v > hi) hi = v;
+        }
+    }
+    return c->climate_mode == 1 ? lo : c->climate_mode == 2 ? hi : sum / got;
 }
 
 /* (24/10) elytra_spawn.inc.c, included at the end of this file */
@@ -2692,12 +4796,16 @@ static int eval_condition(SsaEnv *env, const SsaCond *c, int cond_idx,
         && env->mc >= MC_1_18) {            /* q448: before 1.18 → eval_condition (fails) */
         int para = c->climate_para;
         if (para < 0 || para >= NP_MAX) return 0;
-        const DoublePerlinNoise *dpn = clim_dp_c(env, c, para);
         int32_t rx = (at_x + c->x1) >> 2, rz = (at_z + c->z1) >> 2;
-        double p = sampleDoublePerlinScattered(dpn, rx, 0, rz) * 10000.0;
         double vmin = (c->climate_mode & 4) ? c->climate_vmin : -INFINITY;
         double vmax = (c->climate_mode & 8) ? c->climate_vmax : +INFINITY;
-        if (!(p >= vmin && p <= vmax)) return 0;
+        int dec = c->climate_omask ? -1 : clim_point_decide(env, para, c->climate_nmax, rx, rz, vmin, vmax, 0);
+        if (dec < 0) {
+            const DoublePerlinNoise *dpn = clim_dp_c(env, c, para);
+            double p = sampleDoublePerlinScattered(dpn, rx, 0, rz) * 10000.0;
+            dec = p >= vmin && p <= vmax;
+        }
+        if (!dec) return 0;
         env_push(env, cond_idx, rx << 2, rz << 2);
         return 1;
     }
@@ -2732,9 +4840,39 @@ static int eval_condition(SsaEnv *env, const SsaCond *c, int cond_idx,
         env_push(env, cond_idx, cx_def, cz_def);
         return 1;
 
+    case CTYPE_DIFFERENCE: {                       /* (q532) */
+        if (env->mc < MC_1_18) return 0;
+        int32_t rx = at_x, rz = at_z;              /* the reference: the parent's place; under a ring, its centre */
+        for (int p = c->parent_idx, hop = 0; p >= 1 && p <= n_conds && hop < MAX_CONDS; hop++) {
+            const SsaCond *q = &all_conds[p - 1];
+            if (q->cond_idx != p) break;
+            if (q->ctype == CTYPE_RING) { rx = env->ring_c[p].x; rz = env->ring_c[p].z; break; }
+            if (q->ctype != CTYPE_LOGIC_OR && q->ctype != CTYPE_LOGIC_NOT && q->ctype != CTYPE_DISTANCE) break;
+            if (FROM_ORIGIN(q)) break;
+            p = q->parent_idx;
+        }
+        DiffRef *m = cond_idx >= 1 && cond_idx <= MAX_CONDS ? &env->diff_ref[cond_idx] : NULL;
+        double ref;
+        if (m && m->ok && m->seed == env->seed && m->x == rx && m->z == rz) ref = m->v;
+        else {
+            ref = diff_value(env, c, rx, rz);      /* the same for all the points of a ring */
+            if (m) { m->ok = 1; m->seed = env->seed; m->x = rx; m->z = rz; m->v = ref; }
+        }
+        double d = diff_value(env, c, cx_def, cz_def) - ref;       /* (its area, around its own centre) */
+        if (!(d >= c->climate_vmin && d <= c->climate_vmax)) return 0;
+        env_push(env, cond_idx, cx_def, cz_def);
+        return 1; }
+
+    case CTYPE_DISTANCE:                           /* (eval_node_impl) */
+    case CTYPE_RING:                               /* (its points: eval_node_impl) */
+        env_push(env, cond_idx, at_x, at_z);
+        return 1;
+
     case CTYPE_LOGIC_OR: {
-        /* (19/10) « at least N of its conditions » : min_count (1 = OR) */
-        int has_child = 0, need = c->min_count > 1 ? c->min_count : 1, got = 0, left = 0;
+        /* (19/10) « at least N of its conditions » : min_count (1 = OR)
+         * (q532) rav_depth > 0: at most rav_depth - 1 of them (and at least min_count, 0 allowed) */
+        int most = c->rav_depth > 0 ? c->rav_depth - 1 : MAX_CONDS;
+        int has_child = 0, need = c->min_count > 1 ? c->min_count : c->rav_depth > 0 ? (c->min_count > 0) : 1, got = 0, left = 0;
         for (int i = 0; i < n_conds; i++)
             if (all_conds[i].cond_idx && all_conds[i].parent_idx == cond_idx) left++;
         for (int i = 0; i < n_conds; i++) {
@@ -2747,10 +4885,11 @@ static int eval_condition(SsaEnv *env, const SsaCond *c, int cond_idx,
              * sous un Locate W). Sinon les enfants ne sont jamais testés. */
             if (eval_node(env, all_conds, n_conds, caches,
                            ch->cond_idx, at_x, at_z)) {
-                if (++got >= need) {
-                    env_push(env, cond_idx, at_x, at_z);
-                    return 1;
-                }
+                if (++got > most) return 0;
+            }
+            if (got >= need && got + left <= most) {        /* whatever the others say */
+                env_push(env, cond_idx, at_x, at_z);
+                return 1;
             }
             if (got + left < need) break;
         }
@@ -2842,7 +4981,7 @@ static int eval_condition(SsaEnv *env, const SsaCond *c, int cond_idx,
                 const SsaCond *ch = &all_conds[k];
                 if (ch->parent_idx != c->cond_idx || ch->cond_idx == c->cond_idx) continue;
                 if (ch->ctype != CTYPE_STRUCTURE_OW && ch->ctype != CTYPE_MINESHAFT) continue;
-                if (ch->exclude || ch->min_count < 1) continue;
+                if (ch->exclude || ch->min_count < 1 || FROM_ORIGIN(ch)) continue;
                 SsaCond wide = *ch;
                 if (wide.rmax > 0) {
                     wide.rmax += SH_SNAP * 1415 / 1000 + 2;
@@ -2928,7 +5067,7 @@ static int eval_condition(SsaEnv *env, const SsaCond *c, int cond_idx,
     case CTYPE_FEATURE116: {                     /* (10/10) dungeons / lava lakes */
         int min_count = c->min_count <= 0 ? 1 : c->min_count;
         int exclude = c->exclude;
-        if (!f116_version_ok(env->mc)) {
+        if (!feat_version_ok(env->mc)) {
             if (exclude) { env_push(env, cond_idx, cx_def, cz_def); return 1; }
             return 0;
         }
@@ -3107,13 +5246,16 @@ static int eval_condition(SsaEnv *env, const SsaCond *c, int cond_idx,
         r.sz = (z2 >> s_shift) - r.z + 1; if (r.sz < 1) r.sz = 1;
         r.y = (s_shift > 0) ? (c->biome_y >> 2) : c->biome_y;
         r.sy = 1;
-        int ok = (dim == DIM_OVERWORLD) ? fast_check_biomes(env, cache, r, dim,
-                                                            rmax_sq, at_x, at_z) : -1;
+        int ok = -1;
+        if (dim == DIM_OVERWORLD && env->mc >= MC_1_18 && (c->biome_match_any & BIOME_SURFACE))
+            ok = surface_check_biomes(env, r, &cache->bf, rmax_sq, at_x, at_z);   /* (q504) */
+        else if (dim == DIM_OVERWORLD)
+            ok = fast_check_biomes(env, cache, r, dim, rmax_sq, at_x, at_z);
         if (ok < 0 && rmax_sq)              /* q440: radius = the disk, not its square */
             ok = disk_check_biomes(bg, r, dim, env->seed, &cache->bf,
                                    rmax_sq, at_x, at_z, env->stop_flag);
         else if (ok < 0)
-            ok = checkForBiomes(bg, NULL, r, dim, env->seed,
+            ok = checkForBiomes(bg, layer_cache(bg, r, dim), r, dim, env->seed,
                                   &cache->bf, (volatile char*)env->stop_flag) > 0;
         if (c->exclude) {
             if (ok) return 0;
@@ -3133,7 +5275,8 @@ static int eval_condition(SsaEnv *env, const SsaCond *c, int cond_idx,
             case 16:s_shift=4; break; case 64:s_shift=6; break;
             case 256:s_shift=8; break;
         }
-        env_set_dim(env, DIM_OVERWORLD);
+        if (env->mc < MC_1_18)              /* (bio) 1.18+: the noises on demand */
+            env_set_dim(env, DIM_OVERWORLD);
         Range r;
         r.scale = scale;
         r.x = x1 >> s_shift; r.z = z1 >> s_shift;
@@ -3150,32 +5293,61 @@ static int eval_condition(SsaEnv *env, const SsaCond *c, int cond_idx,
         d.at_x = at_x; d.at_z = at_z; d.rmax_sq = rmax_sq;
         d.out = env->sample_out; d.nout = &env->sample_n; d.cap = env->sample_cap;
         env->sample_out = NULL;           /* one call only (not the children) */
-        d.fast = 0; d.bp = NULL; d.alive = 0;
+        d.fast = 0; d.bp = NULL; d.plan = NULL; d.alive = 0; d.bn = NULL; d.sha = 0; d.need = NULL; d.nctx = NULL; d.mode = 0;
+        d.surface = env->mc >= MC_1_18 && (c->biome_match_any & BIOME_SURFACE);
         if (env->mc >= MC_1_18) {
             Generator *g = &env->g;
-            if (g->dim != DIM_OVERWORLD || g->seed != env->seed)
-                applySeed(g, DIM_OVERWORLD, env->seed);
-            if (g->bn.nptype == -1) {
+            d.bn = env_bn(env, &d.need, &d.nctx);
+            d.sha = (d.bn == &g->bn) ? g->sha : (scale == 1 ? getVoronoiSHA(env->seed) : 0);
+            {
                 CondCache *cache = &caches[cond_idx - 1];
                 if (!cache->bp_state) {
-                    uint64_t bb = 0, mm = 0; int bad = 0;
+                    /* (bio) a sample counts when its biome is included and not
+                     * excluded (monte_eval): only that set I matters. Pruned on I,
+                     * or on the tree's other biomes when they are fewer, or not
+                     * sampled at all when I holds every biome the tree gives. */
+                    uint64_t ib = 0, im = 0, eb = 0, em = 0; int bad = 0;
                     for (int i = 0; i < c->n_incl + c->n_excl; i++) {
                         int id = i < c->n_incl ? c->biomes_incl[i] : c->biomes_excl[i - c->n_incl];
                         if (id < 0 || id >= 192 || (id >= 64 && id < 128)) { bad = 1; break; }
-                        if (id < 128) bb |= 1ULL << id; else mm |= 1ULL << (id - 128);
+                        uint64_t *pb = i < c->n_incl ? (id < 128 ? &ib : &im) : (id < 128 ? &eb : &em);
+                        *pb |= 1ULL << (id & 63);
                     }
-                    if (bad) cache->bp_state = -1;
-                    else cache_setup_prune(cache, env->mc, bb, mm);
+                    ib &= ~eb; im &= ~em;
+                    uint64_t ub = 0, um = 0;
+                    int tree = !bad && ssaTreeBiomes(env->mc, &ub, &um);
+                    cache->ms_mode = 0;
+                    if (bad) {
+                        cache->bp_state = -1;
+                    } else if (tree && !(ub & ~ib) && !(um & ~im)) {
+                        cache->bp_state = -1; cache->ms_mode = 3;
+                    } else {
+                        uint64_t cb = ub & ~ib, cm = um & ~im;
+                        int nc = __builtin_popcountll(cb) + __builtin_popcountll(cm);
+                        int ni = __builtin_popcountll(ib) + __builtin_popcountll(im);
+                        if (tree && nc > 0 && nc <= BPRUNE_MAX && nc < ni) {
+                            cache_setup_prune(cache, env->mc, cb, cm);
+                            if (cache->bp_state > 0) cache->ms_mode = 2;
+                        }
+                        if (cache->ms_mode != 2) {
+                            cache->bp_state = 0;
+                            if (ni > 0) cache_setup_prune(cache, env->mc, ib, im);
+                            else cache->bp_state = -1;
+                            if (cache->bp_state > 0) cache->ms_mode = 1;
+                        }
+                    }
                 }
                 d.fast = 1;
+                d.mode = cache->ms_mode;
                 if (cache->bp_state > 0) {
-                    d.bp = &cache->bp; d.alive = (1u << cache->bp.n) - 1;
+                    d.bp = &cache->bp; d.plan = cache->plan; d.alive = (1u << cache->bp.n) - 1;
                 }
             }
         }
         uint64_t rng; setSeed(&rng, env->seed);
-        int ok = monteCarloBiomes(&env->g, r, &rng, c->coverage, c->confidence,
-                                    monte_eval, &d) == 1;
+        d.known = -1; d.env = d.surface ? NULL : env;
+        int ok = ssa_monte(&env->g, r, &rng, c->coverage, c->confidence, monte_eval, &d, &d.known,
+                           d.fast && d.bp && !d.surface && scale != 1 ? monte_pre : NULL) == 1;
         if (!ok) return 0;
         int32_t ox = cx_def, oz = cz_def;
         /* cubiomes-viewer: mean of the sampled 1:4 cells, +2 = cell centre */
@@ -3186,7 +5358,8 @@ static int eval_condition(SsaEnv *env, const SsaCond *c, int cond_idx,
     case CTYPE_BIOME_CENTER: {
         int min_count = c->min_count <= 0 ? 1 : c->min_count;
         int exclude = c->exclude;
-        env_set_dim(env, DIM_OVERWORLD);
+        if (env->mc < MC_1_18)                  /* (bio) 1.18+: ssa_biome_centers, noises on demand */
+            env_set_dim(env, DIM_OVERWORLD);
         Range r;
         r.scale = 4;
         r.x = x1 >> 2; r.z = z1 >> 2;
@@ -3199,10 +5372,23 @@ static int eval_condition(SsaEnv *env, const SsaCond *c, int cond_idx,
          * of them (before: a centre at the box corner made the seed fail) */
         int request = (rmax_sq || c->skip_ref) ? 64
                     : exclude ? 1 : (min_count < 64 ? min_count : 64);
-        int n = getBiomeCenters(centers, NULL, request,
+        /* (18/12, ShowMe7) with a radius, the regions are measured inside the
+         * circle only (before: in the whole square around it, corners included) */
+        int64_t bdisk[3] = { at_x, at_z, rmax_sq };
+        int n = ssa_biome_centers(env, &caches[cond_idx - 1], centers, request, r, c->biome_id,
+                                  c->biome_min_size, c->biome_tolerance, rmax_sq ? bdisk : NULL,
+                                  (c->biome_match_any & BIOME_SURFACE) != 0);
+        if (n < 0) {
+        env_set_dim(env, DIM_OVERWORLD);
+        n = rmax_sq
+              ? getBiomeCentersDisk(centers, NULL, request, &env->g, r,
+                                    c->biome_id, c->biome_min_size,
+                                    c->biome_tolerance, NULL, at_x, at_z, rmax_sq)
+              : getBiomeCenters(centers, NULL, request,
                                   &env->g, r,
                                   c->biome_id, c->biome_min_size,
                                   c->biome_tolerance, NULL);
+        }
         if (n > request) n = request;
         if (c->skip_ref && !exclude) {          /* CV: the origin instance is removed */
             for (int i = 0; i < n; i++)
@@ -3271,10 +5457,13 @@ static int eval_condition(SsaEnv *env, const SsaCond *c, int cond_idx,
         d.xsum = d.zsum = d.n = 0;
         d.at_x = at_x; d.at_z = at_z; d.rmax_sq = rmax_sq;
         d.out = env->sample_out; d.nout = &env->sample_n; d.cap = env->sample_cap;
+        ClimExtras nxe; clim_extras_init(env, c, &nxe);     /* (18/12) */
+        d.xe = &nxe;
         env->sample_out = NULL;           /* one call only (not the children) */
         uint64_t rng; setSeed(&rng, env->seed);
-        int ok = monteCarloBiomes(&env->g, r, &rng, c->coverage, c->confidence,
-                                    monte_noise_eval, &d) == 1;
+        d.known = -1; d.env = env; d.nmax = c->climate_nmax; d.omask = c->climate_omask;
+        int ok = ssa_monte(&env->g, r, &rng, c->coverage, c->confidence, monte_noise_eval, &d, &d.known,
+                           para != NP_DEPTH ? monte_noise_pre : NULL) == 1;
         if (!ok) return 0;
         int32_t ox = cx_def, oz = cz_def;
         /* cubiomes-viewer: mean of the sampled 1:4 cells, +2 = cell centre */
@@ -3289,13 +5478,20 @@ static int eval_condition(SsaEnv *env, const SsaCond *c, int cond_idx,
         int nmax = c->climate_nmax;
         /* Cache lookup multi-nmax : on garde un slot par nmax distinct, donc
          * alterner nmax=1/2/full sur le même para ne casse plus le cache. */
-        const DoublePerlinNoise *cdp = clim_dp_c(env, c, para);
-        (void)nmax;
         int rx = x1 >> 2, rz = z1 >> 2;
         int rw = (x2 >> 2) - rx + 1; if (rw < 1) rw = 1;   /* viewer extent */
         int rh = (z2 >> 2) - rz + 1; if (rh < 1) rh = 1;
         double vmin = (c->climate_mode & 4) ? c->climate_vmin : -INFINITY;
         double vmax = (c->climate_mode & 8) ? c->climate_vmax : +INFINITY;
+        if (rw == 1 && rh == 1 && !c->climate_omask) {     /* (clim) a point, inverted or not */
+            int dec = clim_point_decide(env, para, nmax, rx, rz, vmin, vmax, c->climate_invert != 0);
+            if (dec >= 0) {
+                if (!dec) return 0;
+                env_push(env, cond_idx, rx << 2, rz << 2);
+                return 1;
+            }
+        }
+        const DoublePerlinNoise *cdp = clim_dp_c(env, c, para);
         int loc_min = (c->climate_mode & 1);
         int loc_max = (c->climate_mode & 2);
 
@@ -3331,6 +5527,17 @@ static int eval_condition(SsaEnv *env, const SsaCond *c, int cond_idx,
          * position de ce point comme résultat (suffisant pour les conditions
          * de localisation imbriquées). Le balayage complet n'est conservé que
          * pour les cas ambigus (deux bornes, inversion, petite zone). */
+#ifdef CB_ON
+        if (!c->climate_invert && (c->climate_mode & 12)) {     /* (23/12) */
+            const double I = INFINITY;
+            const int mm = loc_min && loc_max, none = !loc_min && !loc_max;
+            if (!clim_area_possible(env, para, nmax, c->climate_omask, rx, rz, rw, rh,
+                                    mm || loc_min || none ? -I : vmin, mm || loc_max || none ? I : vmax,
+                                    none || loc_max && !mm ? -I : vmin, none || loc_min && !mm ? I : vmax,
+                                    rmax_sq, at_x, at_z))
+                return 0;
+        }
+#endif
         int single_min_upper = (!c->climate_invert && loc_min && !loc_max
                                  && (c->climate_mode & 8) && !(c->climate_mode & 4));
         int single_min_lower = (!c->climate_invert && loc_min && !loc_max
@@ -3348,6 +5555,9 @@ static int eval_condition(SsaEnv *env, const SsaCond *c, int cond_idx,
             has_children = (env->co->n_kids[cond_idx] > 0);
         if (env->single_eval)
             has_children = 1;
+        if (c->parent_idx > 0 && c->parent_idx <= n_conds
+            && all_conds[c->parent_idx - 1].ctype == CTYPE_DISTANCE)
+            has_children = 1;                      /* (q522) its place is measured from */
         if (big && !has_children &&
                    (single_min_upper || single_min_lower ||
                     single_max_lower || single_max_upper)) {
@@ -3397,7 +5607,8 @@ static int eval_condition(SsaEnv *env, const SsaCond *c, int cond_idx,
             double pl = +INFINITY, ph = -INFINITY;
             double *pmn = loc_min ? &pl : NULL;
             double *pmx = loc_max ? &ph : NULL;
-            if (rmax_sq)                           /* q440: radius = the disk */
+            if (clim_small_range(dp, rx, rz, rw, rh, rmax_sq, at_x, at_z, &info2)) {}
+            else if (rmax_sq)                      /* q440: radius = the disk */
                 getParaRangeDisk(dp, pmn, pmx, rx, rz, rw, rh, at_x, at_z, rmax_sq,
                                  &info2, f_track_mm);
             else
@@ -3417,7 +5628,8 @@ static int eval_condition(SsaEnv *env, const SsaCond *c, int cond_idx,
         double p_lo = +INFINITY, p_hi = -INFINITY;
         double *p_min = loc_min ? &p_lo : NULL;
         double *p_max = loc_max ? &p_hi : NULL;
-        if (rmax_sq)                               /* q440: radius = the disk */
+        if (clim_small_range(cdp, rx, rz, rw, rh, rmax_sq, at_x, at_z, &info)) {}
+        else if (rmax_sq)                          /* q440: radius = the disk */
             getParaRangeDisk(cdp, p_min, p_max, rx, rz, rw, rh, at_x, at_z, rmax_sq,
                              &info, f_track_mm);
         else
@@ -3445,49 +5657,66 @@ static int eval_condition(SsaEnv *env, const SsaCond *c, int cond_idx,
          * a value leaves the exclusion bounds), full octaves (CV reads the
          * fully seeded generator, whatever the octave setting). Before: a
          * sub-sampled grid (1 cell in N) → extremes missed → CV results lost. */
-        static const int order[] = {0, 1, 5, 3, 2};
+        static const int order[] = {0, 1, 5, 3, 2};        /* cheapest noise first */
         int rx = x1 >> 2, rz = z1 >> 2;
         int rw = (x2 >> 2) - rx + 1; if (rw < 1) rw = 1;   /* viewer extent */
         int rh = (z2 >> 2) - rz + 1; if (rh < 1) rh = 1;
         const int INT_MIN_V = -2147483647 - 1;
         const int INT_MAX_V = 2147483647;
+        /* cheapest noise first (« within » first was measured slower: a 9-octave continentalness
+         * before a 2-octave temperature that rejects most seeds) */
         for (int j = 0; j < 5; j++) {
             int i = order[j];
-            if (c->cn_ok_lo[i] == INT_MIN_V && c->cn_ok_hi[i] == INT_MAX_V &&
-                c->cn_ex_lo[i] == INT_MIN_V && c->cn_ex_hi[i] == INT_MAX_V)
+            int has_ex = !(c->cn_ex_lo[i] == INT_MIN_V && c->cn_ex_hi[i] == INT_MAX_V);
+            int has_ok = !(c->cn_ok_lo[i] == INT_MIN_V && c->cn_ok_hi[i] == INT_MAX_V);
+            if (!has_ex && !has_ok)
                 continue;
+            if (!has_ex) {      /* (19/12) reach alone: stops at the first value that settles it */                      /* reach only: the first value that settles it */
+                const DoublePerlinNoise *hdp = clim_dp(env, i, -1);
+                double hmin, hmax;
+                Hit ht = { (double)c->cn_ok_lo[i], (double)c->cn_ok_hi[i], (c->cn_inv >> i) & 1 };
+                int hit = rmax_sq
+                    ? getParaRangeDisk(hdp, &hmin, &hmax, rx, rz, rw, rh, at_x, at_z, rmax_sq, &ht, f_hit)
+                    : getParaRange(hdp, &hmin, &hmax, rx, rz, rw, rh, &ht, f_hit);
+                if (hit)
+                    continue;                   /* found: this climate passes */
+                /* none found: the exact min / max decide, as before (a range jumped over) */
+                if (ht.inv) {
+                    if (!(hmin < ht.lo || hmax > ht.hi)) return 0;
+                } else if (hmin > ht.hi || hmax < ht.lo) return 0;
+                continue;
+            }
             const DoublePerlinNoise *ndp = clim_dp(env, i, -1);
             double pmin, pmax;
+            int ex_set = !(c->cn_ex_lo[i] == INT_MIN_V && c->cn_ex_hi[i] == INT_MAX_V);
+            int ok_set = !(c->cn_ok_lo[i] == INT_MIN_V && c->cn_ok_hi[i] == INT_MAX_V);
+            int ex_inv = ex_set && ((c->cn_inv >> (8 + i)) & 1);   /* (19/12) stay out of */
+            int ok_inv = ok_set && ((c->cn_inv >> i) & 1);         /* (19/12) reach outside */
             Confine cf = { (double)c->cn_ex_lo[i], (double)c->cn_ex_hi[i] };
+            int (*cb)(void *, int, int, double) = ex_inv ? f_avoid : f_confine;
             int out = rmax_sq                   /* q440: radius = the disk */
                 ? getParaRangeDisk(ndp, &pmin, &pmax, rx, rz, rw, rh, at_x, at_z,
-                                   rmax_sq, &cf, f_confine)
-                : getParaRange(ndp, &pmin, &pmax, rx, rz, rw, rh, &cf, f_confine);
+                                   rmax_sq, &cf, cb)
+                : getParaRange(ndp, &pmin, &pmax, rx, rz, rw, rh, &cf, cb);
             if (out)
-                return 0;                       /* left the exclusion bounds */
-            if (pmin > (double)c->cn_ok_hi[i] || pmax < (double)c->cn_ok_lo[i]) return 0;
-            if (pmin < (double)c->cn_ex_lo[i] || pmax > (double)c->cn_ex_hi[i]) return 0;
+                return 0;                       /* left the bounds (entered them: stay out of) */
+            if (ok_inv) {                       /* somewhere outside [lo, hi] */
+                if (!(pmin < (double)c->cn_ok_lo[i] || pmax > (double)c->cn_ok_hi[i])) return 0;
+            } else if (pmin > (double)c->cn_ok_hi[i] || pmax < (double)c->cn_ok_lo[i]) return 0;
+            if (ex_inv) {                       /* the whole area on one side of [lo, hi] */
+                if (!(pmax < (double)c->cn_ex_lo[i] || pmin > (double)c->cn_ex_hi[i])) return 0;
+            } else if (pmin < (double)c->cn_ex_lo[i] || pmax > (double)c->cn_ex_hi[i]) return 0;
         }
         env_push(env, cond_idx, cx_def, cz_def);
         return 1; }
 
     case CTYPE_HEIGHT: {
         if (env->mc < MC_1_18) return 0;    /* q449: mapApproxHeight is 1.18+ only */
-        if (!env->sn_ow_ready) {
-            initSurfaceNoise(&env->sn_ow, DIM_OVERWORLD, env->seed);
-            env->sn_ow_ready = 1;
-        }
-        env_set_dim(env, DIM_OVERWORLD);
-        /* mapApproxHeight (MC 1.18+) exige un générateur de bruit COMPLÈTEMENT
-         * initialisé (g.bn.nptype == -1). Une condition climat/noise antérieure
-         * peut l'avoir laissé sur un para précis → mapApproxHeight retourne 1
-         * sans calculer et y reste 0. On force applySeed si nécessaire. */
-        if (env->g.bn.nptype != -1) {
-            applySeed(&env->g, DIM_OVERWORLD, env->seed);
-            env->current_dim = DIM_OVERWORLD;
-            env->gbn_seed = ~0ULL;
-            env->gbn_nmax = -999;
-        }
+        /* (clim) mapApproxHeight's 1.18+ value (approx_height_at): the shift, C, E
+         * and W only, built on demand — no T / H, no biome tree search, no
+         * SurfaceNoise (only the 1.17- formula reads it) */
+        void (*hneed)(void *, int); void *hctx;
+        const BiomeNoise *hbn = env_bn(env, &hneed, &hctx);
         /* (q449) SSA's Approx Y (as the Python evaluator / the condition's
          * description): a grid over the disk of radius r around « at » (the
          * parent's position + the condition's at offset, the centre of its box);
@@ -3501,13 +5730,47 @@ static int eval_condition(SsaEnv *env, const SsaCond *c, int cond_idx,
         if (hr < 0) hr = 0;
         int64_t hstep = hr <= 0 ? 1 : (2 * hr) / 24 + 1;
         int hit = 0; int32_t hx = (int32_t)hcx, hz = (int32_t)hcz;
+#ifdef CB_ON
+        if (hr > 0) {                       /* (23/12) by groups: the exact height only where it can meet the test */
+            double X[CB_N], Z[CB_N]; int32_t bx[CB_N], bz[CB_N]; float ya[CB_N];
+            int n = 0, group = 8, ok = 1;
+            int64_t sz = hcz - hr, sx = hcx - hr;
+            while (ok && !hit) {
+                for (; n < group && sz <= hcz + hr; sz += hstep, sx = hcx - hr)
+                    for (; n < group && sx <= hcx + hr; sx += hstep) {
+                        if ((sx - hcx) * (sx - hcx) + (sz - hcz) * (sz - hcz) > hr * hr) continue;
+                        bx[n] = (int32_t)sx; bz[n] = (int32_t)sz; X[n] = (int)(sx >> 2); Z[n] = (int)(sz >> 2); n++;
+                        if (n == group) { sx += hstep; goto full; }
+                    }
+                if (!n) break;
+            full:
+                if (!approx_heights(env, hbn, hneed, hctx, X, Z, n, ya)) { ok = 0; break; }
+                for (int i = 0; i < n && !hit; i++) {
+                    const int out = ya[i] < c->height_ymin - HEIGHT_ERR || ya[i] > c->height_ymax + HEIGHT_ERR;
+                    const int in = ya[i] > c->height_ymin + HEIGHT_ERR && ya[i] < c->height_ymax - HEIGHT_ERR;
+                    if (c->height_invert ? in : out) continue;
+                    if (!(c->height_invert ? out : in)) {
+                        float y = approx_height_at(hbn, hneed, hctx, (int)X[i], (int)Z[i]);
+                        int in2 = (y >= c->height_ymin && y <= c->height_ymax);
+                        if (c->height_invert ? in2 : !in2) continue;
+                    }
+                    hit = 1; hx = bx[i]; hz = bz[i];
+                }
+                n = 0; group = CB_N;
+            }
+            if (ok) {
+                if (!hit) return 0;
+                env_push(env, cond_idx, hx, hz);
+                return 1;
+            }
+            hit = 0;
+        }
+#endif
         for (int64_t sz = hcz - hr; sz <= hcz + hr && !hit; sz += hstep) {
             for (int64_t sx = hcx - hr; sx <= hcx + hr; sx += hstep) {
                 if (hr > 0 && (sx - hcx) * (sx - hcx) + (sz - hcz) * (sz - hcz) > hr * hr)
                     continue;
-                float y = 0.f;
-                mapApproxHeight(&y, NULL, &env->g, &env->sn_ow,
-                                (int)(sx >> 2), (int)(sz >> 2), 1, 1);
+                float y = approx_height_at(hbn, hneed, hctx, (int)(sx >> 2), (int)(sz >> 2));
                 int in = (y >= c->height_ymin && y <= c->height_ymax);
                 if (c->height_invert ? !in : in) {
                     hit = 1; hx = (int32_t)sx; hz = (int32_t)sz;
@@ -3536,6 +5799,8 @@ static int eval_node_impl(SsaEnv *env, const SsaCond *conds, int n_conds,
                            CondCache *caches, int cond_1idx, int32_t at_x, int32_t at_z);
 static int eval_node_impl0(SsaEnv *env, const SsaCond *conds, int n_conds,
                            CondCache *caches, int cond_1idx, int32_t at_x, int32_t at_z);
+static int distance_node(SsaEnv *env, const SsaCond *conds, int n_conds, CondCache *caches,
+                         const SsaCond *c, int me, int32_t at_x, int32_t at_z);
 
 /* explain (08/10): a node evaluated again (next spiral cell, next structure
  * instance...) or failing must not leave the positions of an EARLIER attempt
@@ -3555,6 +5820,8 @@ static int eval_node(SsaEnv *env, const SsaCond *conds, int n_conds,
                       CondCache *caches,
                       int cond_1idx, int32_t at_x, int32_t at_z)
 {
+    if (cond_1idx >= 1 && cond_1idx <= n_conds && FROM_ORIGIN(&conds[cond_1idx - 1]))
+        at_x = at_z = 0;                                        /* (q519) */
     if (env->explain) {
         explain_clear_subtree(env, cond_1idx, 0);
         int r0 = eval_node_impl0(env, conds, n_conds, caches, cond_1idx, at_x, at_z);
@@ -3563,6 +5830,299 @@ static int eval_node(SsaEnv *env, const SsaCond *conds, int n_conds,
     }
     return eval_node_impl0(env, conds, n_conds, caches, cond_1idx, at_x, at_z);
 }
+
+/* (23/12) A spiral's positions, tested in groups: what its places must satisfy (the children of the spiral,
+ * their children … all ANDed) is first asked in a necessary form to many of them at once; those that surely fail
+ * are thrown away, the others are evaluated as usual, in the same order. Two kinds of tests:
+ *   - a climate at one cell: a climate point (cb_range), or the middle of an area where a climate must be in
+ *     its range everywhere;
+ *   - an area: a biome (required by a filter, any of those of a filter / a sample / the biome of a centre) or a
+ *     climate that must be somewhere in it (cb_squares: the bounds of the climates over the area).
+ * They are tried in the order that rejects the most for the work done, measured while searching. */
+#ifdef CB_ON
+#define SPB_MAX 32
+typedef struct {
+    CbSpec q;
+    const CbPlan *plan;                     /* not NULL: an area where a biome of the plan must be possible */
+    double rad;                             /* > 0: an area, its half-side (climate units) */
+    float mx, mz;                           /* its middle, from the position of `par` (climate units) */
+    int inv, node, par;                     /* par: index of the point it is placed from, -1: the spiral */
+    int32_t ox, oz;
+    int same;                               /* the cell of its parent (no offset) */
+    int place;                              /* its own children are placed from its cell */
+    double work, in, out;                   /* measured: samples, positions tested, positions kept */
+} SpbPoint;
+typedef struct {
+    uint32_t id; int node, n;
+    SpbPoint p[SPB_MAX];
+    int ord[SPB_MAX], ticks;
+} SpbState;
+#define SPB_SLOTS 8
+static __thread SpbState *g_spb;
+static __thread int g_spb_next;
+
+/* an area test: the box of condition c, from the position of `par` */
+static SpbPoint *spb_area(SpbState *S, const SsaCond *c, int k, int par, double more)
+{
+    if (S->n >= SPB_MAX) return NULL;
+    int32_t x1 = c->x1, z1 = c->z1, x2 = c->x2, z2 = c->z2;
+    if (c->rmax > 0) { x1 = z1 = -(c->rmax - 1); x2 = z2 = c->rmax - 1; }
+    if (x2 < x1 || z2 < z1) return NULL;
+    const double hx = ((double)x2 - x1) / 8, hz = ((double)z2 - z1) / 8;
+    SpbPoint *p = &S->p[S->n];
+    memset(p, 0, sizeof(*p));
+    p->rad = (hx > hz ? hx : hz) + 1.01 + more;
+    /* past this size, no octave of any climate says anything (cb_squares) */
+    if (p->rad > 0.3 * 4096) return NULL;
+    p->mx = (float)(((double)x1 + x2) / 8); p->mz = (float)(((double)z1 + z2) / 8);
+    p->node = k; p->par = par;
+    S->n++;
+    return p;
+}
+
+/* biomes: one of ids[0 .. n - 1] must be somewhere in the area of c */
+static void spb_biomes(SpbState *S, int mc, const SsaCond *c, int k, int par, const int32_t *ids, int n, double more)
+{
+    BiomePrune bp;
+    int id[BPRUNE_MAX];
+    if (n < 1 || n > BPRUNE_MAX) return;
+    for (int i = 0; i < n; i++) id[i] = ids[i];
+    if (!setupBiomePrune(&bp, mc, id, n)) return;
+    const CbPlan *P = cbp_get(&bp, mc);
+    if (!P) return;
+    SpbPoint *p = spb_area(S, c, k, par, more);
+    if (p) p->plan = P;
+}
+
+static void spb_collect(SsaEnv *env, const SsaCond *conds, int n_conds, int node, int par, SpbState *S)
+{
+    if (!env->co || !env->co->ready || node < 0 || node >= KIDS_MAXN) return;
+    int nk = env->co->n_kids[node];
+    for (int i = 0; i < nk && S->n < SPB_MAX; i++) {
+        int k = env->co->kids[node][i];
+        if (k < 1 || k > n_conds || conds[k - 1].cond_idx != k) continue;
+        const SsaCond *c = &conds[k - 1];
+        if (FROM_ORIGIN(c)) continue;
+        if (c->ctype == CTYPE_BIOME_FILTER && !c->exclude && c->biome_dim == DIM_OVERWORLD) {
+            const int sc = c->biome_scale > 0 ? c->biome_scale : 4;
+            const double more = sc == 4 ? SHIFT_MAX : sc == 1 ? SHIFT_MAX + 2 : sc / 4;
+            if (c->biome_match_any & 1) spb_biomes(S, env->mc, c, k, par, c->biomes_incl, c->n_incl, more);
+            else for (int e = 0; e < c->n_incl; e++) spb_biomes(S, env->mc, c, k, par, &c->biomes_incl[e], 1, more);
+            continue;
+        }
+        if (c->ctype == CTYPE_BIOME_SAMPLE && c->coverage > 0 && c->coverage <= 1 && c->confidence > 0 && c->confidence < 1) {
+            const int sc = c->biome_scale > 0 ? c->biome_scale : 4;
+            spb_biomes(S, env->mc, c, k, par, c->biomes_incl, c->n_incl, sc == 4 ? SHIFT_MAX : sc == 1 ? SHIFT_MAX + 2 : sc / 4);
+            continue;
+        }
+        if (c->ctype == CTYPE_BIOME_CENTER && !c->exclude) {
+            spb_biomes(S, env->mc, c, k, par, &c->biome_id, 1, SHIFT_MAX);
+            continue;
+        }
+        if (c->climate_para < 0 || c->climate_para >= NP_MAX || c->climate_para == NP_DEPTH) continue;
+        const double lo = (c->climate_mode & 4) ? c->climate_vmin : -INFINITY;
+        const double hi = (c->climate_mode & 8) ? c->climate_vmax : +INFINITY;
+        CbSpec q = { c->climate_para, c->climate_nmax, c->climate_omask, lo, hi, NULL, 0, {0}, {0} };
+        if (c->ctype == CTYPE_NOISE_SAMPLE) {
+            if (c->climate_invert || !(c->coverage > 0 && c->coverage <= 1 && c->confidence > 0 && c->confidence < 1)) continue;
+            SpbPoint *p = spb_area(S, c, k, par, 0);
+            if (p) p->q = q;
+            continue;
+        }
+        if (c->ctype != CTYPE_CLIMATE_MINMAX) continue;
+        const int one = c->rmax == 0 && c->x1 == c->x2 && c->z1 == c->z2;
+        if (!one) {
+            if (c->climate_invert) continue;
+            const int lmin = c->climate_mode & 1, lmax = c->climate_mode & 2;
+            /* somewhere: the lowest value ≤ the maximum, the highest value ≥ the minimum */
+            CbSpec a = q, m = q;
+            if (lmin || !lmax) a.lo = -INFINITY; else a.hi = INFINITY;
+            if (!lmin && !lmax) { a.lo = lo; a.hi = hi; m.lo = -INFINITY; m.hi = INFINITY; }
+            else if (lmin && lmax) { a.lo = -INFINITY; a.hi = INFINITY; }
+            /* everywhere: so in the middle too */
+            else if (lmin) m.hi = INFINITY;
+            else m.lo = -INFINITY;
+            if (!lmin && !lmax) { a.lo = -INFINITY; a.hi = INFINITY; }
+            if (a.lo > -INFINITY || a.hi < INFINITY) {
+                SpbPoint *p = spb_area(S, c, k, par, 0);
+                if (p) p->q = a;
+            }
+            if ((m.lo > -INFINITY || m.hi < INFINITY) && S->n < SPB_MAX) {
+                SpbPoint *p = &S->p[S->n++];
+                memset(p, 0, sizeof(*p));
+                p->q = m; p->node = k; p->par = par;
+                if (c->rmax == 0) { p->ox = c->x1 + (c->x2 - c->x1) / 2; p->oz = c->z1 + (c->z2 - c->z1) / 2; }
+                p->same = p->ox == 0 && p->oz == 0 && (par < 0 || S->p[par].same);
+            }
+            continue;                           /* (its children: placed where the extreme is) */
+        }
+        SpbPoint *p = &S->p[S->n];
+        memset(p, 0, sizeof(*p));
+        p->q = q;
+        p->inv = c->climate_invert != 0;
+        p->node = k; p->par = par;
+        p->ox = c->x1; p->oz = c->z1;
+        p->same = p->ox == 0 && p->oz == 0 && (par < 0 || S->p[par].same);
+        int me = S->n++;
+        spb_collect(env, conds, n_conds, k, me, S);
+    }
+}
+
+static SpbState *spb_get(SsaEnv *env, const SsaCond *conds, int n_conds, int node)
+{
+    if (!g_spb && !(g_spb = (SpbState *)calloc(SPB_SLOTS, sizeof(SpbState)))) return NULL;
+    if (!env->co || !env->co->ready) return NULL;
+    for (int s = 0; s < SPB_SLOTS; s++)
+        if (g_spb[s].id == env->co->id && g_spb[s].node == node) return g_spb[s].n ? &g_spb[s] : NULL;
+    static __thread SpbState n;
+    memset(&n, 0, sizeof(n));
+    n.id = env->co->id; n.node = node;
+    spb_collect(env, conds, n_conds, node, -1, &n);
+    for (int s = 0; s < SPB_SLOTS && n.n; s++) {        /* the same tests before (the previous batch): what was measured */
+        SpbState *S = &g_spb[s];
+        if (S->node != node || S->n != n.n) continue;
+        int ok = 1;
+        for (int i = 0; i < n.n && ok; i++) {
+            const SpbPoint *a = &S->p[i], *b = &n.p[i];
+            ok = a->q.para == b->q.para && a->q.nmax == b->q.nmax && a->q.omask == b->q.omask && a->inv == b->inv
+                 && a->node == b->node && a->par == b->par && a->plan == b->plan && a->rad == b->rad && a->mx == b->mx
+                 && a->mz == b->mz && a->q.lo == b->q.lo && a->q.hi == b->q.hi && a->ox == b->ox && a->oz == b->oz;
+        }
+        if (ok) { S->id = n.id; return S; }
+    }
+    SpbState *S = &g_spb[g_spb_next];
+    g_spb_next = (g_spb_next + 1) % SPB_SLOTS;
+    *S = n;
+    for (int i = 0; i < n.n; i++) S->ord[i] = i;
+    return S->n ? S : NULL;
+}
+
+static void spb_sort(SpbState *S)
+{
+    double w[SPB_MAX];
+    for (int i = 0; i < S->n; i++) {
+        SpbPoint *p = &S->p[i];
+        w[i] = p->in > 0 ? (p->work / p->in) / ((p->in - p->out) / p->in + 1e-4) : 0;   /* (not tried yet: first) */
+        if (p->in > 1e7) { p->in *= .5; p->out *= .5; p->work *= .5; }
+    }
+    for (int i = 1; i < S->n; i++)
+        for (int j = i; j > 0 && w[S->ord[j]] < w[S->ord[j - 1]]; j--) {
+            int o = S->ord[j]; S->ord[j] = S->ord[j - 1]; S->ord[j - 1] = o;
+        }
+}
+
+/* The positions (x, z) of a spiral → the cells point o reads: its parents' offsets, one by one */
+static inline int32_t spb_cell(const SpbState *S, const int *path, int np, int32_t v, int dz)
+{
+    for (int q = np - 1; q >= 0; q--)
+        v = ((v + (dz ? S->p[path[q]].oz : S->p[path[q]].ox)) >> 2) << 2;
+    return v >> 2;
+}
+
+/* Of the positions of `keep` ((gx[i], gz[i]), i < n; n = 0: the grid gx[i & 7], gz[i >> 3]), those no
+ * point surely rejects. */
+static uint64_t spb_filter(SsaEnv *env, SpbState *S, const int32_t *gx, const int32_t *gz, int n, uint64_t keep)
+{
+    double X[CB_N], Z[CB_N];
+    const int nx = n ? n : 8;
+    SsaProf *pf = env->prof;
+    int have = 0;
+    for (int o = 0; o < S->n && keep; o++) {
+        SpbPoint *p = &S->p[S->ord[o]];
+        if (p->rad > 0 && (n || (p->in > 4096 && p->out > p->in * 0.99)))
+            continue;                           /* (an area: on a grid only; and not when it rejects nothing) */
+        if (p->rad > 0) {
+            int path[SPB_MAX], np = 0;
+            for (int q = p->par; q >= 0; q = S->p[q].par) path[np++] = q;
+            for (int i = 0; i < 8; i++) {
+                int32_t x = gx[i], z = gz[i];
+                for (int q = np - 1; q >= 0; q--) {
+                    x = ((x + S->p[path[q]].ox) >> 2) << 2; z = ((z + S->p[path[q]].oz) >> 2) << 2;
+                }
+                X[i] = x / 4.0 + p->mx; Z[i] = z / 4.0 + p->mz;
+            }
+            have = 0;
+        } else if (!p->same || !have) {
+            int path[SPB_MAX], np = 0;
+            for (int q = S->ord[o]; q >= 0; q = S->p[q].par) path[np++] = q;
+            if (p->same) np = 0;
+            for (int i = 0; i < nx; i++) { X[i] = spb_cell(S, path, np, gx[i], 0); Z[i] = spb_cell(S, path, np, gz[i], 1); }
+            have = p->same;
+        }
+        uint64_t in, und; int64_t work = 0;
+        uint64_t t0 = pf && pf->timing ? SSA_TICKS() : 0;
+        if (p->plan) {
+            in = 0; und = cbp_squares(env, NULL, p->plan, (1u << p->plan->nb) - 1, X, Z, p->rad, keep, &work);
+        } else if (p->rad > 0) {
+            float a_[64], b_[64];
+            in = 0; und = cb_squares(env, &p->q, X, Z, p->rad, keep, &work, a_, b_);
+        } else und = cb_range(env, &p->q, X, Z, n, keep, &in, &work, NULL, NULL);
+        const uint64_t left = p->inv ? keep & ~in : (in | und);
+        const int a = __builtin_popcountll(keep), b = __builtin_popcountll(left);
+        p->work += work; p->in += a; p->out += b;
+        if (pf) {                               /* the profiler: the rejected ones (the others are counted when evaluated) */
+            int q = p->node - 1;
+            if (q >= 0 && q < MAX_CONDS) {
+                if (pf->reach_stamp[q] != pf->stamp) { pf->reach_stamp[q] = pf->stamp; pf->reached[q]++; }
+                pf->checks[q] += a - b;
+                if (pf->timing) { uint64_t el = SSA_TICKS() - t0; pf->ticks[q] += el; pf->child_ticks += el; }
+            }
+        }
+        keep = left;
+    }
+    if ((++S->ticks & 15) == 1 || S->ticks < 4) spb_sort(S);
+    return keep;
+}
+
+/* A spiral's grid in tiles of 8 × 8 positions, each one tested whole the first time the spiral enters it
+ * (cb_tile: the lattice cells are read once for all of it). One store per level of nested spirals. */
+#define SPT_LEVELS 3
+#define SPT_MAX    (1 << 20)                /* tiles: 67 M positions; larger spirals go by groups */
+typedef struct { uint64_t *keep; uint32_t *stamp; size_t cap; uint32_t gen; } SpbTiles;
+static __thread SpbTiles g_spt[SPT_LEVELS];
+static __thread int g_spt_level;
+
+static SpbTiles *spt_get(int64_t nx, int64_t nz)    /* (grid positions) */
+{
+    if (g_spt_level >= SPT_LEVELS) return NULL;
+    if (nx <= 0 || nz <= 0 || nx > (int64_t)8 * SPT_MAX || nz > (int64_t)8 * SPT_MAX) return NULL;
+    int64_t n = ((nx + 7) >> 3) * ((nz + 7) >> 3);
+    if (n > SPT_MAX) return NULL;
+    SpbTiles *T = &g_spt[g_spt_level];
+    if ((size_t)n > T->cap) {
+        size_t cap = (size_t)n + (size_t)n / 2 + 64;
+        uint64_t *k = (uint64_t *)realloc(T->keep, cap * sizeof(uint64_t));
+        if (k) T->keep = k;
+        uint32_t *s = (uint32_t *)realloc(T->stamp, cap * sizeof(uint32_t));
+        if (s) T->stamp = s;
+        if (!k || !s) return NULL;
+        memset(T->stamp + T->cap, 0, (cap - T->cap) * sizeof(uint32_t));
+        T->cap = cap;
+    }
+    if (++T->gen == 0) { memset(T->stamp, 0, T->cap * sizeof(uint32_t)); T->gen = 1; }
+    return T;
+}
+
+static inline int spt_keep(SsaEnv *env, SpbState *S, SpbTiles *T, const SpiralIter *it, int64_t w)
+{
+    const uint32_t u = (uint32_t)(it->lrx - it->rx1), v = (uint32_t)(it->lrz - it->rz1);
+    const size_t k = (size_t)(v >> 3) * w + (u >> 3);
+    if (T->stamp[k] != T->gen) {
+        int32_t gx[8], gz[8];
+        for (int i = 0; i < 8; i++) {
+            gx[i] = (int32_t)(((int64_t)it->rx1 + (u & ~7u) + i) * it->step + it->ox);
+            gz[i] = (int32_t)(((int64_t)it->rz1 + (v & ~7u) + i) * it->step + it->oz);
+        }
+        uint64_t all = ~0ULL;                   /* (not past the edge of the grid) */
+        int ex = it->rx2 - it->rx1 - (int)(u & ~7u), ez = it->rz2 - it->rz1 - (int)(v & ~7u);
+        if (ex < 7) all &= 0x0101010101010101ULL * ((1u << (ex + 1)) - 1);
+        if (ez < 7) all &= (1ULL << (8 * (ez + 1))) - 1;
+        T->keep[k] = spb_filter(env, S, gx, gz, 0, all);
+        T->stamp[k] = T->gen;
+    }
+    return (T->keep[k] >> ((v & 7) * 8 + (u & 7))) & 1;
+}
+#endif
 
 static int eval_node_impl0(SsaEnv *env, const SsaCond *conds, int n_conds,
                            CondCache *caches,
@@ -3586,6 +6146,141 @@ static int eval_node_impl0(SsaEnv *env, const SsaCond *conds, int n_conds,
         r = eval_node_impl(env, conds, n_conds, caches, cond_1idx, at_x, at_z);
     }
     if (r && pf->pass_stamp[i] != pf->stamp) { pf->pass_stamp[i] = pf->stamp; pf->passed[i]++; }
+    return r;
+}
+
+/* The places condition k can be found at, from (at_x, at_z): every instance of a structure whose
+ * own conditions pass, the place found for anything else. -1: it passes without a place (« none in
+ * the area »). *out is allocated (free it). */
+static int places_of(SsaEnv *env, const SsaCond *conds, int n_conds, CondCache *caches, int k,
+                     int32_t at_x, int32_t at_z, Pos **out)
+{
+    const SsaCond *c = &conds[k - 1];
+    if (FROM_ORIGIN(c)) at_x = at_z = 0;
+    int structure = (c->ctype == CTYPE_STRUCTURE_OW || c->ctype == CTYPE_STRUCTURE_NETHER
+                     || c->ctype == CTYPE_STRUCTURE_END) && !c->exclude;
+    *out = (Pos *)malloc(sizeof(Pos) * (structure ? STRUCT_SPLIT_MAX : 1));
+    if (!*out) return 0;
+    if (!structure) {
+        if (!eval_node(env, conds, n_conds, caches, k, at_x, at_z)) return 0;
+        if (c->exclude || k > MAX_CONDS || !env->positions[k].valid) return -1;
+        (*out)[0].x = env->positions[k].x; (*out)[0].z = env->positions[k].z;
+        return 1;
+    }
+    SsaProf *pf = env->prof;
+    if (pf && k <= MAX_CONDS && pf->reach_stamp[k - 1] != pf->stamp) {
+        pf->reach_stamp[k - 1] = pf->stamp; pf->reached[k - 1]++;
+    }
+    int n;
+    if (c->min_count > 1) {                      /* « at least 2 villages »: one place, their centre */
+        int64_t xs = 0, zs = 0;
+        n = struct_collect(env, c, k, caches, at_x, at_z, *out, 1, 0, &xs, &zs);
+        n = n >= c->min_count ? ((*out)[0].x = (int)(xs / n), (*out)[0].z = (int)(zs / n), 1) : 0;
+    } else {
+        n = struct_collect(env, c, k, caches, at_x, at_z, *out, STRUCT_SPLIT_MAX, STRUCT_SPLIT_MAX, NULL, NULL);
+        if (n > STRUCT_SPLIT_MAX) n = STRUCT_SPLIT_MAX;
+    }
+    prof_check(env, k, n > 0);
+    int kept = 0;
+    for (int i = 0; i < n; i++) {
+        Pos p = (*out)[i];
+        int ok = 1;
+        env_push(env, k, p.x, p.z);
+        for (int j = 0; j < n_conds && ok; j++)
+            if (conds[j].cond_idx && conds[j].parent_idx == k && conds[j].cond_idx != k)
+                ok = eval_node(env, conds, n_conds, caches, conds[j].cond_idx, p.x, p.z);
+        if (ok) (*out)[kept++] = p;
+    }
+    if (kept && pf && k <= MAX_CONDS && pf->pass_stamp[k - 1] != pf->stamp) {
+        pf->pass_stamp[k - 1] = pf->stamp; pf->passed[k - 1]++;
+    }
+    if (env->explain) explain_clear_subtree(env, k, 0);
+    return kept;
+}
+
+#define DIST_MAX 8                      /* conditions a distance gate compares */
+static int dist_pick(const SsaCond *c, Pos *const *pl, const int *n, int m, int i, int *pick)
+{
+    if (i == m) return 1;
+    int64_t lo = c->rav_depth > 0 ? c->rav_depth : 0, hi = c->rav_len;
+    for (pick[i] = 0; pick[i] < (n[i] < 0 ? 1 : n[i]); pick[i]++) {
+        int ok = 1;
+        for (int j = 0; j < i && ok && n[i] > 0; j++) {
+            if (n[j] < 0) continue;
+            int64_t dx = (int64_t)pl[i][pick[i]].x - pl[j][pick[j]].x, dz = (int64_t)pl[i][pick[i]].z - pl[j][pick[j]].z;
+            int64_t d2 = dx * dx + dz * dz;
+            ok = d2 >= lo * lo && (hi <= 0 || d2 <= hi * hi);
+        }
+        if (ok && dist_pick(c, pl, n, m, i + 1, pick)) return 1;
+    }
+    return 0;
+}
+static int distance_node(SsaEnv *env, const SsaCond *conds, int n_conds, CondCache *caches,
+                         const SsaCond *c, int me, int32_t at_x, int32_t at_z)
+{
+    int kids[MAX_CONDS], m = 0;
+    if (env->co && env->co->ready && me >= 0 && me < KIDS_MAXN) {
+        m = env->co->n_kids[me];
+        for (int i = 0; i < m; i++) kids[i] = env->co->kids[me][i];
+    } else {
+        for (int i = 0; i < n_conds; i++)
+            if (conds[i].cond_idx && conds[i].parent_idx == me && conds[i].cond_idx != me) kids[m++] = conds[i].cond_idx;
+    }
+    int pi = c->parent_idx;
+    SsaPos sv = env->positions[pi <= MAX_CONDS ? pi : 0];
+    if (pi <= MAX_CONDS) env_push(env, pi, at_x, at_z);
+    env_push(env, me, at_x, at_z);
+    Pos *pl[DIST_MAX]; int n[DIST_MAX], pick[DIST_MAX], got = 0, r = 1;
+    /* (23/12) « Middle » (rav_width): the first two of the list are the ends, the others are tested halfway */
+    const int mid = c->rav_width == 1 && m > 1;
+    if (mid)
+        for (int e = 0; e < 2; e++)
+            for (int i = e + 1; i < m; i++)
+                if (kids[i] < kids[e]) {         /* (the rest keeps its order, the cheapest first) */
+                    const int k = kids[i];
+                    for (int j = i; j > e; j--) kids[j] = kids[j - 1];
+                    kids[e] = k;
+                }
+    for (int i = 0; i < (mid ? 2 : m) && r; i++) {
+        if (i >= DIST_MAX) { r = eval_node(env, conds, n_conds, caches, kids[i], at_x, at_z); continue; }
+        n[got] = places_of(env, conds, n_conds, caches, kids[i], at_x, at_z, &pl[got]);
+        if (n[got] == 0) r = 0;
+        got++;
+    }
+    int32_t mx = at_x, mz = at_z;
+    if (mid && r) {                              /* the others, in the middle of the first two places that allow it */
+        const int64_t lo = c->rav_depth > 0 ? c->rav_depth : 0, hi = c->rav_len;
+        r = 0;
+        for (int a = 0; a < n[0] && !r; a++)
+            for (int b = 0; b < n[1] && !r; b++) {
+                if (env->stop_flag && *env->stop_flag) { a = n[0]; break; }
+                const int64_t dx = (int64_t)pl[1][b].x - pl[0][a].x, dz = (int64_t)pl[1][b].z - pl[0][a].z;
+                const int64_t d2 = dx * dx + dz * dz;
+                if (d2 < lo * lo || (hi > 0 && d2 > hi * hi)) continue;
+                mx = (int32_t)(((int64_t)pl[0][a].x + pl[1][b].x) >> 1);
+                mz = (int32_t)(((int64_t)pl[0][a].z + pl[1][b].z) >> 1);
+                env_push(env, me, mx, mz);
+                r = 1;
+                for (int i = 2; i < m && r; i++) r = eval_node(env, conds, n_conds, caches, kids[i], mx, mz);
+                pick[0] = a; pick[1] = b;
+            }
+    } else if (r) r = dist_pick(c, pl, n, got, 0, pick);
+    prof_check(env, me, r);
+    if (r && env->explain)                       /* where: the places chosen, with what is under them */
+        for (int i = 0; i < got; i++) {
+            if (n[i] < 0) continue;
+            Pos p = pl[i][pick[i]];
+            env_push(env, kids[i], p.x, p.z);
+            const SsaCond *k = &conds[kids[i] - 1];
+            if (k->ctype != CTYPE_STRUCTURE_OW && k->ctype != CTYPE_STRUCTURE_NETHER && k->ctype != CTYPE_STRUCTURE_END)
+                continue;
+            for (int j = 0; j < n_conds; j++)
+                if (conds[j].cond_idx && conds[j].parent_idx == kids[i] && conds[j].cond_idx != kids[i])
+                    eval_node(env, conds, n_conds, caches, conds[j].cond_idx, p.x, p.z);
+        }
+    for (int i = 0; i < got; i++) free(pl[i]);
+    if (r) env_push(env, me, mx, mz);
+    if (pi <= MAX_CONDS) env->positions[pi] = sv;
     return r;
 }
 
@@ -3758,6 +6453,79 @@ static int eval_node_impl(SsaEnv *env, const SsaCond *conds, int n_conds,
         }
     }
 
+    /* (q522) distance gate: every condition under it passes, and any two of the places they were
+     * found at are rav_depth .. rav_len blocks apart (rav_len 0: no limit) */
+    if (c->ctype == CTYPE_DISTANCE)
+        return distance_node(env, conds, n_conds, caches, c, cond_1idx, at_x, at_z);
+
+    /* (q520) ring iterator: the conditions under it are tested at each point of the circle (all
+     * of them at one point: the point passes); enough points: it passes, at its own place */
+    if (c->ctype == CTYPE_RING) {
+        int kids[MAX_CONDS], nk = 0;
+        if (env->co && env->co->ready && cond_1idx >= 0 && cond_1idx < KIDS_MAXN) {
+            nk = env->co->n_kids[cond_1idx];
+            for (int i = 0; i < nk; i++) kids[i] = env->co->kids[cond_1idx][i];
+        } else {
+            for (int i = 0; i < n_conds; i++)
+                if (conds[i].cond_idx && conds[i].parent_idx == cond_1idx && conds[i].cond_idx != cond_1idx)
+                    kids[nk++] = conds[i].cond_idx;
+        }
+        SsaPos sv = (parent_idx <= MAX_CONDS) ? env->positions[parent_idx] : env->positions[0];
+        if (parent_idx <= MAX_CONDS) env_push(env, parent_idx, at_x, at_z);
+        int n = ring_n(c), need = ring_need(c), got = 0;
+        int rec = env->explain && g_ring;
+        if (rec) {                                 /* an earlier place of the same ring is forgotten */
+            int w = 0;
+            for (int k = 0; k < g_ring_n; k++)
+                if (g_ring[k].node != cond_1idx) g_ring[w++] = g_ring[k];
+            g_ring_n = w;
+        }
+        if (cond_1idx <= MAX_CONDS) { env->ring_c[cond_1idx].x = at_x; env->ring_c[cond_1idx].z = at_z; }
+        if (!nk) got = n;                          /* empty: ignored, as an empty OR */
+        else for (int s = 0, ns = ring_sizes(c), best = -1, w0 = g_ring_n; s < ns; s++) {   /* (q532) each size */
+            int64_t rad = ring_radius(c, s);
+            int w1 = g_ring_n;
+            got = 0;
+            for (int k = 0; k < n; k++) {
+                int32_t px, pz;
+                ring_at(c, k, rad, &px, &pz);
+                px += at_x; pz += at_z;
+                env_push(env, cond_1idx, px, pz);
+                int ok = 1;
+                for (int i = 0; i < nk && ok; i++)
+                    if (!eval_node(env, conds, n_conds, caches, kids[i], px, pz)) ok = 0;
+                got += ok;
+                if (rec && g_ring_n < RING_REC_MAX) {
+                    RingRec r = { cond_1idx, k, px, pz, ok };
+                    g_ring[g_ring_n++] = r;
+                }
+                if (!env->explain && (got >= need || got + (n - k - 1) < need)) break;
+            }
+            if (rec) {                             /* kept: the size that passes, else the nearest to it */
+                if (got > best) {
+                    int m = g_ring_n - w1;
+                    memmove(g_ring + w0, g_ring + w1, sizeof(RingRec) * (size_t)m);
+                    g_ring_n = w0 + m; best = got;
+                } else g_ring_n = w1;
+            }
+            if (got >= need) break;
+        }
+        int r = got >= need;
+        prof_check(env, cond_1idx, r);
+        if (env->explain) {
+            for (int i = 0; i < nk; i++) explain_clear_subtree(env, kids[i], 0);  /* (many places: none) */
+            if (!r && parent_idx != 0) {           /* not the place that will match */
+                int w = 0;
+                for (int k = 0; k < g_ring_n; k++)
+                    if (g_ring[k].node != cond_1idx) g_ring[w++] = g_ring[k];
+                g_ring_n = w;
+            }
+        }
+        if (r) env_push(env, cond_1idx, at_x, at_z);
+        if (parent_idx <= MAX_CONDS) env->positions[parent_idx] = sv;
+        return r;
+    }
+
     /* Court-circuit early : pour un nœud non-spiral et non-logique, on évalue
      * d'abord SA propre condition. Si elle échoue (cas fréquent — ex. la racine
      * climat rejette ~75% des graines), on retourne immédiatement sans collecter
@@ -3870,27 +6638,158 @@ static int eval_node_impl(SsaEnv *env, const SsaCond *conds, int n_conds,
         SpiralIter it;
         /* (q446) « Grid: on the reference »: reference + n × step */
         spiral_init(&it, bx1, bz1, bx2, bz2, step, rmax_sq, at_x, at_z,
-                    c->spiral_rel ? at_x : 0, c->spiral_rel ? at_z : 0);
+                    (c->spiral_rel & 1) ? at_x : 0, (c->spiral_rel & 1) ? at_z : 0);
         int32_t gx, gz;
         int spiral_guard = 0;
+        /* (clim) the first child is a climate point (« Locate climate extreme » on one
+         * cell): tested here, without the node machinery; eval_node runs only where it
+         * passes (the same test again, then its own children) — same answer */
+        const SsaCond *pc = NULL;
+        DoublePerlinNoise pdp;
+        double pvmin = 0, pvmax = 0;
+        if (n_children > 0 && !env->explain && !env->single_eval && env->mc >= MC_1_18) {
+            int k0 = children[0] - 1;
+            const SsaCond *fc = (k0 >= 0 && k0 < n_conds && conds[k0].cond_idx == children[0]) ? &conds[k0] : NULL;
+            if (fc && fc->ctype == CTYPE_CLIMATE_MINMAX && fc->rmax == 0 && fc->x1 == fc->x2 && fc->z1 == fc->z2
+                && !fc->climate_omask && fc->climate_para >= 0 && fc->climate_para < NP_MAX
+                && fc->climate_para != NP_DEPTH && !FROM_ORIGIN(fc)) {
+                pc = fc;
+                pdp = *clim_dp(env, fc->climate_para, fc->climate_nmax);    /* (a copy: the slot may be reused) */
+                pvmin = (fc->climate_mode & 4) ? fc->climate_vmin : -INFINITY;
+                pvmax = (fc->climate_mode & 8) ? fc->climate_vmax : +INFINITY;
+            }
+        }
+        SsaProf *ppf = env->prof;
         /* (19/10) the positions kept by the GPU only (already in spiral order) */
         const int use_cand = (env->cand_xz && env->cand_node == cond_1idx);
         int cand_k = 0;
-        while (use_cand ? (cand_k < env->cand_n
+#ifdef CB_ON
+        SpbState *spb = (n_children > 0 && !env->explain && !env->single_eval && env->mc >= MC_1_18)
+                        ? spb_get(env, conds, n_conds, cond_1idx) : NULL;
+        int32_t bx[CB_N], bz[CB_N];
+        int bn = 0, bk = 0, bsize = 16, bend = 0;
+        SpbTiles *spt = NULL; int64_t spt_w = 0;
+        if (spb) {
+            const int64_t nx = (int64_t)it.rx2 - it.rx1 + 1, nz = (int64_t)it.rz2 - it.rz1 + 1;
+            if (!use_cand && nx * nz < 4) spb = NULL;
+            else {
+                pc = NULL;
+                if (!use_cand && nx > 1 && nz > 1 && nx * nz >= 24 && (spt = spt_get(nx, nz)) != NULL) {
+                    spt_w = (nx + 7) >> 3;
+                    g_spt_level++;
+                }
+            }
+        }
+#endif
+        const int places = spiral_need(c);               /* (q522) how many, 1 = the first */
+        Pos acc[COUNT_MAX]; int n_acc = 0;
+        /* (q515) located: the search already found where this spiral passes from this anchor
+         * (its first position that does): tried alone, the whole spiral only if it fails */
+        for (int k = 0; k < env->n_hint && !result; k++) {
+            const SsaSpot *h = &env->hint[k];
+            if (h->node != cond_1idx || h->ax != at_x || h->az != at_z) continue;
+            if (h->sig && h->sig != spot_sig(conds, n_conds, cond_1idx)) continue;
+            if (places > 1 && !spiral_apart(c, acc, n_acc, h->x, h->z)) continue;
+            env_push(env, cond_1idx, h->x, h->z);
+            int all_ok = 1;
+            for (int i = 0; i < n_children && all_ok; i++)
+                if (!eval_node(env, conds, n_conds, caches, children[i], h->x, h->z))
+                    all_ok = 0;
+            if (all_ok) { acc[n_acc].x = h->x; acc[n_acc].z = h->z; result = ++n_acc >= places; }
+        }
+        if (!result) n_acc = 0;
+        if (!result)
+        while (1) {
+#ifdef CB_ON
+            if (spt) {                      /* (23/12) by tiles */
+                int more;
+                while ((more = spiral_next(&it, &gx, &gz)) && !spt_keep(env, spb, spt, &it, spt_w))
+                    if (env->stop_flag && ((++spiral_guard & 4095) == 0) && *env->stop_flag) { more = 0; break; }
+                if (!more) break;
+            } else if (spb) {               /* (23/12) by groups: what the climate points leave of them */
+                while (bk >= bn && !bend) {
+                    for (bn = 0; bn < bsize; bn++)
+                        if (!(use_cand ? (cand_k < env->cand_n
+                                          ? (bx[bn] = env->cand_xz[2*cand_k], bz[bn] = env->cand_xz[2*cand_k+1],
+                                             cand_k++, 1) : 0)
+                                       : spiral_next(&it, &bx[bn], &bz[bn]))) { bend = 1; break; }
+                    bk = 0; bsize = CB_N;
+                    if (bn) {
+                        uint64_t left = spb_filter(env, spb, bx, bz, bn, bn >= 64 ? ~0ULL : (1ULL << bn) - 1);
+                        for (bn = 0; left; left &= left - 1, bn++) {
+                            int i = __builtin_ctzll(left);
+                            bx[bn] = bx[i]; bz[bn] = bz[i];
+                        }
+                    }
+                    if (env->stop_flag && *env->stop_flag) { bend = 1; bn = 0; }
+                }
+                if (bk >= bn) break;
+                gx = bx[bk]; gz = bz[bk]; bk++;
+            } else
+#endif
+            if (!(use_cand ? (cand_k < env->cand_n
                            ? (gx = env->cand_xz[2*cand_k], gz = env->cand_xz[2*cand_k+1],
                               cand_k++, 1) : 0)
-                        : spiral_next(&it, &gx, &gz)) {
+                        : spiral_next(&it, &gx, &gz))) break;
             /* Arrêt réactif : une spirale fine sur une grande zone peut itérer
              * des dizaines de milliers de points ; on vérifie le drapeau Stop
              * périodiquement pour ne pas bloquer l'arrêt sur une seule seed. */
             if (env->stop_flag && ((++spiral_guard & 63) == 0) && *env->stop_flag)
                 break;
+            if (n_acc && !spiral_apart(c, acc, n_acc, gx, gz)) continue;     /* (one place: counted once) */
+            if (pc) {
+                int32_t rx = (gx + pc->x1) >> 2, rz = (gz + pc->z1) >> 2;
+                int ok = clim_point_decide(env, pc->climate_para, pc->climate_nmax, rx, rz,
+                                           pvmin, pvmax, pc->climate_invert != 0);
+                if (ok < 0) {
+                    double p = sampleDoublePerlinScattered(&pdp, rx, 0, rz) * 10000.0;
+                    ok = pc->climate_invert ? !(p > pvmin && p < pvmax) : (p >= pvmin && p <= pvmax);
+                }
+                if (!ok) {
+                    if (ppf) {                  /* the profiler still sees it reached */
+                        int q = pc->cond_idx - 1;
+                        if (q >= 0 && q < MAX_CONDS && ppf->reach_stamp[q] != ppf->stamp) {
+                            ppf->reach_stamp[q] = ppf->stamp; ppf->reached[q]++;
+                        }
+                    }
+                    continue;
+                }
+            }
             env_push(env, cond_1idx, gx, gz);
             int all_ok = 1;
             for (int i = 0; i < n_children && all_ok; i++)
                 if (!eval_node(env, conds, n_conds, caches, children[i], gx, gz))
                     all_ok = 0;
-            if (all_ok) { result = 1; break; }
+            if (all_ok && places == 1) { result = 1; spot_note(env, cond_1idx, at_x, at_z, gx, gz); break; }
+            if (all_ok) {
+                acc[n_acc].x = gx; acc[n_acc].z = gz;
+                if (++n_acc >= places) { result = 1; break; }
+            }
+        }
+#ifdef CB_ON
+        if (spt) g_spt_level--;
+#endif
+        if (result && places > 1) {                      /* (q522) the first place stands for them all */
+            int w = 0;
+            for (int k = 0; k < env->n_spot; k++) if (env->spot[k].node != cond_1idx) env->spot[w++] = env->spot[k];
+            env->n_spot = w;
+            if (w + n_acc <= SPOT_MAX)
+                for (int k = 0; k < n_acc; k++) {
+                    SsaSpot *q = &env->spot[env->n_spot++];
+                    q->node = cond_1idx; q->ax = at_x; q->az = at_z; q->x = acc[k].x; q->z = acc[k].z;
+                }
+            if (env->explain) {
+                for (int k = w = 0; k < g_ring_n; k++) if (g_ring[k].node != cond_1idx) g_ring[w++] = g_ring[k];
+                g_ring_n = w;
+                for (int k = 0; k < n_acc && g_ring && g_ring_n < RING_REC_MAX; k++) {
+                    RingRec q = { cond_1idx, k, acc[k].x, acc[k].z, 1 };
+                    g_ring[g_ring_n++] = q;
+                }
+                env_push(env, cond_1idx, acc[0].x, acc[0].z);
+                for (int i = 0; i < n_children; i++)
+                    eval_node(env, conds, n_conds, caches, children[i], acc[0].x, acc[0].z);
+            }
+            env_push(env, cond_1idx, acc[0].x, acc[0].z);
         }
     } else if (c->ctype == CTYPE_STRONGHOLD) {
         /* Anneau de strongholds comme ANCRE : on évalue les enfants PAR
@@ -4013,7 +6912,7 @@ static int clust_node(SsaEnv *env, const SsaCond *conds, int n_conds, CondCache 
         if (count == 0) { avg_ok = (n == 0); ax = (x1 + x2) >> 1; az = (z1 + z2) >> 1; }
         else if (n >= count && n > 0) { avg_ok = 1; ax = (int32_t)((xt << 4) / n) + 8; az = (int32_t)((zt << 4) / n) + 8; }
     } else if (c->ctype == CTYPE_FEATURE116) {   /* (10/10) */
-        if (f116_version_ok(env->mc)) {
+        if (feat_version_ok(env->mc)) {
             F116Ground gr = {NULL, NULL};
             env_set_dim(env, DIM_OVERWORLD);
             const Generator *g = &env->g;
@@ -4052,7 +6951,8 @@ static int clust_node(SsaEnv *env, const SsaCond *conds, int n_conds, CondCache 
         if (count == 0) { avg_ok = (n == 0); ax = (x1 + x2) >> 1; az = (z1 + z2) >> 1; }
         else if (n >= count && n > 0) { avg_ok = 1; ax = (int32_t)(xt / n); az = (int32_t)(zt / n); }
     } else if (c->ctype == CTYPE_BIOME_CENTER) {
-        env_set_dim(env, DIM_OVERWORLD);
+        if (env->mc < MC_1_18)                  /* (bio) 1.18+: ssa_biome_centers */
+            env_set_dim(env, DIM_OVERWORLD);
         Range r;
         r.scale = 4; r.x = x1 >> 2; r.z = z1 >> 2;
         r.sx = (x2 >> 2) - r.x + 1; if (r.sx < 1) r.sx = 1;
@@ -4064,7 +6964,15 @@ static int clust_node(SsaEnv *env, const SsaCond *conds, int n_conds, CondCache 
          * may be dropped below: ask for all, then (branch) keep the first
          * one that is kept — the parent position eval_condition gives too */
         int want = (rmax_sq || c->skip_ref) ? CLUST_MAX : branch ? 1 : (count == 0 ? 1 : CLUST_MAX);
-        int m = getBiomeCenters(inst, NULL, want, &env->g, r, c->biome_id,
+        int64_t bdisk[3] = { at_x, at_z, rmax_sq };
+        int m = ssa_biome_centers(env, &caches[cond_1idx - 1], inst, want, r, c->biome_id,     /* (bio) */
+                                  c->biome_min_size, c->biome_tolerance, rmax_sq ? bdisk : NULL,
+                                  (c->biome_match_any & BIOME_SURFACE) != 0);
+        if (m < 0)
+        m = rmax_sq                             /* (18/12) inside the circle only */
+              ? getBiomeCentersDisk(inst, NULL, want, &env->g, r, c->biome_id,
+                                    c->biome_min_size, c->biome_tolerance, NULL, at_x, at_z, rmax_sq)
+              : getBiomeCenters(inst, NULL, want, &env->g, r, c->biome_id,
                                 c->biome_min_size, c->biome_tolerance, NULL);
         if (m > want) m = want;
         if (count == 0) {
@@ -4207,6 +7115,7 @@ typedef struct {
     double amplitudes[10];
 } CrunchClimateInfo;
 
+#define CRUNCH_MAX_PAIRS 9               /* (18/12) continentalness: 9 non-zero octaves */
 static const CrunchClimateInfo crunch_climate_info[6] = {
     /* NP_TEMPERATURE */
     {-10, -12, 6, {1.5, 0, 1, 0, 0, 0, 0, 0, 0, 0}},
@@ -4301,7 +7210,7 @@ static float compute_crunchiness_score(uint64_t seed, int climate, int large,
         if (info->amplitudes[amp_i] == 0.0) continue;
         int hidx = hash_base + amp_i;
         if (hidx < 0 || hidx >= 13) { active_idx++; continue; }
-        if (active_idx >= 6) break;  /* user can only select up to 6 octave pairs */
+        if (active_idx >= CRUNCH_MAX_PAIRS) break;  /* (18/12) 9 pairs (was 6: continentalness has 9) */
         /* A stream */
         if (octave_mask & (1u << active_idx)) {
             float y = crunch_yfrac_for_octave(a_lo, a_hi, hidx);
@@ -4383,7 +7292,7 @@ EXPORT int ssa_crunch_gpu_params(int climate, int large, uint32_t octave_mask,
         if (info->amplitudes[amp_i] == 0.0) continue;
         int hidx = hash_base + amp_i;
         if (hidx < 0 || hidx >= 13) { active_idx++; continue; }
-        if (active_idx >= 6 || n >= max_pairs) break;
+        if (active_idx >= CRUNCH_MAX_PAIRS || n >= max_pairs) break;
         oct_lo[n] = md5_octave_n[hidx][0];
         oct_hi[n] = md5_octave_n[hidx][1];
         w_a[n] = (octave_mask & (1u << active_idx)) ? weights[2*active_idx] : 0.0f;
@@ -4403,9 +7312,12 @@ EXPORT int ssa_crunch_n_octaves(int climate)
     int n = 0;
     for (int i = 0; i < info->n_amps; i++)
         if (info->amplitudes[i] != 0.0) n++;
-    if (n > 6) n = 6;  /* UI cap */
+    if (n > CRUNCH_MAX_PAIRS) n = CRUNCH_MAX_PAIRS;
     return n;
 }
+
+/* (18/12) the octave pairs a crunchiness condition can use (Python checks it) */
+EXPORT int ssa_crunch_max_pairs(void) { return CRUNCH_MAX_PAIRS; }
 
 /* Debug: compute the same y_frac using cubiomes' slow path (setClimateParaSeed
  * + read .d2 from the resulting PerlinNoise). Used in tests to validate our
@@ -4595,12 +7507,12 @@ static int ssa_test_seed_pos_only(SsaEnv *env, const SsaCond *conds,
                                           0, 0))
                 return 0;
         }
-        else if (ctype == CTYPE_FEATURE116 && !conds[i].exclude && conds[i].struct_type == 1) {
+        else if (ctype == CTYPE_FEATURE116 && !conds[i].exclude && conds[i].struct_type == 1 && env->mc < MC_1_18_2) {
             /* (10/10) 48 bits only: lakes of both indices (a superset). Not the
              * dungeons: one that generates shifts the later attempts of its
              * chunk, so the 48-bit attempts are no superset of them. */
             const SsaCond *c = &conds[i];
-            if (!f116_version_ok(env->mc)) return 0;
+            if (!feat_version_ok(env->mc)) return 0;
             int32_t x1, z1, x2, z2; int64_t rmax_sq = 0;
             if (c->rmax > 0) {
                 int32_t rb = c->rmax - 1;
@@ -4685,6 +7597,7 @@ static int CLASSIFY_MC = 0;
 static int cond_is_dep48(const SsaCond *c) {
     if (c->ctype == CTYPE_STRUCTURE_OW && c->struct_type == Desert_Well && CLASSIFY_MC >= MC_1_18)
         return 0;
+    if (c->ctype == CTYPE_FEATURE116 && CLASSIFY_MC >= MC_1_18) return 0;      /* (22/12) the same */
     return ctype_is_dep48(c->ctype);
 }
 
@@ -4696,7 +7609,7 @@ static void classify_session(const SsaCond *conds, int n_conds,
         int ct = conds[i].ctype;
         if (cond_is_dep48(&conds[i])) {
             n48++;
-        } else if (ct == CTYPE_LOGIC_OR || ct == CTYPE_LOGIC_NOT) {
+        } else if (ct == CTYPE_LOGIC_OR || ct == CTYPE_LOGIC_NOT || ct == CTYPE_RING || ct == CTYPE_DISTANCE) {
             /* Un logique top-level : on inspecte ses descendants. S'il ne
              * contient QUE du dep48, il reste dep48 ; sinon dep64. */
             int sub64 = 0, sub48 = 0;
@@ -4717,7 +7630,7 @@ static void classify_session(const SsaCond *conds, int n_conds,
                 }
                 if (is_desc) {
                     if (cond_is_dep48(&conds[j])) sub48++;
-                    else if (conds[j].ctype != CTYPE_LOGIC_OR &&
+                    else if (conds[j].ctype != CTYPE_LOGIC_OR && conds[j].ctype != CTYPE_RING && conds[j].ctype != CTYPE_DISTANCE &&
                              conds[j].ctype != CTYPE_LOGIC_NOT) sub64++;
                 }
             }
@@ -4766,10 +7679,18 @@ static int cond_cost_heuristic(const SsaCond *c) {
         case CTYPE_SLIME:           v = 1; break;
         case CTYPE_SPAWN_FEATURE:   v = 300; break;
         case CTYPE_ELYTRA_SPAWN:    v = 1; break;     /* 48 bits cached, then 1-4 gateways (24/10) */   /* 48 bits first, then the exact terrain (10/10 bis) */
-        case CTYPE_FEATURE116:      v = 50 + 1500 * area_cells(c, 16); break;
+        case CTYPE_FEATURE116:      /* (22/12) 1.18+ lava lakes: ~0.1 ms a chunk */
+            v = 50 + (c->struct_type == 1 && CLASSIFY_MC >= MC_1_18 ? 100 : 1500) * area_cells(c, 16); break;
         case CTYPE_RAVINE:          v = 2 + area_cells(c, 16) * (c->rav_mode ? 600.0 : 1.5); break;   /* (08/12) */    /* exact terrain: ~1.5 ms a chunk (10/10 bis) */
         case CTYPE_LOGIC_OR:        v = 0.2; break;
         case CTYPE_LOGIC_NOT:       v = 0.2; break;
+        case CTYPE_DISTANCE:        v = 0.2; break;
+        case CTYPE_RING:            v = 0.2; break;      /* + sizes × points × child (subtree) */
+        case CTYPE_DIFFERENCE: {    /* (q532) two places, n × n samples each */
+            double n = diff_grid(c);
+            v = 2 * n * n * (c->climate_para < 0 ? 12 : 8);
+            break;
+        }
         case CTYPE_SCALE_TO_NETHER: v = 0.2; break;
         case CTYPE_SCALE_TO_OVERWORLD: v = 0.2; break;
         case CTYPE_CRUNCHINESS:     v = 3; break;
@@ -4796,24 +7717,27 @@ static int cond_cost_heuristic(const SsaCond *c) {
         case CTYPE_NOISE_SAMPLE: {  /* Monte-Carlo: a few dozen points */
             int n = c->climate_omask ? __builtin_popcount(c->climate_omask)
                   : c->climate_nmax > 0 ? c->climate_nmax : 12;
-            v = 8 + 2.0 * n;
+            v = 5 + 1.0 * n;
             break;
         }
         case CTYPE_FIRST_STRONGHOLD: v = 5; break;
-        case CTYPE_HEIGHT:          v = 40; break;   /* needs applySeed */
+        case CTYPE_HEIGHT:          v = c->rmax > 1 || c->x2 > c->x1 ? 80 : 15; break;       /* (23/12) */
         case CTYPE_SPIRAL:          v = 0.5; break;  /* + positions × child (subtree) */
         case CTYPE_BIOME_FILTER:
-            v = 20 + 0.05 * area_cells(c, c->biome_scale > 0 ? c->biome_scale : 4);
+            /* (23/12) measured again: tiles of 64 cells */
+            v = 12 + (c->biome_scale == 16 ? 0.006 : 0.025) * area_cells(c, c->biome_scale > 4 ? c->biome_scale : 4);
             break;
-        case CTYPE_STRUCTURE_OW:    v = 60; break;
+        case CTYPE_STRUCTURE_OW:    v = CLASSIFY_MC >= MC_1_18 ? 25 : 60; break;
         case CTYPE_STRUCTURE_NETHER:v = 60; break;
         case CTYPE_STRUCTURE_END:   v = 60; break;
         case CTYPE_BIOME_CENTER:
-            v = 80 + 0.05 * area_cells(c, c->biome_scale > 0 ? c->biome_scale : 4);
+            v = 40 + 0.01 * area_cells(c, c->biome_scale > 0 ? c->biome_scale : 4);
             break;
-        case CTYPE_BIOME_SAMPLE:    v = 300; break;   /* monteCarloBiomes */
+        case CTYPE_BIOME_SAMPLE:    /* (23/12) about 4 / coverage samples say no, tens of µs for the first ones */
+            v = 40 + 0.25 * (c->coverage > 0.008 ? 4 / c->coverage : 500);
+            break;
         case CTYPE_SPAWN:           v = 3000; break;  /* getSpawn is very expensive */
-        case CTYPE_STRONGHOLD:      v = 4000; break;  /* nextStronghold iterates rings */
+        case CTYPE_STRONGHOLD:      v = CLASSIFY_MC >= MC_1_18 ? 1200 : 4000; break;  /* nextStronghold iterates rings */
         default:                    v = 1000; break;
     }
     /* integer units of 0.1 µs, bounded */
@@ -4881,10 +7805,66 @@ static int cond_deferrable(const SsaCond *conds, int n_conds, int idx) {
     return 1;
 }
 
+static inline int cond_n_kids(const SsaEnv *env, const SsaCond *c) {
+    int k = c->cond_idx;
+    return (env->co && env->co->ready && k > 0 && k < KIDS_MAXN) ? env->co->n_kids[k] : 0;
+}
+
+/* a top-level structure WITH children (not excluded): testable alone */
+static inline int struct_parent(const SsaEnv *env, const SsaCond *c) {
+    return (c->ctype == CTYPE_STRUCTURE_OW || c->ctype == CTYPE_STRUCTURE_NETHER
+            || c->ctype == CTYPE_STRUCTURE_END) && !c->exclude && cond_n_kids(env, c) > 0;
+}
+
+/* (17/12) the parent alone: at least the instances its children need (1, or its
+ * instance count) — the same struct_collect as eval_node_impl, without the children */
+static int parent_alone(SsaEnv *env, const SsaCond *conds, int n_conds, CondCache *caches, int i)
+{
+    const SsaCond *c = &conds[i];
+    SsaProf *pf = env->prof;
+    int pi = c->cond_idx - 1;
+    if (pf && pi >= 0 && pi < MAX_CONDS && pf->reach_stamp[pi] != pf->stamp) {
+        pf->reach_stamp[pi] = pf->stamp; pf->reached[pi]++;
+    }
+    uint64_t t0 = (pf && pf->timing) ? SSA_TICKS() : 0;
+    int need = c->min_count <= 0 ? 1 : c->min_count;
+    SsaPos sv = env->positions[0];
+    env_push(env, 0, 0, 0);
+    Pos first;
+    int n = struct_collect(env, c, c->cond_idx, caches, 0, 0, &first, 1, need, NULL, NULL);
+    env->positions[0] = sv;
+    if (pf && pf->timing && pi >= 0 && pi < MAX_CONDS) pf->ticks[pi] += SSA_TICKS() - t0;
+    return n < 0 || n >= need;          /* unknown structure: left to the full test */
+}
+
+static int test_seed_sorted_0(SsaEnv *env, const SsaCond *conds, int n_conds,
+                                  CondCache *caches,
+                                  const int *order, int n_order);
 static int ssa_test_seed_sorted(SsaEnv *env, const SsaCond *conds, int n_conds,
                                   CondCache *caches,
                                   const int *order, int n_order)
 {
+    env->n_spot = 0;
+    int ok = test_seed_sorted_0(env, conds, n_conds, caches, order, n_order);
+    if (ok) hit_note(env, conds, n_conds);          /* (q515) */
+    return ok;
+}
+static int test_seed_sorted_0(SsaEnv *env, const SsaCond *conds, int n_conds,
+                                  CondCache *caches,
+                                  const int *order, int n_order)
+{
+    /* (17/12) parents first: with 2+ top-level conditions that have children, the
+     * structure parents are tested alone in pass 1, their subtrees in pass 1b */
+    int pfirst = 0;
+    if (g_parents_first && n_order >= 2) {
+        int with_kids = 0, sp = 0;
+        for (int oi = 0; oi < n_order; oi++) {
+            const SsaCond *c = &conds[order[oi]];
+            if (cond_n_kids(env, c) > 0) with_kids++;
+            if (struct_parent(env, c)) sp++;
+        }
+        pfirst = with_kids >= 2 && sp > 0;
+    }
     /* PASSE 1 (rapide) : toutes les conditions top-level SAUF les coûteuses
      * différables. Rejette la grande majorité des graines à faible coût.
      * (Façon cubiomes-viewer : PASS_FAST_48 saute les filtres biome lourds.) */
@@ -4892,9 +7872,24 @@ static int ssa_test_seed_sorted(SsaEnv *env, const SsaCond *conds, int n_conds,
         int i = order[oi];
         if (cond_deferrable(conds, n_conds, i)) continue;  /* → passe 2 */
         env_reset_positions_n(env, n_conds);
+        if (pfirst && struct_parent(env, &conds[i])) {
+            if (!parent_alone(env, conds, n_conds, caches, i))
+                return 0;
+            continue;                                       /* → passe 1b */
+        }
         if (!eval_node(env, conds, n_conds, caches,
                          conds[i].cond_idx, 0, 0))
             return 0;
+    }
+    /* PASSE 1b : the structure parents with their children (same order) */
+    if (pfirst) {
+        for (int oi = 0; oi < n_order; oi++) {
+            int i = order[oi];
+            if (!struct_parent(env, &conds[i])) continue;
+            env_reset_positions_n(env, n_conds);
+            if (!eval_node(env, conds, n_conds, caches, conds[i].cond_idx, 0, 0))
+                return 0;
+        }
     }
     /* PASSE 2 (lente) : uniquement les conditions coûteuses différables, et
      * seulement maintenant que tout le reste est satisfait. */
@@ -5067,7 +8062,7 @@ static void worker_run(EngineState *st) {
     uint32_t flags = st->large ? LARGE_BIOMES : 0;
     setupGenerator(&env.g, st->mc, flags);
 
-    CondCache caches[MAX_CONDS];
+    static __thread CondCache caches[MAX_CONDS];     /* (q523) off the stack: 1 MB only on Windows */
     memset(caches, 0, sizeof(caches));
 
     /* Each thread tracks its own adaptive chunk size to avoid false sharing
@@ -5641,6 +8636,7 @@ EXPORT int ssa_engine_drain_matches(SsaEngine *eng,
 }
 
 EXPORT size_t ssa_sizeof_ssacond(void) { return sizeof(SsaCond); }
+EXPORT int ssa_has_from_origin(void) { return 1; }              /* (q519) */
 /* the statistics' clock (08/10): Python measures checks done outside the engine
  * (Exact Y post-filter) in the same unit */
 EXPORT uint64_t ssa_ticks_now(void) { return SSA_TICKS(); }
@@ -5702,6 +8698,42 @@ EXPORT int ssa_ctype_crunchiness(void)        { return CTYPE_CRUNCHINESS; }
 EXPORT int ssa_ctype_climate_noise(void)      { return CTYPE_CLIMATE_NOISE; }
 EXPORT int ssa_ctype_noise_sample(void)       { return CTYPE_NOISE_SAMPLE; }
 EXPORT int ssa_ctype_height(void)             { return CTYPE_HEIGHT; }
+EXPORT int ssa_ctype_distance(void)           { return CTYPE_DISTANCE; }
+EXPORT int ssa_has_middle(void)               { return 1; }             /* (23/12) the distance gate's middle */
+EXPORT int ssa_max_conds(void)                { return MAX_CONDS; }     /* (q523) */
+EXPORT int ssa_has_spiral_count(void)         { return 1; }             /* (q522) */
+EXPORT int ssa_ctype_ring(void)               { return CTYPE_RING; }
+EXPORT int ssa_ctype_difference(void)         { return CTYPE_DIFFERENCE; }
+EXPORT int ssa_has_gate_modes(void)           { return 1; }             /* (q532) OR: at most; rings: sizes */
+/* (q532) the two values of a Difference condition (the UI): at (x, z) and at (rx, rz) */
+EXPORT int ssa_difference(const SsaCond *c, int mc, int large, int64_t seed, int32_t x, int32_t z,
+                          int32_t rx, int32_t rz, double *out)
+{
+    if (mc < MC_1_18) return 0;
+    SsaEnv *env = (SsaEnv *)calloc(1, sizeof(SsaEnv));
+    if (!env) return 0;
+    env->mc = mc; env->large = large; TF_LARGE_T = large ? 1 : 0;
+    env->current_dim = -2;
+    env->gbn_seed = ~0ULL; env->gbn_nmax = -999;
+    for (int i = 0; i < NP_MAX; i++)
+        for (int s = 0; s < CLIM_NSLOT; s++) {
+            env->climate_cache_nmax[i][s] = -2;
+            env->climate_cache_seed[i][s] = 0xdeadbeefcafebabeULL; env->clazy[i].valid = 0;
+        }
+    setupGenerator(&env->g, mc, large ? LARGE_BIOMES : 0);
+    env->seed = (uint64_t)seed;
+    out[0] = diff_value(env, c, x, z);
+    out[1] = diff_value(env, c, rx, rz);
+    free(env);
+    return 1;
+}
+/* (q520) the rings' points of the seed explained last by this thread: (node, point, x, z, passed)
+ * each; returns how many there are */
+EXPORT int ssa_ring_points(int32_t *out, int cap)
+{
+    for (int k = 0; k < g_ring_n && k < cap; k++) memcpy(out + 5 * k, &g_ring[k], sizeof(RingRec));
+    return g_ring_n;
+}
 EXPORT int ssa_ctype_logic_or(void)           { return CTYPE_LOGIC_OR; }
 EXPORT int ssa_ctype_logic_not(void)          { return CTYPE_LOGIC_NOT; }
 
@@ -5851,7 +8883,7 @@ static int64_t test_seeds_batch_impl(
     uint32_t flags = large ? LARGE_BIOMES : 0;
     setupGenerator(&env.g, mc, flags);
 
-    CondCache caches[MAX_CONDS];
+    static __thread CondCache caches[MAX_CONDS];     /* (q523) off the stack: 1 MB only on Windows */
     memset(caches, 0, sizeof(caches));
 
     int64_t kept = 0;
@@ -6036,7 +9068,7 @@ EXPORT int64_t ssa_test_lows48(
             env.climate_cache_seed[i][s] = 0xdeadbeefcafebabeULL; env.clazy[i].valid = 0;
         }
     setupGenerator(&env.g, mc, large ? LARGE_BIOMES : 0);
-    CondCache caches[MAX_CONDS];
+    static __thread CondCache caches[MAX_CONDS];     /* (q523) off the stack: 1 MB only on Windows */
     memset(caches, 0, sizeof(caches));
     int64_t kept = 0;
     for (int64_t i = 0; i < n_in; i++) {
@@ -6067,12 +9099,13 @@ EXPORT int64_t ssa_test_lows48(
  * ─────────────────────────────────────────────────────────────────────────── */
 static int explain_impl(const SsaCond *conds, int n_conds, int mc, int large, int64_t seed,
                         int32_t *out_xz, uint8_t *out_valid,
-                        uint8_t *out_reached, uint8_t *out_passed);
+                        uint8_t *out_reached, uint8_t *out_passed,
+                        const SsaSpot *hint, int n_hint);
 
 EXPORT int ssa_explain_seed(
         const SsaCond *conds, int n_conds, int mc, int large, int64_t seed,
         int32_t *out_xz, uint8_t *out_valid) {
-    return explain_impl(conds, n_conds, mc, large, seed, out_xz, out_valid, NULL, NULL);
+    return explain_impl(conds, n_conds, mc, large, seed, out_xz, out_valid, NULL, NULL, NULL, 0);
 }
 
 /* ssa_eval_single — ONE condition (conds[0], cond_idx 1, no children) of a
@@ -6199,10 +9232,15 @@ EXPORT int ssa_end_city_filter(Generator *g, int32_t *xz, int n)
 }
 
 /* 1 when the End city at block (x, z) has a ship (its pieces include END_SHIP). */
+EXPORT int ssa_end_city_has_ship_mc(int mc, uint64_t seed, int32_t x, int32_t z);
 EXPORT int ssa_end_city_has_ship(uint64_t seed, int32_t x, int32_t z)
 {
+    return ssa_end_city_has_ship_mc(MC_NEWEST, seed, x, z);
+}
+EXPORT int ssa_end_city_has_ship_mc(int mc, uint64_t seed, int32_t x, int32_t z)      /* (q524) */
+{
     Piece pieces[END_CITY_PIECES_MAX];
-    int n = getEndCityPieces(pieces, seed, x >> 4, z >> 4);
+    int n = ssaEndCityPieces(pieces, mc, seed, x >> 4, z >> 4);
     for (int i = 0; i < n; i++)
         if (pieces[i].type == END_SHIP) return 1;
     return 0;
@@ -6222,6 +9260,7 @@ int getSurfaceHeight(const double ncol00[], const double ncol01[],
 static int ssa_end_city_ground_full(const Generator *g, const SurfaceNoise *sn,
         int blockX, int blockZ)
 {
+    if (g->mc <= MC_1_12) return ssaEndCityGroundOld(g, sn, blockX >> 4, blockZ >> 4, 32);
     const EndNoise *en = &g->en;
     int chunkX = blockX >> 4;
     int chunkZ = blockZ >> 4;
@@ -6340,7 +9379,7 @@ EXPORT int ssa_struct_pieces(int stype, int mc, uint64_t seed, int32_t x, int32_
     if (!pc) return 0;
     int n = 0, yoff = 0, xzoff = 0;
     if (stype == End_City) {
-        n = getEndCityPieces(pc, seed, x >> 4, z >> 4);
+        n = ssaEndCityPieces(pc, mc, seed, x >> 4, z >> 4);
         /* the pieces' Y are relative to the city's ground (cubiomes-viewer:
          * « relative to surface »): the island height isViableEndCityTerrain
          * finds there makes them absolute */
@@ -6751,12 +9790,24 @@ static int eval_single_impl(const SsaCond *conds, int mc, int large, int64_t see
 EXPORT int ssa_explain_seed2(
         const SsaCond *conds, int n_conds, int mc, int large, int64_t seed,
         int32_t *out_xz, uint8_t *out_valid, uint8_t *out_reached, uint8_t *out_passed) {
-    return explain_impl(conds, n_conds, mc, large, seed, out_xz, out_valid, out_reached, out_passed);
+    return explain_impl(conds, n_conds, mc, large, seed, out_xz, out_valid, out_reached, out_passed, NULL, 0);
+}
+
+/* (q515) The same, starting from where the search saw the spirals pass (ssa_hit_spots): the
+ * same positions, without going through the world again. Each spot is tested, never trusted;
+ * a spiral without one, or whose spot fails, is gone through as usual. */
+EXPORT int ssa_explain_seed_at(
+        const SsaCond *conds, int n_conds, int mc, int large, int64_t seed,
+        int32_t *out_xz, uint8_t *out_valid, uint8_t *out_reached, uint8_t *out_passed,
+        const SsaSpot *spots, int n_spots) {
+    return explain_impl(conds, n_conds, mc, large, seed, out_xz, out_valid, out_reached, out_passed,
+                        spots, n_spots);
 }
 
 static int explain_impl(const SsaCond *conds, int n_conds, int mc, int large, int64_t seed,
                         int32_t *out_xz, uint8_t *out_valid,
-                        uint8_t *out_reached, uint8_t *out_passed) {
+                        uint8_t *out_reached, uint8_t *out_passed,
+                        const SsaSpot *hint, int n_hint) {
     if (n_conds <= 0 || n_conds > MAX_CONDS) return 0;
     ChildOrderCache *co = child_order_new(conds, n_conds);
     if (!co) return 0;
@@ -6776,6 +9827,10 @@ static int explain_impl(const SsaCond *conds, int n_conds, int mc, int large, in
     env->seed = (uint64_t)seed;
     env->sn_ow_ready = 0; env->sn_end_ready = 0;
     env->explain = 1;
+    g_ring_n = 0;
+    for (int k = 0; k < n_conds && !g_ring; k++)
+        if (conds[k].ctype == CTYPE_RING || (conds[k].ctype == CTYPE_SPIRAL && conds[k].min_count > 1)) g_ring = (RingRec *)malloc(sizeof(RingRec) * RING_REC_MAX);
+    env->hint = hint; env->n_hint = hint ? n_hint : 0;
     for (int k = 0; k < n_conds; k++) { out_valid[k] = 0; out_xz[2*k] = out_xz[2*k+1] = 0; }
     SsaProf *pf = NULL;
     if (out_reached && out_passed) {
@@ -6915,7 +9970,7 @@ static int64_t expand_lows_impl(
         SsaProf *pf = prof_out ? (SsaProf *)calloc(1, sizeof(SsaProf)) : NULL;
         env.prof = pf;
 
-        CondCache caches[MAX_CONDS];
+        static __thread CondCache caches[MAX_CONDS];     /* (q523) off the stack: 1 MB only on Windows */
         memset(caches, 0, sizeof(caches));
 
         /* Buffer local au thread : evite une section critique par graine. */
@@ -6935,9 +9990,8 @@ static int64_t expand_lows_impl(
             uint64_t full = ((uint64_t)h << 48) | low;
             env.seed = full;
             env.sn_ow_ready = 0; env.sn_end_ready = 0;
-            env.current_dim = -2;
-            applySeed(&env.g, DIM_OVERWORLD, full);
-            env.current_dim = DIM_OVERWORLD;
+            env.current_dim = -2;          /* (17/12) applySeed on demand, as INC (the mansion's
+                                              * climate pre-test may make it needless) */
             prof_seed_begin(pf);
             uint64_t pt0 = (pf && pf->timing) ? SSA_TICKS() : 0;
             int ok_seed = ssa_test_seed_sorted(&env, conds, n_conds, caches,
@@ -6983,6 +10037,37 @@ static int64_t expand_lows_impl(
     if (fam_done) free((void *)fam_done);
     free(co);
     return kept;
+}
+
+/* (17/12) the order the engine tests the conditions in (the list shows it): for each
+ * condition of the array, its rank among its siblings (top level: among the top-level
+ * conditions), 0-based; -1 for a condition outside the tree. Cheapest first or the
+ * list order, as ssa_set_cost_order. Returns 1, 0 on error. */
+EXPORT int ssa_eval_order(const SsaCond *conds, int n_conds, int *rank_out)
+{
+    if (!conds || !rank_out || n_conds <= 0 || n_conds > MAX_CONDS) return 0;
+    for (int i = 0; i < n_conds; i++) rank_out[i] = -1;
+    ChildOrderCache *co = child_order_new(conds, n_conds);
+    if (!co) return 0;
+    int idxs[MAX_CONDS]; int64_t costs[MAX_CONDS]; int n_top = 0;
+    for (int i = 0; i < n_conds; i++)
+        if (conds[i].parent_idx == 0 && conds[i].cond_idx > 0) {
+            idxs[n_top] = i; costs[n_top] = order_cost(conds, n_conds, conds[i].cond_idx); n_top++;
+        }
+    for (int a = 1; a < n_top; a++) {           /* the same stable sort as the search */
+        int ia = idxs[a]; int64_t ca = costs[a]; int b = a - 1;
+        while (b >= 0 && costs[b] > ca) { idxs[b+1] = idxs[b]; costs[b+1] = costs[b]; b--; }
+        idxs[b+1] = ia; costs[b+1] = ca;
+    }
+    for (int r = 0; r < n_top; r++) rank_out[idxs[r]] = r;
+    for (int p = 1; p < KIDS_MAXN; p++)
+        for (int k = 0; k < co->n_kids[p]; k++) {
+            int ci = co->kids[p][k];
+            for (int i = 0; i < n_conds; i++)
+                if (conds[i].cond_idx == ci) { rank_out[i] = k; break; }
+        }
+    free(co);
+    return 1;
 }
 
 /* (24/10) Elytra on End spawn */

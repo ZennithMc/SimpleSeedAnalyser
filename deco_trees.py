@@ -1214,6 +1214,29 @@ def update_leaves_and_edges(t):
         return x0 <= q[0] <= x1 and y0 <= q[1] <= y1 and z0 <= q[2] <= z1
     shape = set(q for q in list(t.decos) + list(t.roots) if inb(q))
     logs = t.c.logs
+    if ctx.w.mc >= 36:
+        # (22/12) 26.4: from the tree's own logs only, through leaves that were farther (or as far); then all its
+        # leaves belong to the shape, whatever their distance
+        shape |= set(t.trunks)
+        level = list(t.trunks)
+        for nd in range(1, 7):
+            nxt = []
+            for q in level:
+                for o in _DIR6:
+                    nq = (q[0] + o[0], q[1] + o[1], q[2] + o[2])
+                    if not inb(nq) or nq in shape:
+                        continue
+                    s = lv.get(*nq)
+                    if _distance_at(s, logs) is None or _distance_at(s, logs) < nd:
+                        continue
+                    ns = P.with_prop(s, "distance", str(nd))
+                    if ns != s:
+                        lv.set(*nq, ns)
+                    shape.add(nq)
+                    nxt.append(nq)
+            level = nxt
+        shape |= set(t.foliage)
+        return _shape_edges(ctx, lv, shape, (x0, y0, z0, x1, y1, z1))
     check = [[] for _ in range(7)]
     seen = [set() for _ in range(7)]
     for q in java_hashset_order(list(t.trunks)):
@@ -1249,7 +1272,11 @@ def update_leaves_and_edges(t):
                     check[nd].append(nq)
                     seen[nd].add(nq)
                 sd = min(sd, nd)
-    for d, q in faces_in_order(shape, (x0, y0, z0, x1, y1, z1)):
+    return _shape_edges(ctx, lv, shape, (x0, y0, z0, x1, y1, z1))
+
+
+def _shape_edges(ctx, lv, shape, box):
+    for d, q in faces_in_order(shape, box):
         o = _DIR6[d]
         nq = (q[0] + o[0], q[1] + o[1], q[2] + o[2])
         s = lv.get(*q)

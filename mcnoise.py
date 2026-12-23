@@ -260,8 +260,34 @@ class Normal:
         self.b = Perlin(r, first, amps)
         nz = [i for i, v in enumerate(amps) if v != 0]
         self.k = 0.16666666666666666 / (0.1 * (1.0 + 1.0 / (nz[-1] - nz[0] + 1)))
+        self._c = None
+
+    def native(self):
+        """(23/12) (the terrain lib, this noise as its C structure, its address), or None (no lib, SSA_W3_PY)."""
+        if self._c is None:
+            self._c = False
+            try:
+                import ctypes
+                import deco_core
+                L = deco_core.native_lib()
+                if L is not None and hasattr(L, "w3_noise_normal_n") and hasattr(L, "w3_ore_veins"):
+                    import deco_vm
+                    s = deco_vm._NNormal()
+                    deco_vm._fill_normal(s, self)
+                    self._c = (L, s, ctypes.addressof(s))
+            except Exception:       # noqa: BLE001 (numpy below)
+                self._c = False
+        return self._c or None
 
     def value(self, x, y, z):
+        c = self.native()
+        if c is not None:                            # (23/12) in C, the same bits
+            x, y, z = np.broadcast_arrays(np.asarray(x, np.float64), np.asarray(y, np.float64), np.asarray(z, np.float64))
+            shp = x.shape
+            x, y, z = (np.ascontiguousarray(a).ravel() for a in (x, y, z))
+            out = np.empty(len(x), np.float64)
+            c[0].w3_noise_normal_n(c[2], len(x), x.ctypes.data, y.ctypes.data, z.ctypes.data, out.ctypes.data)
+            return out.reshape(shp)[()]
         x = np.asarray(x, dtype=np.float64)
         y = np.asarray(y, dtype=np.float64)
         z = np.asarray(z, dtype=np.float64)

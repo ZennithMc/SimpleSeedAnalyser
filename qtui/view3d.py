@@ -372,6 +372,8 @@ class View3DWindow(QWidget):
             sc = QShortcut(QKeySequence(k), self, self._copy_open)
             sc.setAutoRepeat(False)
         QShortcut(QKeySequence(Qt.Key.Key_F2), self, self._screenshot)
+        sc = QShortcut(QKeySequence("Shift+F2"), self, self._shot_cover)   # (18/12) the view as the seed's cover
+        sc.setAutoRepeat(False)
         sc = QShortcut(QKeySequence(Qt.Key.Key_F3), self, self._toggle_hud)
         sc.setAutoRepeat(False)                   # (12/12) F3 held: one step (then F4 for every detail)
         sc = QShortcut(QKeySequence(Qt.Key.Key_F4), self, self._toggle_full)   # (12/12) F3 + F4: every detail
@@ -401,6 +403,9 @@ class View3DWindow(QWidget):
         self._cave_up = set()       # 4 x 4 groups whose dark faces are on the GPU
         self._tops = {}             # (cx, cz) → the ground's height per column (world3d_mesh.column_tops)
         self._under = False
+        self._under_raw = False     # (18/12) the camera itself underground (_under: + the linger after it)
+        self._cave_left = None      # (18/12) (time, x, z) the camera was last underground
+        self._cave_linger = False
         # (11/12) the groups already made stay in memory (most recently left kept, up to a share of the RAM): coming
         # back draws them again at once instead of generating them again
         import collections
@@ -655,6 +660,7 @@ class View3DWindow(QWidget):
             self._merged, self._member_of, self._group_got = {}, {}, {}
             self._ter_done, self._ter_sent = set(), set()
             self._cave_up = set()                      # (11/12) gone with the GPU's chunks (gl.reset)
+            self._cave_left = None                     # (18/12) a new world: no linger from the old one
             with self._deep_lock:
                 self._deep.clear()
         R = self.region
@@ -1515,6 +1521,12 @@ class View3DWindow(QWidget):
     # ── (11/12) the caves: their dark faces with the camera underground only ─────────────────────────────────
     DEEP_KEEP = 4               # chunks around the camera whose dark faces are kept when it is above the ground
     CAVE_R = 8                  # chunks around the camera whose caves are shown underground (≤ the render distance)
+    # (18/12, Ed) out of a cave mouth / from under an overhang the caves stayed hidden at once: they stay
+    # shown CAVE_LINGER_S seconds, and as long as the camera stays within CAVE_LINGER_NEAR blocks (across)
+    # of where it was underground and less than CAVE_LINGER_UP blocks above the ground
+    CAVE_LINGER_S = 8.0
+    CAVE_LINGER_NEAR = 32.0
+    CAVE_LINGER_UP = 24.0
 
     def _cave_r(self):
         return max(1, min(self.CAVE_R, self.radius))
@@ -1550,11 +1562,25 @@ class View3DWindow(QWidget):
         x, y, z = int(math.floor(cam[0])), float(cam[1]), int(math.floor(cam[2]))
         sfc = self._surface_near(x, z, r=1)      # (11/12) its own column (was 6 blocks: near a cliff = "underground")
         if sfc is None:
-            under = False
-        elif self._under:
-            under = y < sfc + 1.0
+            raw = False
+        elif self._under_raw:
+            raw = y < sfc + 1.0
         else:
-            under = y < sfc - 1.0
+            raw = y < sfc - 1.0
+        self._under_raw = raw
+        now = time.monotonic()
+        linger = False
+        if raw:
+            self._cave_left = (now, cam[0], cam[2])
+        elif self._cave_left is not None:      # (18/12) just left: the caves stay a while
+            t0, lx, lz = self._cave_left
+            near = math.hypot(cam[0] - lx, cam[2] - lz) <= self.CAVE_LINGER_NEAR
+            low = sfc is None or y < sfc + self.CAVE_LINGER_UP
+            linger = (now - t0) <= self.CAVE_LINGER_S or (near and low)
+            if not linger:
+                self._cave_left = None
+        self._cave_linger = linger
+        under = raw or linger
         self._under = self.gl.underground = under
         ccx, ccz = x >> 4, z >> 4
         G, R = self.DET_GROUP, self.region
@@ -1832,7 +1858,8 @@ class View3DWindow(QWidget):
         else:
             avg = low = 0.0
             pace = "frames  …"
-        caves = "caves shown (underground)" if st.get("under") else "caves hidden (above ground)"
+        caves = ("caves hidden (above ground)" if not st.get("under") else
+                 "caves shown (just left)" if self._cave_linger else "caves shown (underground)")
         if not self._f3_full:
             lines = [f"{size}  ·  CPU {st.get('cpu', 0.0):.1f} ms  ·  GPU {gtot}" + ("  ·  VSync" if g.vsync else ""),
                      pace,
@@ -1885,6 +1912,11 @@ class View3DWindow(QWidget):
         tot = sum(cpu.values())
         lines.append("CPU ms  " + " · ".join(f"{k} {cpu[k]:.2f}" for k in ks) + f"  = {tot:.2f}"
                      + (f"  ·  outside the frame {max(0.0, avg - tot):.2f} (events, other threads, swap)" if avg else ""))
+        om = getattr(g, "out_ms", None) or {}
+        if om and avg:                          # (q509) where « outside the frame » goes
+            sw_, ev_ = om.get("swap", 0.0), om.get("events", 0.0)
+            lines.append(f"outside the frame  swap {sw_:.2f} (end of the frame → shown: driver, Windows) · "
+                         f"events {ev_:.2f} (shown → next frame: Qt, the other windows, timers)")
         if gpu:
             lines.append("GPU ms  " + " · ".join(f"{k} {v:.2f}" for k, v in gpu.items())
                          + f"  = {sum(gpu.values()):.2f}")
@@ -1911,6 +1943,13 @@ class View3DWindow(QWidget):
                      f"{g.speed:.0f} blocks/s" + (" · underground" if g.underground else ""))
         lines.append(f"memory  {self._rss_mb():.0f} MB used by SSA · gc {gc.get_count()}  ·  "
                      f"{nfr} frames measured")
+        try:                                   # (q506) what else runs in SSA meanwhile
+            if getattr(self, "_tprobe", None) is None:
+                from qtui.thread_probe import ThreadProbe
+                self._tprobe = ThreadProbe()
+            lines += self._tprobe.sample()
+        except Exception as e:
+            lines.append(f"threads  ({type(e).__name__}: {e})")
         lines.append("F3 + F4: fewer details")
         return lines
 
@@ -2122,6 +2161,34 @@ class View3DWindow(QWidget):
         p, _ = QFileDialog.getSaveFileName(self, "Screenshot", f"ssa_3d_{self.seed}.png", "PNG (*.png)")
         if p:
             img.save(p)
+
+    def _shot_cover(self):
+        """(18/12) Shift+F2: this view (without the overlays) as the seed's cover in the Seed Library —
+        a screenshot on its board, chosen as the cover; a seed not kept yet is kept first (asked)."""
+        from PySide6.QtWidgets import QApplication, QMessageBox
+        from .seed_library import find_world, shot_as_cover
+        img = self.gl.grabFramebuffer()
+        if img is None or img.isNull():
+            return
+        win = next((w for w in QApplication.topLevelWidgets() if hasattr(w, "seed_star")), None)
+        if find_world(self.seed, self.mc, self.large) is None:
+            self.gl.release_mouse()                                  # (the question needs the mouse)
+            r = QMessageBox.question(self, "Seed Library",
+                                     f"The seed {self.seed} is not in the Seed Library yet.\n\n"
+                                     "Keep it there, with this view as its cover?",
+                                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                     QMessageBox.StandardButton.Yes)
+            if r != QMessageBox.StandardButton.Yes:
+                return
+        x, y, z = (int(round(v)) for v in self.gl.cam[:3])
+        s = shot_as_cover(win, self.seed, self.mc, self.large, img, caption=f"3D view  ·  {x} {y} {z}")
+        if s is not None:
+            self.toast.show_text("Kept as the seed's cover in the Seed Library")
+            if win is not None and hasattr(win, "top"):
+                try:
+                    win.top.sync_star()
+                except Exception:                                   # noqa: BLE001
+                    pass
 
     def closeEvent(self, e):
         self._closing = True

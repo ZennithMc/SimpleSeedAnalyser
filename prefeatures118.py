@@ -17,7 +17,8 @@ import mineshaft118 as ms
 
 COBBLE, MOSSY, CHEST = 12, 13, 14
 MIN_Y, MAX_Y = -64, 319
-_LEGACY_SOLID = {ms.SOLID, ms.PLANKS, ms.LOG, ms.FENCE, ms.SPAWNER, COBBLE, MOSSY, CHEST}
+_LEGACY_SOLID = {ms.SOLID, ms.PLANKS, ms.LOG, ms.FENCE, ms.SPAWNER, COBBLE, MOSSY, CHEST,
+                 15, 16, 17, 18}                  # (22/12) + the geode's amethyst, budding, calcite, basalt
 _CANNOT_REPLACE = {ms.SPAWNER, CHEST}            # #features_cannot_replace (of what is here)
 
 

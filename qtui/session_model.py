@@ -25,16 +25,17 @@ TYPE_INFO = {t["key"]: t for t in CONDITION_TYPES}
 # types that exist in imported cubiomes-viewer sessions but have no editor form
 IMPORTED_TYPES = {
     "stronghold": "Stronghold (any)", "mineshaft": "Mineshaft", "desert_well": "Desert well",
-    "climate_noise": "Climate noise (ranges)",
 }
 # types that take dependent conditions (children) meaningfully
-CONTAINERS = {"spiral", "logic_or", "logic_not", "scale_to_nether", "scale_to_overworld"}
-NO_AREA = {"scale_to_nether", "scale_to_overworld", "logic_or", "logic_not", "crunchiness"}
-NO_INSTANCES = {"spawn_feature116", "elytra_spawn", "spiral", "scale_to_nether", "scale_to_overworld", "crunchiness", "logic_or",
+CONTAINERS = {"spiral", "ring", "distance", "logic_or", "logic_not", "scale_to_nether", "scale_to_overworld"}
+NO_AREA = {"ring", "distance", "scale_to_nether", "scale_to_overworld", "logic_or", "logic_not", "crunchiness"}
+# (q519) no « From 0, 0 »: they have no place, or only convert their parent's
+NO_ORIGIN = {"scale_to_nether", "scale_to_overworld", "crunchiness", "difference"}
+NO_INSTANCES = {"spawn_feature116", "elytra_spawn", "spiral", "ring", "distance", "scale_to_nether", "scale_to_overworld", "crunchiness", "logic_or",
                 "logic_not", "first_stronghold", "spawn", "climate_minmax", "climate_center",
                 "climate_noise", "climate_extreme", "noise_sample", "biome_filter",
                 "nether_biomes", "end_biomes",
-                "biome_sample", "height", "precise_y"}
+                "biome_sample", "height", "precise_y", "difference"}
 
 
 def type_name(t: str) -> str:
@@ -86,7 +87,9 @@ def coord_dim(get, uid, depth=0):
         return -1
     if t == "scale_to_overworld":
         return 0
-    if t in ("logic_or", "logic_not", "spiral"):
+    if t in ("logic_or", "logic_not", "spiral", "ring", "distance"):
+        if c.get("from_origin"):                         # (q519) 0, 0 is 0, 0 in every dimension
+            return None
         return coord_dim(get, c.get("_parent", 0), depth + 1)
     return cond_dim(c)
 
@@ -149,6 +152,16 @@ def _biomes(ids, mc=None, most=2) -> str:
     return ", ".join(names[:most]) + (f" +{len(names) - most}" if len(names) > most else "")
 
 
+def _biome_y_bits(p):
+    """(q504) The height a biome condition reads the biomes at, when not the top (Y 256)."""
+    try:
+        from custom_search import biome_y_mode, biome_y_of
+        m = biome_y_mode(p)
+    except Exception:
+        return []
+    return ["at surface"] if m == "surface" else [f"at Y {biome_y_of(p)}"] if m == "fixed" else []
+
+
 def _yr(p, lo0, hi0, invert=False) -> str:
     lo = p.get("y_min", lo0)
     hi = p.get("y_max", hi0)
@@ -198,7 +211,7 @@ def auto_name(c: dict, zone=True) -> str:
             if v:
                 bits.append(f"≥ {v} {w}")
     elif t in ("dungeon", "lava_lake"):
-        y = _yr(p, 0, 255)
+        y = "" if (p.get("y_min", 0), p.get("y_max", 255)) == (0, 255) else _yr(p, -64, 320)
         if variant in labels:
             bits.append(labels[variant])
         if y:
@@ -210,6 +223,7 @@ def auto_name(c: dict, zone=True) -> str:
             bits.append(f"≥ {_n(p['min_size'])} chunks²")
         if int(p.get("count", 1) or 1) > 1:
             bits.append(f"×{p['count']}")
+        bits += _biome_y_bits(p)                                      # (q504)
     elif t in ("biome_filter", "biome_sample", "nether_biomes", "end_biomes"):
         inc = _biomes(p.get("biomes_incl"))
         exc = _biomes(p.get("biomes_excl"))
@@ -222,6 +236,8 @@ def auto_name(c: dict, zone=True) -> str:
                 bits.append(f"≥ {_n(p.get('blocks_count', 0))} blocks")
             else:
                 bits.append(f"{int(p.get('coverage_pct', 50) or 50)} %")
+        if t in ("biome_filter", "biome_sample"):
+            bits += _biome_y_bits(p)                                  # (q504)
     elif t == "first_stronghold":
         name = "Stronghold"
         if int(p.get("min_eyes", 0) or 0) > 0:
@@ -235,8 +251,18 @@ def auto_name(c: dict, zone=True) -> str:
     elif t == "spiral":
         st = int(p.get("step", 16) or 16)
         bits.append(f"step {_n(st)}")
-    elif t == "logic_or" and int(p.get("min_pass", 1) or 1) > 1:
-        bits.append(f"≥ {int(p['min_pass'])} pass")
+        if places_text(p):
+            bits.append(places_text(p))
+    elif t == "ring":
+        bits.append(ring_text(p))
+    elif t == "distance":
+        bits.append(distance_text(p))
+    elif t == "logic_or":
+        name, more = gate_text(p, short=True)                         # (q532)
+        if more:
+            bits.append(more)
+    elif t == "difference":
+        name = difference_text(p)
     else:
         if variant in labels:
             bits.append(labels[variant])
@@ -297,7 +323,7 @@ def detail_text(c: dict) -> str:
         zs = f"({x1}, {z1}) → ({x2}, {z2})"
     elif zs.startswith("r "):
         zs = "r ≤ " + zs[2:]
-    return " · ".join(([zs] if zs else []) + bits)
+    return (origin_text(c) + " · ".join(([zs] if zs else []) + bits)).rstrip(" ·")
 
 
 def _zone_short(c: dict) -> str:
@@ -318,15 +344,69 @@ def _zone_short(c: dict) -> str:
     return "box"
 
 
+def places_text(p: dict) -> str:
+    """(q522) « ≥ 3 places, 500 apart » of a spiral that counts, "" otherwise"""
+    from custom_search import spiral_places
+    n, d = spiral_places(p)
+    return "" if n <= 1 else f"≥ {n} places" + (f", {_n(d)} apart" if d else "")
+
+
+def distance_text(p: dict) -> str:
+    """(q522) « 100 … 900 blocks »"""
+    from custom_search import distance_middle, distance_range
+    lo, hi = distance_range(p)
+    return (f"{_n(lo)} … {_n(hi)} blocks" if lo and hi else f"≤ {_n(hi)} blocks" if hi else
+            f"≥ {_n(lo)} blocks" if lo else "any distance") + (" · middle" if distance_middle(p) else "")   # (23/12)
+
+
+def ring_text(p: dict) -> str:
+    """(q520) « r 88 · ≥ 15 of 16 », (q532) « r 100 … 250 · … »"""
+    from custom_search import ring_need, ring_points, ring_radii
+    rr = ring_radii(p)
+    return (f"r {_n(rr[0])}" + (f" … {_n(rr[-1])}" if len(rr) > 1 else "")
+            + f" · ≥ {ring_need(p)} of {len(ring_points(p))}")
+
+
+def gate_text(p: dict, short=False):
+    """(q532) (name, « at least 6 pass ») of an OR gate in its mode"""
+    from custom_search import gate_mode
+    m, k = gate_mode(p), int(p.get("min_pass", 1) or 1)
+    return {"any": ("OR logic gate", ""), "all": ("AND logic gate", "" if short else "all pass"),
+            "at_least": ("OR logic gate", f"≥ {k} pass" if short else f"at least {k} pass"),
+            "at_most": ("Logic gate", f"≤ {k} pass" if short else f"at most {k} pass"),
+            "exactly": ("Logic gate", f"= {k} pass" if short else f"exactly {k} pass"),
+            "none": ("Logic gate", "none passes")}[m]
+
+
+def difference_text(p: dict) -> str:
+    """(q532) « Height difference ≥ 50 »"""
+    w = str(p.get("what") or "height")
+    return _range(("Height" if w == "height" else w) + " difference",
+                  [None if v in ("", None) else v for v in (list(p.get("range") or ()) + [None, None])[:2]])
+
+
+def origin_text(c: dict) -> str:
+    """(q519) « from 0, 0 · » before the area of a linked condition measured from the origin."""
+    return "from 0, 0 · " if c.get("from_origin") and (c.get("_parent") or c.get("relative")) else ""
+
+
 def area_text(c: dict) -> str:
     """Short human description of the search area / main parameter."""
+    return (origin_text(c) + _area_text(c)).rstrip(" ·")
+
+
+def _area_text(c: dict) -> str:
     t = c.get("type", "")
     p = c.get("params", {})
     if t in NO_AREA:
         if t == "crunchiness":
             return f"score {'≤' if int(p.get('mode', 0)) == 0 else '≥'} {p.get('threshold', 0.1):g}"
-        if t == "logic_or" and int(p.get("min_pass", 1) or 1) > 1:     # (19/10)
-            return f"at least {int(p['min_pass'])} pass"
+        if t == "ring":                                                # (q520)
+            return ring_text(p)
+        if t == "distance":                                            # (q522)
+            return distance_text(p)
+        if t == "logic_or":                                            # (19/10, q532)
+            return gate_text(p)[1]
         return ""
     if t == "elytra_spawn":                       # (24/10) its own radius, no area
         try:
@@ -345,7 +425,7 @@ def area_text(c: dict) -> str:
         _st = int(p.get('step', 16) or 512)
         base = (f"step {_st // 16} chunk{'s' if _st != 16 else ''}"
                 if p.get("step_unit") == "chunks" and _st % 16 == 0
-                else f"step {_st} block{'s' if _st != 1 else ''}")
+                else f"step {_st} block{'s' if _st != 1 else ''}") + (f" · {places_text(p)}" if places_text(p) else "")
     else:
         base = ""
     rmax = int(c.get("rmax", 0) or 0)
@@ -379,7 +459,7 @@ def area_text(c: dict) -> str:
         zone += f" · Y {p.get('y_min', '?')}…{p.get('y_max', '?')}"
     if t in ("dungeon", "lava_lake"):              # (10/10) Y only when narrowed
         lo, hi = int(p.get("y_min", 0) or 0), int(p.get("y_max", 255) if p.get("y_max") is not None else 255)
-        if lo > 0 or hi < 255:
+        if (lo, hi) != (0, 255):
             zone += f" · Y {lo}…{hi}"
         if t == "lava_lake" and p.get("variant") in ("underground", "surface"):
             zone += f" · {p['variant']}"
@@ -448,6 +528,8 @@ def convert_condition(old: dict, t: str) -> dict:
         c["instances"] = old["instances"]
     if "ignore_ref" in old:
         c["ignore_ref"] = bool(old["ignore_ref"])
+    if old.get("from_origin") and t not in NO_ORIGIN:
+        c["from_origin"] = True
     if t in ("dungeon", "lava_lake") and "dy_on" in old:     # (10/10 ter)
         c["dy_on"], c["dy_max"] = bool(old["dy_on"]), int(old.get("dy_max", 8) or 8)
     specs = TYPE_INFO.get(t, {}).get("params", {})
@@ -777,7 +859,7 @@ class SessionModel(QObject):
         """Selected conditions (+ their subtrees) as text: one '#Cond:' hex line
         (readable by cubiomes-viewer) followed by '#SSAx:' (exact SSA copy)."""
         import json
-        from cubiomes_session_writer import _SSA_ONLY, _SSA_TO_F, _encode_condition
+        from cubiomes_session_writer import _SSA_ONLY, _SSA_TO_F, _encode_condition, origin_link
         keep = []
         for u in uids:
             keep.append(u)
@@ -786,7 +868,7 @@ class SessionModel(QObject):
         conds = self.export(only=set(sel))
         lines = []
         for i, c in enumerate(conds, start=1):
-            full = dict(c, save=i)
+            full = dict(origin_link(c, conds), save=i)
             if c.get("type") in _SSA_TO_F and c.get("type") not in _SSA_ONLY:
                 try:
                     lines.append("#Cond: " + _encode_condition(full, i))

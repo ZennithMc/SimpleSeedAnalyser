@@ -22,10 +22,10 @@ import threading
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, QObject, Qt, QTime, Signal
 from PySide6.QtGui import QColor, QGuiApplication, QIcon, QPainter, QPixmap
-from .widgets import AdaptiveButton, user_path, remember_path
+from .widgets import BusyBar, AdaptiveButton, user_path, remember_path
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QFileDialog, QFrame,
                                QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMenu, QMessageBox,
-                               QProgressBar, QPushButton, QSpinBox, QSplitter, QStackedWidget,
+                               QPushButton, QSpinBox, QSplitter, QStackedWidget,
                                QTableView, QTimeEdit, QToolButton, QVBoxLayout, QWidget)
 
 from . import icons, struct_icons, theme
@@ -851,7 +851,7 @@ class StrongholdPage(QWidget):
         row.addWidget(self.b_stop, 0, Qt.AlignmentFlag.AlignBottom)
         v.addLayout(row)
         prow = QHBoxLayout(); prow.setSpacing(12)
-        self.prog = QProgressBar(); self.prog.setRange(0, 1000); self.prog.setTextVisible(False)
+        self.prog = BusyBar(); self.prog.setRange(0, 1000); self.prog.setTextVisible(False)
         self.prog.setFixedHeight(6); prow.addWidget(self.prog, 1)
         self.stat = QLabel("Idle"); self.stat.setObjectName("Muted"); self.stat.setFont(theme.mono_font(9))
         prow.addWidget(self.stat)

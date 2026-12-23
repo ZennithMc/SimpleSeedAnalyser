@@ -187,6 +187,7 @@ class ShScene(QWidget):
         super().__init__(parent)
         self.scope, self.anchor = scope, anchor
         self._hot = None                         # ("scope", name) / ("anchor", name)
+        self._why = ""                           # (q526) why only the first one, at its ring point
         self._wave = 1.0                         # 0 → 1: the rings light up from the centre
         rnd = random.Random(128)
         self._dots = []                          # (ring index, angle)
@@ -210,6 +211,15 @@ class ShScene(QWidget):
                 self._wave = 0.0
                 motion.run(self, 420, step)
             self.update()
+
+    def set_locked(self, why):
+        """(q526) A version where only the first stronghold's place is known: the rest is greyed."""
+        if why != self._why:
+            self._why, self._hot = why, None
+            self.update()
+
+    def _free(self, zone):
+        return not self._why or zone[1] in ("First", "Stronghold origin")
 
     # ── geometry ─────────────────────────────────────────────────────────────
     def _split(self):
@@ -250,8 +260,11 @@ class ShScene(QWidget):
     # ── the hand ─────────────────────────────────────────────────────────────
     def mouseMoveEvent(self, e):
         z = self._zone(e.position())
+        if not self._free(z):
+            z = None
         if z != self._hot:
             self._hot = z
+            self.setCursor(Qt.CursorShape.PointingHandCursor if z else Qt.CursorShape.ArrowCursor)
             self.update()
 
     def leaveEvent(self, e):
@@ -263,6 +276,8 @@ class ShScene(QWidget):
         if e.button() != Qt.MouseButton.LeftButton:
             return
         kind, name = self._zone(e.position())
+        if not self._free((kind, name)):
+            return
         if kind == "scope" and name != self.scope:
             self.scopeChosen.emit(name)
         elif kind == "anchor" and name != self.anchor:
@@ -271,6 +286,9 @@ class ShScene(QWidget):
     def event(self, e):
         if e.type() == QEvent.Type.ToolTip:
             kind, name = self._zone(QPointF(e.pos()))
+            if not self._free((kind, name)):
+                QToolTip.showText(e.globalPos(), self._why, self)
+                return True
             QToolTip.showText(e.globalPos(), (self.SCOPE_TIP if kind == "scope" else self.ANCHOR_TIP)[name], self)
             return True
         return super().event(e)
@@ -286,6 +304,8 @@ class ShScene(QWidget):
         p.fillPath(frame, QColor(theme.field_bg()))
         p.save()
         p.setClipPath(frame)
+        if self._why:
+            p.setOpacity(0.40)
         cx, cy, r1, step = self._rings()
         glow = QRadialGradient(QPointF(cx, cy), h * 0.85)
         glow.setColorAt(0, _c(a, 0.16))
@@ -420,6 +440,7 @@ class VariantPicker(QWidget):
         super().__init__(parent)
         self.value_ = value if value in self.NAMES else "Any"
         self._hot = None
+        self._why = ""                           # (q526) why only « Either » in this version
         self.setMouseTracking(True)
         self.setFixedHeight(84)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
@@ -429,6 +450,14 @@ class VariantPicker(QWidget):
         if v in self.NAMES and v != self.value_:
             self.value_ = v
             self.update()
+
+    def set_locked(self, why):
+        if why != self._why:
+            self._why, self._hot = why, None
+            self.update()
+
+    def _free(self, v):
+        return not self._why or v == "Any"
 
     def _cards(self):
         w = (self.width() - 2 * 6) / 3.0
@@ -442,6 +471,7 @@ class VariantPicker(QWidget):
 
     def mouseMoveEvent(self, e):
         h = self._at(e.position())
+        h = h if self._free(h) else None
         if h != self._hot:
             self._hot = h
             self.update()
@@ -453,12 +483,15 @@ class VariantPicker(QWidget):
 
     def mousePressEvent(self, e):
         v = self._at(e.position())
-        if e.button() == Qt.MouseButton.LeftButton and v and v != self.value_:
+        if e.button() == Qt.MouseButton.LeftButton and v and v != self.value_ and self._free(v):
             self.chosen.emit(v)
 
     def event(self, e):
         if e.type() == QEvent.Type.ToolTip:
             v = self._at(QPointF(e.pos()))
+            if v and not self._free(v):
+                QToolTip.showText(e.globalPos(), self._why, self)
+                return True
             if v == "Abandoned":
                 QToolTip.showText(e.globalPos(), "A zombie village (2 % of the villages): zombie villagers, "
                                                  "broken houses.", self)
@@ -502,6 +535,7 @@ class VariantPicker(QWidget):
         a = theme.ACCENT
         for name, r in zip(self.NAMES, self._cards()):
             on, hov = name == self.value_, name == self._hot
+            p.setOpacity(1.0 if self._free(name) else 0.65 if on else 0.35)
             path = QPainterPath()
             path.addRoundedRect(r, 11, 11)
             p.fillPath(path, QColor(theme._mix(theme.field_bg(), a, 0.20 if on else 0.06 if hov else 0.0)))

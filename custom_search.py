@@ -190,7 +190,197 @@ def active_conditions(conditions: List[dict]) -> List[dict]:
         c["relative"] = newpos.get(r, 0) if r > 0 else 0
         c["enabled"] = True
         out.append(c)
+    _place_from_origin(out)
     return out
+
+
+def _place_from_origin(act):
+    """(q519) « From 0, 0 »: a linked condition measured from the world's origin. When every
+    condition over it must pass anyway, it is the same as a condition without a link: made one
+    (tested once per seed, open to every GPU filter). Under an OR / NOT it stays in its gate:
+    the engines read its `from_origin` (C: SsaCond.spiral_rel bit 1). act: changed in place."""
+    if not any(c.get("from_origin") for c in act):
+        return
+    rel = [int(c.get("relative", 0) or 0) for c in act]
+    for i, c in enumerate(act):
+        if not c.get("from_origin"):
+            continue
+        c["ignore_ref"] = c["dy_on"] = False         # (about the parent's own place)
+        r, gate, hops = rel[i], False, 0
+        while r and not gate and hops <= len(act):
+            gate = act[r - 1].get("type") in ("logic_or", "logic_not", "ring", "distance")
+            r, hops = rel[r - 1], hops + 1
+        if not gate:
+            c["relative"] = 0
+
+
+RING_MAX = 64                                # points of a ring iterator
+
+
+RING_SIZES_MAX = 256                          # sizes a ring tries (session_engine.c)
+
+
+def ring_radii(params: dict):
+    """(q532) The radii a ring iterator tries, the smallest first: one, or from « radius » to
+    « radius_max » by « radius_step » (the largest always included)."""
+    p = params or {}
+    r, big = max(0, _whole(p.get("radius"), 100)), _whole(p.get("radius_max"), 0)
+    if big <= r:
+        return [r]
+    st = ring_step(p)
+    out = list(range(r, big, st))[:RING_SIZES_MAX - 1]
+    return out + [big]
+
+
+def ring_step(params: dict) -> int:
+    """The step between two sizes of a ring: the one asked, larger when there would be too many sizes."""
+    p = params or {}
+    r, big = max(0, _whole(p.get("radius"), 100)), _whole(p.get("radius_max"), 0)
+    return max(1, _whole(p.get("radius_step"), 16) or 16, -(-(big - r) // (RING_SIZES_MAX - 1)))
+
+
+def ring_dirs(params: dict):
+    """(q532) [(degrees, x, z)] of a ring of any size: its directions × 2^30, as the engine reads them."""
+    import math
+    return [(d, int(round(math.cos(math.radians(d)) * (1 << 30))), int(round(math.sin(math.radians(d)) * (1 << 30))))
+            for d, _x, _z in ring_points(dict(params or {}, radius=0, radius_max=0))]
+
+
+def ring_points(params: dict, radius=None):
+    """(q520) The points of a ring iterator: [(degrees, dx, dz)] in the order they are tested —
+    opposite points first, a ring that is not one is rejected sooner. 0° is +X, 90° is +Z.
+    `half`: turned by half a step (16 points: 11.25°, 33.75°…).
+    (q532) a ring of several sizes: those of `radius`, the largest one when None."""
+    import math
+    if len(ring_radii(params)) > 1:
+        r = ring_radii(params)[-1] if radius is None else int(radius)
+        return [(d, (cx * r + (1 << 29)) >> 30, (cz * r + (1 << 29)) >> 30) for d, cx, cz in ring_dirs(params)]
+    def whole(v, d):
+        try:
+            return int(v)
+        except (TypeError, ValueError):
+            return d
+    p = params or {}
+    n = max(1, min(RING_MAX, whole(p.get("points"), 16)))
+    r = max(0, whole(p.get("radius"), 100))
+    turn = 0.5 if p.get("half") else 0.0
+    order, k = [], 0
+    while len(order) < n:                    # 0, 1/2, 1/4, 3/4, 1/8… of the turn
+        f, b, q = 0.0, 0.5, k
+        while q:
+            f += b * (q & 1)
+            q >>= 1
+            b /= 2
+        i = int(f * n)
+        if i not in order:
+            order.append(i)
+        k += 1
+    out = []
+    for i in order:
+        a = 2 * math.pi * (i + turn) / n
+        out.append((360.0 * (i + turn) / n, int(math.floor(r * math.cos(a) + 0.5 + 1e-9)),
+                    int(math.floor(r * math.sin(a) + 0.5 + 1e-9))))
+    return out
+
+
+def ring_need(params: dict) -> int:
+    """How many of the points must pass (at most all of them)."""
+    n = len(ring_points(params))
+    try:
+        return max(1, min(n, int((params or {}).get("min_pass", n) or n)))
+    except (TypeError, ValueError):
+        return n
+
+
+def _whole(v, d=0):
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return d
+
+
+def spiral_places(params: dict):
+    """(q522) (how many places a spiral iterator needs, how many blocks apart): (1, 0) = the first
+    one that passes. Counted in the spiral's order; one too close to a counted one is left out."""
+    p = params or {}
+    return max(1, min(64, _whole(p.get("places"), 1) or 1)), max(0, _whole(p.get("apart"), 0))
+
+
+def distance_range(params: dict):
+    """(q522) (at least, at most) blocks of a distance gate; at most 0 = no limit."""
+    p = params or {}
+    return max(0, _whole(p.get("min_dist"), 0)), max(0, _whole(p.get("max_dist"), 500))
+
+
+def distance_middle(params: dict) -> bool:
+    """(23/12) a distance gate whose conditions from the third on are tested in the middle of the first two."""
+    return (params or {}).get("others") == "middle"
+
+
+# ── (q532) the modes of the OR gate: how many of its conditions must pass ──
+GATE_MODES = ("any", "all", "at_least", "at_most", "exactly", "none")
+
+
+def gate_mode(params: dict) -> str:
+    """The mode of an OR gate; a session from before has only « at least N » (min_pass)."""
+    p = params or {}
+    m = p.get("mode")
+    if m in GATE_MODES:
+        return m
+    return "at_least" if _whole(p.get("min_pass"), 1) > 1 else "any"
+
+
+def gate_bounds(params: dict, n: int):
+    """(at least, at most) of its n conditions; at most None = no limit."""
+    m, k = gate_mode(params), max(1, _whole((params or {}).get("min_pass"), 1) or 1)
+    return {"any": (1, None), "all": (max(1, n), None), "at_least": (k, None), "at_most": (0, k),
+            "exactly": (k, k), "none": (0, 0)}[m]
+
+
+# ── (q532) Difference: a value here minus the same value at the reference ──
+DIFF_WHAT = {"height": -1, "Temperature": 0, "Humidity": 1, "Continentalness": 2, "Erosion": 3, "Weirdness": 5}
+DIFF_STAT = {"mean": 0, "min": 1, "max": 2}
+
+
+def difference_range(params: dict):
+    """(at least, at most) of a Difference condition, ±inf where there is no bound."""
+    lo, hi = (list((params or {}).get("range") or ()) + [None, None])[:2]
+
+    def num(v, d):
+        try:
+            return float(v) if v not in (None, "") else d
+        except (TypeError, ValueError):
+            return d
+    return num(lo, float("-inf")), num(hi, float("inf"))
+
+
+def difference_reference(conditions, i, at, centres):
+    """(x, z) a Difference condition (index i, 0-based) at « at » is compared with: its parent's place,
+    or the centre of the ring it is under (through gates). centres: {ring 1-based: (x, z)}."""
+    r, hops = int(conditions[i].get("relative", 0) or 0), 0
+    while 1 <= r <= len(conditions) and hops <= len(conditions):
+        c = conditions[r - 1]
+        if c.get("type") == "ring":
+            return tuple(centres.get(r) or at)
+        if c.get("type") not in ("logic_or", "logic_not", "distance") or c.get("from_origin"):
+            break
+        r, hops = int(c.get("relative", 0) or 0), hops + 1
+    return tuple(at)
+
+
+def difference_values(raw, cond, mc, seed, here, ref, large=False):
+    """(value here, value at the reference) as the engine reads them, None without it."""
+    import ctypes as ct
+    f = getattr(raw, "ssa_difference", None)
+    res = _build_ssacond_array([dict(copy.deepcopy(cond), relative=0, enabled=True)], raw) if f is not None else None
+    if res is None:
+        return None
+    f.argtypes = [ct.c_void_p, ct.c_int, ct.c_int, ct.c_int64] + [ct.c_int32] * 4 + [ct.POINTER(ct.c_double)]
+    f.restype = ct.c_int
+    out = (ct.c_double * 2)()
+    s64 = ((int(seed) + (1 << 63)) % (1 << 64)) - (1 << 63)
+    ok = f(res[0], int(mc), 1 if large else 0, s64, int(here[0]), int(here[1]), int(ref[0]), int(ref[1]), out)
+    return (out[0], out[1]) if ok else None
 
 
 def climate_locate(params: dict) -> int:
@@ -298,18 +488,22 @@ def spiral_on_reference(params) -> bool:
     return str(params.get("grid", "world")) == "reference"
 
 
+FEAT_Y = (-64, 320)            # no limit (0 … 255, the whole 1.16 world, means it too)
+
+
 def feature116_yrange(params) -> tuple:
-    """(y_min, y_max) of a dungeon / lava lake condition (full range 0…255)."""
-    try:
-        lo = int(params.get("y_min", 0) or 0)
-    except (TypeError, ValueError):
-        lo = 0
-    try:
-        hi = params.get("y_max", 255)
-        hi = 255 if hi is None else int(hi)
-    except (TypeError, ValueError):
-        hi = 255
-    return max(0, lo), min(255, hi)
+    """(y_min, y_max) of a dungeon / lava lake condition; FEAT_Y: every height. (22/12) -64 … 320 from
+    1.18; the stored 0 … 255 is « every height » in any version."""
+    def num(k, d):
+        try:
+            v = params.get(k, d)
+            return d if v is None else int(v)
+        except (TypeError, ValueError):
+            return d
+    lo, hi = num("y_min", 0), num("y_max", 255)
+    if (lo, hi) == (0, 255):
+        return FEAT_Y
+    return max(FEAT_Y[0], lo), min(FEAT_Y[1], hi)
 
 
 def _is_slime_chunk(seed: int, cx: int, cz: int) -> bool:
@@ -413,7 +607,7 @@ def _struct_needs_c(cond) -> bool:
     (their own generator, End city terrain) and the cubiomes-viewer variants
     end ship / dense fortress / start pieces."""
     t = cond.get("type", "")
-    if t in STRUCT_DIM:
+    if t in STRUCT_DIM or t == "desert_well":      # (23/12) … and the wells (does the attempt really place one?)
         return True
     code, _bits = variant_code(t, cond.get("params", {}) or {})
     return code >= 7
@@ -637,7 +831,7 @@ def _exy_c_view(enabled):
             continue
         p, hops = par[i], 0
         while p and hops <= n:
-            if not 1 <= p <= n or enabled[p - 1].get("type") in ("logic_or", "logic_not"):
+            if not 1 <= p <= n or enabled[p - 1].get("type") in ("logic_or", "logic_not", "ring", "distance"):
                 return None
             p, hops = par[p - 1], hops + 1
         drop.add(i)
@@ -991,7 +1185,7 @@ def _f116_instances(ctx, cond, at, parent_y):
     the reference », height link to parent_y), in its scan order. None when
     the library has no exact terrain."""
     import feature116 as f116
-    if int(ctx.mc_version) not in f116.VERSIONS:
+    if int(ctx.mc_version) not in f116.SEARCH_VERSIONS:
         return []
     if not f116.has_exact():
         return None
@@ -1001,8 +1195,8 @@ def _f116_instances(ctx, cond, at, parent_y):
     dun, lak = f116.features_exact(ctx.mc_version, ctx.seed, x1, z1, x2, z2)
     feats = dun if t == "dungeon" else lak
     lo, hi = feature116_yrange(p)
-    ylo = lo if lo > 0 else -10 ** 9
-    yhi = hi if hi < 255 else 10 ** 9
+    ylo = lo if lo > FEAT_Y[0] else -10 ** 9
+    yhi = hi if hi < FEAT_Y[1] else 10 ** 9
     var = p.get("variant", "any") if t == "lava_lake" else "any"
     dy = dy_link(cond)
     out = []
@@ -1020,7 +1214,8 @@ def _f116_instances(ctx, cond, at, parent_y):
             continue
         out.append(f)
     # the C engine's order: chunk rows (z, then x), then the chunk's own order
-    out.sort(key=lambda f: ((f.oz >> 4), (f.ox >> 4)) if f.kind == 1 else ((f.z >> 4), (f.x >> 4)))
+    h = 8 if int(ctx.mc_version) >= 33 else 0           # 26.1+: a lake's box starts 8 blocks before its spot
+    out.sort(key=lambda f: (((f.oz + h) >> 4), ((f.ox + h) >> 4)) if f.kind == 1 else ((f.z >> 4), (f.x >> 4)))
     return out
 
 
@@ -1176,19 +1371,20 @@ def _evaluate_condition(ctx: EvalContext, cond: dict, cond_idx: int,
         # (as in C and cubiomes-viewer); before, the children were read around
         # a stale position and their own dependent conditions were skipped.
         ctx.push_position(cond_idx, (px, pz))
-        # (19/10) « at least N of its conditions » (min_pass, default 1 = OR)
-        try:
-            need = max(1, int((params or {}).get("min_pass", 1) or 1))
-        except (TypeError, ValueError):
-            need = 1
+        # (19/10) « at least N of its conditions » … (q532) at most, exactly, all, none
+        need, most = gate_bounds(params, len(children))
+        most = len(children) if most is None else most
         got = 0
         for k, child_idx in enumerate(children):
+            left = len(children) - k - 1
             if _eval_node(ctx, all_conds, child_idx, (px, pz)):
                 got += 1
-                if got >= need:
-                    ctx.push_position(cond_idx, (px, pz))
-                    return True
-            if got + (len(children) - k - 1) < need:
+                if got > most:
+                    return False
+            if got >= need and got + left <= most:
+                ctx.push_position(cond_idx, (px, pz))
+                return True
+            if got + left < need:
                 break
         return False
 
@@ -1400,7 +1596,7 @@ def _evaluate_condition(ctx: EvalContext, cond: dict, cond_idx: int,
             for cxc in range(cx1, cx2 + 1):
                 if not _is_slime_chunk(seed, cxc, cz):
                     continue
-                bx = cxc << 4; bz = cz << 4
+                bx = (cxc << 4) + 8; bz = (cz << 4) + 8        # (23/12) the chunk's middle, as the C engine
                 if rmax_sq and (bx - px)**2 + (bz - pz)**2 >= rmax_sq:
                     continue
                 hits.append((bx, bz))
@@ -1641,6 +1837,8 @@ def _evaluate_condition(ctx: EvalContext, cond: dict, cond_idx: int,
         if vmin != float("-inf"): mode |= 4   # E_TEST_LOWER
         if vmax != float("+inf"): mode |= 8   # E_TEST_UPPER
         nmax   = int(params.get("nmax", -1))
+        if nmax > 0 and (cond_idx - 1) in cv_full_octave_conditions(all_conds):
+            nmax = -1                 # (23/12) cubiomes-viewer reads every octave here, as the C engine does (E41)
         invert = bool(params.get("invert", False))
         passed, wx, wz, _ = ctx.lib.climate_minmax(
             para, x1, z1, x2, z2,
@@ -1655,7 +1853,8 @@ def _evaluate_condition(ctx: EvalContext, cond: dict, cond_idx: int,
     if t == "climate_noise":
         if ctx.mc_version < 22:
             return False
-        if rmax_sq:            # (q440) a radius is a disk: the C engine's own test
+        if rmax_sq or int(params.get("cn_inv", 0) or 0):
+            # (q440) a radius is a disk; (19/12) « outside »: the C engine's own test
             r = _c_eval_single(ctx, cond, cond_idx, all_conds, px, pz)
             if r is None:
                 raise RuntimeError("Climate parameters with a radius needs the C engine "
@@ -1699,6 +1898,27 @@ def _evaluate_condition(ctx: EvalContext, cond: dict, cond_idx: int,
         if not ok:
             return False
         ctx.push_position(cond_idx, (wx, wz))
+        return True
+
+    # ── (q532) Difference: here minus the reference ───────────────────────────
+    if t == "difference":
+        if ctx.mc_version < 22:
+            return False
+        ref = difference_reference(all_conds, cond_idx - 1, (px, pz), getattr(ctx, "ring_centres", {}))
+        here = ((x1 + x2) >> 1, (z1 + z2) >> 1)
+        try:
+            from cubiomes_wrap import get_large_biomes
+            large = bool(get_large_biomes())
+        except Exception:
+            large = False
+        v = difference_values(ctx.lib._lib, cond, ctx.mc_version, ctx.seed, here, ref, large)
+        if v is None:
+            raise RuntimeError("Difference needs the C engine (rebuild libcubiomes: "
+                               "py tools/build_native.py --cubiomes)")
+        lo, hi = difference_range(params)
+        if not lo <= v[0] - v[1] <= hi:
+            return False
+        ctx.push_position(cond_idx, here)
         return True
 
     # ── Approx Y — fast noise heightmap, sampled over the radial zone ─────────
@@ -1890,7 +2110,7 @@ def _evaluate_condition(ctx: EvalContext, cond: dict, cond_idx: int,
 
             # Build (slot, pair_idx, is_b) list
             checked = []  # (slot_name, flat_weight_index, is_b_stream)
-            for i in range(6):
+            for i in range(9):                      # (18/12) 0A … 8B (continentalness: 9)
                 for sub_i, s_letter in enumerate("AB"):
                     slot = f"{i}{s_letter}"
                     if octs.get(slot):
@@ -1981,6 +2201,8 @@ def _eval_node(ctx: EvalContext, conditions: List[dict],
     t = cond.get("type", "")
     params = cond.get("params", {})
 
+    if cond.get("from_origin"):                          # (q519) measured from 0, 0
+        at = (0, 0)
     # Temporarily wire parent position so _get_box works correctly
     parent_idx = cond.get("relative", 0)
     saved = ctx.get_parent_pos(parent_idx)
@@ -2009,6 +2231,108 @@ def _eval_node(ctx: EvalContext, conditions: List[dict],
                     return True
             return False
 
+        if t == "distance":                                  # (q522) see distance_node (C)
+            lo, hi = distance_range(params)
+            where = []                                       # per condition: its places (None: no place)
+            mid = distance_middle(params) and len(direct_children) > 1      # (23/12) the others: halfway
+            order = sorted(direct_children) if mid else direct_children
+            for ch in order[:2] if mid else order:
+                c = conditions[ch - 1]
+                xz = (0, 0) if c.get("from_origin") else at
+                if c.get("type") in STRUCT_TYPES and _cond_min_count(c) > 0:
+                    if _cond_min_count(c) > 1:                 # « at least 2 »: one place, their centre
+                        hits, _i, (sx, sz) = _struct_collect(ctx, c, xz, maxn=1, stop_at=0, sums=True)
+                        insts = [(int(sx / hits), int(sz / hits))] if hits >= _cond_min_count(c) else []
+                    else:
+                        _h, insts = _struct_collect(ctx, c, xz, maxn=_STRUCT_SPLIT_MAX, stop_at=_STRUCT_SPLIT_MAX)
+                    under = [i + 1 for i, k in enumerate(conditions) if k.get("relative", 0) == ch]
+                    pl = []
+                    for ip in insts:
+                        ctx.push_position(ch, ip)
+                        if all(_eval_node(ctx, conditions, k, ip) for k in under):
+                            pl.append(tuple(ip))
+                    if not pl:
+                        return False
+                    where.append((ch, pl, under))
+                else:
+                    if not _eval_node(ctx, conditions, ch, xz):
+                        return False
+                    q = ctx.positions[ch] if ch < len(ctx.positions) else None
+                    where.append((ch, None if q is None or _cond_min_count(c) <= 0 else [tuple(q)], ()))
+
+            if mid and any(w[1] is None for w in where):
+                return False                                 # (« none in the area »: no place, no middle)
+            centre = [at]
+
+            def halfway(got):
+                """Do the other conditions pass in the middle of these two?"""
+                m = ((got[0][0] + got[1][0]) // 2, (got[0][1] + got[1][1]) // 2)
+                ctx.push_position(cond_1idx, m)
+                if not all(_eval_node(ctx, conditions, ch, m) for ch in order[2:]):
+                    return False
+                centre[0] = m
+                return True
+
+            def pick(i, got):
+                if i == len(where):
+                    return got if not mid or halfway(got) else None
+                for q in where[i][1] or [None]:
+                    ok = True
+                    for o in got:
+                        if q is not None and o is not None:
+                            d2 = (q[0] - o[0]) ** 2 + (q[1] - o[1]) ** 2
+                            ok = ok and d2 >= lo * lo and (not hi or d2 <= hi * hi)
+                    if ok:
+                        r = pick(i + 1, got + [q])
+                        if r is not None:
+                            return r
+                return None
+            got = pick(0, [])
+            if got is None:
+                return False
+            for (ch, _pl, under), q in zip(where, got):
+                if q is not None:
+                    ctx.push_position(ch, q)
+                    for k in under:
+                        _eval_node(ctx, conditions, k, q)
+            ctx.push_position(cond_1idx, centre[0])
+            return True
+
+        if t == "ring":                                      # (q520)
+            need, got = ring_need(params), 0
+            rec = getattr(ctx, "ring_rec", None)              # (explain: every point is wanted)
+            out, best = [], -1
+            if not hasattr(ctx, "ring_centres"):
+                ctx.ring_centres = {}
+            ctx.ring_centres[cond_1idx] = tuple(at)
+            for rad in ring_radii(params) if direct_children else ():      # (q532) each size
+                pts, tried, got = ring_points(params, rad), [], 0
+                for k, (_deg, dx, dz) in enumerate(pts):
+                    xz = (at[0] + dx, at[1] + dz)
+                    ctx.push_position(cond_1idx, xz)
+                    ok = all(_eval_node(ctx, conditions, ch, xz) for ch in direct_children)
+                    got += ok
+                    tried.append((xz[0], xz[1], bool(ok)))
+                    if rec is None and (got >= need or got + (len(pts) - k - 1) < need):
+                        break
+                if got > best:
+                    out, best = tried, got
+                if got >= need:
+                    break
+            ok = got >= need or not direct_children
+            if rec is not None:
+                if ok or not parent_idx:
+                    rec[cond_1idx] = out
+                todo = list(direct_children)                 # found at many places: none kept
+                while todo:
+                    ch = todo.pop()
+                    if ch < len(ctx.positions):
+                        ctx.positions[ch] = None
+                    todo += [i + 1 for i, c in enumerate(conditions) if c.get("relative", 0) == ch]
+            if ok:
+                ctx.push_position(cond_1idx, at)
+            return ok
+
         if t == "spiral":
             step = int(params.get("step", 16) or 0)
             if step < 1:
@@ -2024,15 +2348,28 @@ def _eval_node(ctx: EvalContext, conditions: List[dict],
                 rmax_sq = 0
 
             rel = spiral_on_reference(params)               # (q446)
+            places, apart = spiral_places(params)           # (q522)
+            acc = []
             for (gx, gz) in _spiral_positions(x1, z1, x2, z2, step,
                                                rmax_sq, at[0], at[1],
                                                at[0] if rel else 0, at[1] if rel else 0):
+                if any((gx - ax) ** 2 + (gz - az) ** 2 < apart * apart for ax, az in acc):
+                    continue
                 ctx.push_position(cond_1idx, (gx, gz))
                 all_ok = all(
                     _eval_node(ctx, conditions, ch, (gx, gz))
                     for ch in direct_children
                 )
                 if all_ok:
+                    acc.append((gx, gz))
+                    if len(acc) < places:
+                        continue
+                    if places > 1:                          # the first place stands for them all
+                        ctx.push_position(cond_1idx, acc[0])
+                        if getattr(ctx, "ring_rec", None) is not None:
+                            ctx.ring_rec[cond_1idx] = [(x, z, True) for x, z in acc]
+                            for ch in direct_children:
+                                _eval_node(ctx, conditions, ch, acc[0])
                     return True
             return False
 
@@ -2141,7 +2478,58 @@ def _eval_node(ctx: EvalContext, conditions: List[dict],
 # Public API
 # ─────────────────────────────────────────────────────────────────────────
 
-def _explain_seed_c(conditions, seed, mc_version, lib):
+# ── (q515) where the search saw the spirals pass, given back to locate a result at once ──
+def hit_spots(seeds):
+    """{seed: [(node, ax, az, x, z, sig), …]} noted by the C engine at the matches of THIS
+    process (the last 32 768); seeds without a spiral or already overwritten are left out."""
+    import ctypes as ct
+    try:
+        raw = CubiomesLib()._lib
+        f = raw.ssa_hit_spots
+        if int(raw.ssa_sizeof_spot()) != 24:
+            return {}
+    except Exception:
+        return {}
+    f.restype = ct.c_int
+    f.argtypes = [ct.c_int64, ct.c_void_p, ct.c_int]
+    buf = (ct.c_int32 * (6 * 8))()
+    out = {}
+    for sd in seeds:
+        s = int(sd) & _U64
+        n = f(s - (1 << 64) if s >= (1 << 63) else s, buf, 8)
+        if n > 0:
+            out[int(sd)] = [tuple(int(v) for v in buf[6 * k:6 * k + 6]) for k in range(n)]
+    return out
+
+
+def spots_from_check(res):
+    """The spots of a seed already located (a check_seed result): sig 0 = the same conditions."""
+    try:
+        ok, active, anchors, pos = res[:4]
+        if not ok:
+            return []
+        out = []
+        for i, c in enumerate(active):
+            if c.get("type") == "spiral" and pos[i] is not None and anchors[i] is not None:
+                at = [q[:2] for q in c.get("_ring") or ()] if _many_places(c) else [pos[i]]    # (q522)
+                if len(out) + len(at) <= 8:
+                    out += [(i + 1, int(anchors[i][0]), int(anchors[i][1]), int(x), int(z), 0) for x, z in at]
+        return out
+    except Exception:
+        return []
+
+
+def _spot_array(spots):
+    import ctypes as ct
+    if not spots:
+        return None, 0
+    flat = [int(v) for s in spots[:8] for v in s]
+    if len(flat) % 6:
+        return None, 0
+    return (ct.c_int32 * len(flat))(*flat), len(flat) // 6
+
+
+def _explain_seed_c(conditions, seed, mc_version, lib, spots=None):
     """explain_seed through the C engine (ssa_explain_seed): the SAME evaluation
     as the search, so a result is always located where the search found it.
     None when the library is too old or the tree can't be serialised."""
@@ -2173,14 +2561,21 @@ def _explain_seed_c(conditions, seed, mc_version, lib):
                                           ct.POINTER(ct.c_uint8), ct.POINTER(ct.c_uint8)]
         raw.ssa_explain_seed2.restype = ct.c_int
         rb, pb = (ct.c_uint8 * n)(), (ct.c_uint8 * n)()
-        ok = bool(raw.ssa_explain_seed2(arr, n, int(mc_version), large, s64, xz, valid, rb, pb))
+        sp, nsp = _spot_array(spots) if hasattr(raw, "ssa_explain_seed_at") else (None, 0)
+        if nsp:
+            raw.ssa_explain_seed_at.argtypes = raw.ssa_explain_seed2.argtypes + [ct.c_void_p, ct.c_int]
+            raw.ssa_explain_seed_at.restype = ct.c_int
+            ok = bool(raw.ssa_explain_seed_at(arr, n, int(mc_version), large, s64, xz, valid, rb, pb, sp, nsp))
+        else:
+            ok = bool(raw.ssa_explain_seed2(arr, n, int(mc_version), large, s64, xz, valid, rb, pb))
         reached, passed = [bool(x) for x in rb], [bool(x) for x in pb]
     else:
         ok = bool(raw.ssa_explain_seed(arr, n, int(mc_version), large, s64, xz, valid))
     pos = [(int(xz[2 * i]), int(xz[2 * i + 1])) if valid[i] else None for i in range(n)]
+    active = _with_ring_points(raw, active)
     anchors = []
     for c in active:
-        r = int(c.get("relative", 0) or 0)
+        r = 0 if c.get("from_origin") else int(c.get("relative", 0) or 0)      # (q519)
         anchors.append((0, 0) if r == 0 else (pos[r - 1] if 1 <= r <= n else None))
     if reached is not None:
         _LAST_CHECK[int(seed)] = (reached, passed)
@@ -2190,25 +2585,50 @@ def _explain_seed_c(conditions, seed, mc_version, lib):
 _LAST_CHECK = {}
 
 
-def check_seed(conditions, seed, mc_version, lib=None):
+def check_seed(conditions, seed, mc_version, lib=None, spots=None):
     """explain_seed + for every active condition: reached? branch passed?
     → (ok, active, anchors, pos, reached, passed); reached/passed None with an
     old library."""
     if lib is None:
         lib = CubiomesLib()
-    r = explain_seed(conditions, seed, mc_version, lib)
+    r = explain_seed(conditions, seed, mc_version, lib, spots)
     rp = _LAST_CHECK.pop(int(seed), (None, None))
     return tuple(r) + tuple(rp)
 
 
-def check_seeds(conditions, seeds, mc_version, lib=None):
+def loc_worker_init():
+    """(q514) A locating helper process: below the normal priority (the window, the map and a
+    search are served first)."""
+    try:
+        if sys.platform == "win32":
+            k32 = ctypes.windll.kernel32
+            k32.GetCurrentProcess.restype = ctypes.c_void_p
+            k32.SetPriorityClass.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+            k32.SetPriorityClass(k32.GetCurrentProcess(), 0x4000)      # BELOW_NORMAL_PRIORITY_CLASS
+        else:
+            os.nice(5)
+    except Exception:
+        pass
+
+
+def check_seeds_timed(conditions, seeds, mc_version, spots=None):
+    """(q514) (seconds, check_seeds(...)): the work alone, not the process's start."""
+    t0 = time.perf_counter()
+    out = check_seeds(conditions, seeds, mc_version, spots=spots)
+    return time.perf_counter() - t0, out
+
+
+def check_seeds(conditions, seeds, mc_version, lib=None, spots=None):
     """(18/10) check_seed for a LIST of seeds (the results' automatic location):
     the C condition array is built once, not once per seed (≈ 2.5 ms of
     Python each: 40× the evaluation of a simple session). Returns
-    [(seed, result)] with result as check_seed's, or ("err", text)."""
+    [(seed, result)] with result as check_seed's, or ("err", text).
+    spots (q515): {seed: hit_spots' list} — where the search found them."""
+    spots = spots or {}
     if lib is None:
         lib = CubiomesLib()
     import ctypes as ct
+    conditions = for_version(conditions, mc_version)     # (q504)
     raw = lib._lib
     active = active_conditions(conditions)
     fast = (hasattr(raw, "ssa_explain_seed2") and not any(
@@ -2218,7 +2638,7 @@ def check_seeds(conditions, seeds, mc_version, lib=None):
     if res is None:                                   # same path as check_seed
         for sd in seeds:
             try:
-                out.append((sd, check_seed(conditions, sd, mc_version, lib)))
+                out.append((sd, check_seed(conditions, sd, mc_version, lib, spots.get(sd))))
             except Exception as e:                    # noqa: BLE001
                 out.append((sd, ("err", f"{type(e).__name__}: {e}")))
         return out
@@ -2228,6 +2648,10 @@ def check_seeds(conditions, seeds, mc_version, lib=None):
                   ct.POINTER(ct.c_int32), ct.POINTER(ct.c_uint8),
                   ct.POINTER(ct.c_uint8), ct.POINTER(ct.c_uint8)]
     f.restype = ct.c_int
+    fat = getattr(raw, "ssa_explain_seed_at", None) if spots else None
+    if fat is not None:
+        fat.argtypes = f.argtypes + [ct.c_void_p, ct.c_int]
+        fat.restype = ct.c_int
     try:
         from cubiomes_wrap import get_large_biomes
         large = 1 if get_large_biomes() else 0
@@ -2239,14 +2663,46 @@ def check_seeds(conditions, seeds, mc_version, lib=None):
     for sd in seeds:
         s64 = int(sd) & _U64
         s64 = s64 - (1 << 64) if s64 >= (1 << 63) else s64
-        ok = bool(f(arr, n, int(mc_version), large, s64, xz, valid, rb, pb))
+        sp, nsp = _spot_array(spots.get(sd)) if fat is not None else (None, 0)
+        ok = bool(fat(arr, n, int(mc_version), large, s64, xz, valid, rb, pb, sp, nsp) if nsp else
+                  f(arr, n, int(mc_version), large, s64, xz, valid, rb, pb))
         pos = [(int(xz[2 * i]), int(xz[2 * i + 1])) if valid[i] else None for i in range(n)]
+        act = _with_ring_points(raw, active)
         anchors = [(0, 0) if r == 0 else (pos[r - 1] if 1 <= r <= n else None) for r in rels]
-        out.append((sd, (ok, active, anchors, pos, [bool(x) for x in rb], [bool(x) for x in pb])))
+        for i, c in enumerate(active):                   # (q519)
+            if c.get("from_origin"):
+                anchors[i] = (0, 0)
+        out.append((sd, (ok, act, anchors, pos, [bool(x) for x in rb], [bool(x) for x in pb])))
     return out
 
 
-def explain_seed(conditions: List[dict], seed: int, mc_version: int, lib: CubiomesLib = None):
+def _many_places(c):
+    """A ring, or a spiral that counts: « _ring » tells its places."""
+    return c.get("type") == "ring" or (c.get("type") == "spiral" and spiral_places(c.get("params"))[0] > 1)
+
+
+def _with_ring_points(raw, active):
+    """(q520) After ssa_explain_seed*: the list with, on each ring iterator, « _ring » — its points
+    for this seed [(x, z, passed)], in the order of ring_points. Copies (one per seed)."""
+    if not any(_many_places(c) for c in active):
+        return active
+    import ctypes as ct
+    f = getattr(raw, "ssa_ring_points", None)
+    if f is None:
+        return active
+    f.argtypes, f.restype = [ct.POINTER(ct.c_int32), ct.c_int], ct.c_int
+    buf = (ct.c_int32 * (5 * 8192))()
+    n = min(8192, f(buf, 8192))
+    got = {}
+    for k in range(n):
+        node, i, x, z, ok = buf[5 * k:5 * k + 5]
+        got.setdefault(node, []).append((i, x, z, bool(ok)))
+    return [dict(c, _ring=[q[1:] for q in sorted(got.get(i + 1, ()))]) if _many_places(c) else c
+            for i, c in enumerate(active)]
+
+
+def explain_seed(conditions: List[dict], seed: int, mc_version: int, lib: CubiomesLib = None, spots=None):
+    conditions = for_version(conditions, mc_version)     # (q504) biomes of another version: left out
     if lib is None:
         lib = CubiomesLib()
     if any(c.get("type") == "first_stronghold" and _portal_anchor(c.get("params"))
@@ -2258,7 +2714,7 @@ def explain_seed(conditions: List[dict], seed: int, mc_version: int, lib: Cubiom
         # applies them (the C engine would locate a structure that fails them)
         return _explain_seed_py(conditions, seed, mc_version, lib)
     try:
-        r = _explain_seed_c(conditions, seed, mc_version, lib)
+        r = _explain_seed_c(conditions, seed, mc_version, lib, spots)
         if r is not None:
             return r
     except Exception:
@@ -2278,6 +2734,7 @@ def _explain_seed_py(conditions: List[dict], seed: int, mc_version: int, lib: Cu
     if lib is None:
         lib = CubiomesLib()
     ctx = EvalContext(lib, mc_version, int(seed))
+    ctx.ring_rec = {}
     anchors = [None] * len(active)
     orig = _eval_node
 
@@ -2301,7 +2758,7 @@ def _explain_seed_py(conditions: List[dict], seed: int, mc_version: int, lib: Cu
     def spy(ctx_, conds_, idx, at):
         clear(idx)
         if 1 <= idx <= len(anchors):
-            anchors[idx - 1] = (int(at[0]), int(at[1]))
+            anchors[idx - 1] = (0, 0) if conds_[idx - 1].get("from_origin") else (int(at[0]), int(at[1]))
         r = orig(ctx_, conds_, idx, at)
         if not r:
             clear(idx)
@@ -2320,6 +2777,8 @@ def _explain_seed_py(conditions: List[dict], seed: int, mc_version: int, lib: Cu
     for i in range(len(active)):
         p_ = ctx.positions[i + 1] if i + 1 < len(ctx.positions) else None
         pos.append((int(p_[0]), int(p_[1])) if p_ is not None else None)
+    active = [dict(c, _ring=ctx.ring_rec.get(i + 1, [])) if _many_places(c) else c
+              for i, c in enumerate(active)]
     return ok, active, anchors, pos
 
 
@@ -2330,6 +2789,7 @@ def find_match_position(conditions: List[dict], seed: int, mc_version: int,
     Priorité : le stronghold qui satisfait un filtre yeux/maxY (utile en
     scan_128 où ce n'est PAS le premier), sinon la position de la 1ʳᵉ condition
     concrète matchée (structure/spawn/…). Renvoie None si rien de pertinent."""
+    conditions = for_version(conditions, mc_version)     # (q504)
     enabled_indices = [i for i, c in enumerate(conditions)
                        if c.get("enabled", True)]
     if not enabled_indices:
@@ -2586,6 +3046,9 @@ def _get_ctype_map(lib) -> dict:
         "height":              "height",
         "logic_or":            "logic_or",
         "logic_not":           "logic_not",
+        "ring":                "ring",              # (q520)
+        "distance":            "distance",          # (q522)
+        "difference":          "difference",        # (q532)
         "crunchiness":         "crunchiness",
         "spawn_feature116":    "spawn_feature",     # (09/10) 1.16 fallback point
         "elytra_spawn":        "elytra_spawn",      # (24/10) End ship elytra -> End spawn
@@ -2616,19 +3079,38 @@ _OW_STRUCTS_CV = {"village", "monument", "mansion", "outpost", "hut", "igloo", "
                   "trial_chambers", "trail_ruins", "ocean_ruin", "desert_well"}
 
 
+_TILE_CLIMATES = ("climate_minmax", "climate_center", "noise_sample")
+
+
 def spiral_tile(enabled: List[dict], si: int, large: bool = False):
-    """(q446) Noise tiling of the spiral iterator enabled[si]: the climate
-    conditions tested at its positions (its children, through OR / NOT gates)
-    and, for each, the size after which the octaves it reads repeat exactly.
-    Returns (tile, rows): tile = their least common multiple in blocks (0 = no
-    climate condition), rows = [(name, para, octaves text, tile)].
+    """(q446) Noise tiling of the spiral iterator enabled[si]: the size after which
+    the octaves of a climate condition repeat exactly, for each, and their least
+    common multiple. (18/12, ShowMe7) The climate condition the iterator is RELATIVE
+    to (through OR / NOT gates) comes first: it is sampled at the reference first, and
+    the iterator's steps land on its exact copies. Without one: the climate
+    conditions tested at the iterator's positions (its children), as before.
+    Returns (tile, rows, source): tile in blocks (0 = no climate condition),
+    rows = [(name, para, octaves text, tile)], source "ref" or "under".
     A condition that cubiomes-viewer reads with every octave (see
     cv_full_octave_conditions) counts as « all octaves »."""
     import math
     from condition_types import octaves_of, octave_tile, PICK_OCTAVES
     full = cv_full_octave_conditions(enabled)
     rows, tile = [], 0
-    todo = [j for j, c in enumerate(enabled) if int(c.get("relative", 0) or 0) == si + 1]
+    # (18/12) the referenced climate condition (the iterator's parent, through gates)
+    ref, r, up = None, int(enabled[si].get("relative", 0) or 0), set()
+    while 1 <= r <= len(enabled) and r not in up and r != si + 1:
+        up.add(r)
+        pc = enabled[r - 1]
+        if pc.get("type") in ("logic_or", "logic_not", "ring", "distance"):
+            r = int(pc.get("relative", 0) or 0)
+            continue
+        if pc.get("type") in _TILE_CLIMATES and pc.get("enabled", True):
+            ref = r - 1
+        break
+    source = "ref" if ref is not None else "under"
+    todo = [ref] if ref is not None else \
+        [j for j, c in enumerate(enabled) if int(c.get("relative", 0) or 0) == si + 1]
     seen = set()
     while todo:
         j = todo.pop(0)
@@ -2639,10 +3121,10 @@ def spiral_tile(enabled: List[dict], si: int, large: bool = False):
         t = c.get("type", "")
         if not c.get("enabled", True):
             continue
-        if t in ("logic_or", "logic_not"):
+        if t in ("logic_or", "logic_not", "ring", "distance"):
             todo += [k for k, d in enumerate(enabled) if int(d.get("relative", 0) or 0) == j + 1]
             continue
-        if t not in ("climate_minmax", "climate_center", "noise_sample"):
+        if t not in _TILE_CLIMATES:
             continue
         p = dict(c.get("params") or {})
         try:
@@ -2666,7 +3148,7 @@ def spiral_tile(enabled: List[dict], si: int, large: bool = False):
         from condition_types import CONDITION_TYPES as _CT
         tname = next((d.get("name") for d in _CT if d.get("key") == t), t)
         rows.append(((c.get("label") or "").strip() or tname, para, txt, tl))
-    return tile, rows
+    return tile, rows, source
 
 
 def cv_full_octave_conditions(enabled: List[dict]) -> set:
@@ -2740,6 +3222,9 @@ def cv_full_octave_conditions(enabled: List[dict]) -> set:
         tt = t(i)
         if uncond(i) or cond_applier(i):
             res = True
+        elif tt == "logic_or" and gate_bounds(enabled[i].get("params"), len(kids[i]))[1] is not None:
+            ks = kids[i]                                  # (q532) at most / exactly / none: as a NOT
+            res = bool(ks) and evaluated_applies(ks[0])
         elif tt == "logic_or":
             ks = kids[i]
             res = bool(ks) and all(guarantees(k, depth + 1) for k in ks)
@@ -2806,6 +3291,97 @@ def variant_code(t: str, params: dict):
     return code, 0
 
 
+_VERSION_BIOMES = {}
+
+
+def version_biome_ids(mc):
+    """(q504) Every biome id version mc generates (Overworld, Nether, End), as the pickers list them."""
+    mc = int(mc)
+    got = _VERSION_BIOMES.get(mc)
+    if got is None:
+        from biome_catalog import dim_biomes_for
+        got = frozenset(b for d in (0, -1, 1) for b, _n in dim_biomes_for(mc, d) if b is not None)
+        _VERSION_BIOMES[mc] = got
+    return got
+
+
+def for_version(conditions, mc):
+    """(q504) The conditions as version mc searches them: biomes it does not generate (chosen in
+    another version: the pickers hide them and keep them) are left out of the biome lists. Copies
+    only the conditions it changes; the same list when nothing changes."""
+    try:
+        have = version_biome_ids(mc)
+    except Exception:
+        return conditions
+    out, changed = [], False
+    for c in conditions:
+        p = c.get("params") or {}
+        np = None
+        for k in ("biomes_incl", "biomes_excl"):
+            v = p.get(k)
+            if isinstance(v, (list, tuple)) and any(int(b) not in have for b in v):
+                np = dict(p) if np is None else np
+                np[k] = [int(b) for b in v if int(b) in have]
+        if c.get("type") == "biome_center" and p.get("biome_id") is not None \
+                and int(p["biome_id"]) not in have:
+            np = dict(p) if np is None else np
+            np["biome_id"] = None
+        if np is not None:
+            c = dict(c, params=np)
+            changed = True
+        out.append(c)
+    return out if changed else conditions
+
+
+def version_biome_problem(conditions, mc):
+    """(q504) Why the enabled conditions cannot be searched in version mc because of their
+    biomes (every chosen biome is absent from it), or None."""
+    from condition_types import CONDITION_TYPES, option_reason, options_in_use, version_reason
+    _T = {t["key"]: t for t in CONDITION_TYPES}
+    for i, c in enumerate(for_version(conditions, mc)):
+        if not c.get("enabled", True):
+            continue
+        t, p = c.get("type"), c.get("params") or {}
+        why = version_reason(t, mc)                      # (q524) a structure of a later version…
+        if why:
+            return f"Condition {i + 1} ({(_T.get(t) or {}).get('name', t)}) can't be searched in this version: {why}"
+        if t in ("dungeon", "lava_lake") and int(mc) >= 21:            # (q528) both libraries rebuilt?
+            import feature116
+            if not feature116.ready(mc):
+                return (f"Condition {i + 1} ({(_T.get(t) or {}).get('name', t)}): from Java 1.17 it needs the rebuilt "
+                        "libraries.\nRun:  py tools/build_native.py --cubiomes   then start SSA again.")
+        for o in options_in_use(c):                       # …or an option of another version (q526)
+            why = option_reason(t, o, mc)
+            if why:
+                return (f"Condition {i + 1} ({(_T.get(t) or {}).get('name', t)}): {why}\n"
+                        "Turn this option off in the condition to search in this version.")
+        none = (t in ("biome_filter", "biome_sample") and not p.get("biomes_incl")) or \
+            (t in ("nether_biomes", "end_biomes") and not p.get("biomes_incl")
+             and not p.get("biomes_excl")) or \
+            (t == "biome_center" and p.get("biome_id") is None)
+        if none:
+            name = (_T.get(t) or {}).get("name", t)
+            return (f"Condition {i + 1} ({name}): none of its biomes exist in this "
+                    "version. Choose at least one biome.")
+    return None
+
+
+def biome_y_mode(params):
+    """(q504) The height the biome conditions read the biomes at: "top" (Y 256, cubiomes-viewer's
+    default), "fixed" (params["y"]) or "surface" (each cell at its approximate terrain height,
+    1.18+). Conditions without y_mode (older sessions, cubiomes-viewer imports): Fixed when
+    their y is not 256."""
+    m = params.get("y_mode")
+    if m in ("top", "fixed", "surface"):
+        return m
+    y = params.get("y")
+    return "top" if y is None or int(y) == 256 else "fixed"
+
+
+def biome_y_of(params):
+    return int(params.get("y", 256)) if biome_y_mode(params) == "fixed" else 256
+
+
 def _build_ssacond_array(conditions: List[dict], lib) -> Optional[object]:
     """
     Serialise enabled conditions into a ctypes array of SsaCond structs.
@@ -2817,8 +3393,10 @@ def _build_ssacond_array(conditions: List[dict], lib) -> Optional[object]:
     except AttributeError:
         _NATIVE["problem"] = _NATIVE_OLD_MSG
         return None
-    if any(c.get("type") in ("desert_well", "ravine") for c in conditions):
+    if any(c.get("type") in ("desert_well", "ravine", "spawn", "dungeon", "lava_lake") for c in conditions):
         try:                     # (30/10) 1.18+ wells (08/12: and ravines): the terrain library
+                                 # (19/12: and the Spawn — without it the C engine fell back to
+                                 # cubiomes' getSpawn, not the game's spawn the map shows)
             import desert_well as _dw
             _dw.register_terrain(lib)
         except Exception:
@@ -2829,8 +3407,17 @@ def _build_ssacond_array(conditions: List[dict], lib) -> Optional[object]:
         return None
 
     enabled = active_conditions(conditions)
+    counts = any(c.get("type") == "spiral" and spiral_places(c.get("params"))[0] > 1 for c in enabled)
+    if counts or any(c.get("from_origin") and c.get("relative") for c in enabled):
+        try:                                             # (q519) under an OR / NOT: the engine's part
+            lib.ssa_has_from_origin
+            if counts:
+                lib.ssa_has_spiral_count                 # (q522)
+        except AttributeError:
+            _NATIVE["problem"] = _NATIVE_OLD_MSG
+            return None
     n = len(enabled)
-    if n == 0 or n > 128:
+    if n == 0 or n > max_conds(lib):
         return None
 
     buf = (ct.c_uint8 * (sz * n))()
@@ -2892,13 +3479,14 @@ def _build_ssacond_array(conditions: List[dict], lib) -> Optional[object]:
             ("cn_ok_hi",  ct.c_int32 * 6),
             ("cn_ex_lo",  ct.c_int32 * 6),
             ("cn_ex_hi",  ct.c_int32 * 6),
+            ("cn_inv",    ct.c_int32),          # (19/12) « outside »: bit i reach / in, 8 + i within
             ("height_ymin",  ct.c_float),
             ("height_ymax",  ct.c_float),
             ("height_invert",ct.c_int32),
             # Crunchiness fields
             ("crunch_climate",      ct.c_int32),
             ("crunch_octave_mask",  ct.c_uint32),
-            ("crunch_weights",      ct.c_float * 12),
+            ("crunch_weights",      ct.c_float * 18),       # (18/12) 9 pairs (was 12)
             ("crunch_mode",         ct.c_int32),
             ("crunch_threshold",    ct.c_float),
             ("skip_ref",            ct.c_int32),
@@ -2923,6 +3511,7 @@ def _build_ssacond_array(conditions: List[dict], lib) -> Optional[object]:
     _NATIVE["problem"] = ""
 
     arr = (SsaCond * n)()
+    new_gates = hasattr(lib, "ssa_has_gate_modes")          # (q532)
 
     para_map = {"Temperature":0,"Humidity":1,"Continentalness":2,
                 "Erosion":3,"Weirdness":5}
@@ -2934,6 +3523,8 @@ def _build_ssacond_array(conditions: List[dict], lib) -> Optional[object]:
 
         ctype_int = ctype_map.get(t, -1)
         if ctype_int < 0:
+            if t in ("ring", "distance", "difference"):       # (q520 / q522 / q532) a library from before
+                _NATIVE["problem"] = _NATIVE_OLD_MSG
             return None   # unknown type → use Python fallback
 
         # Linking joint scan_128 : un first_stronghold scan_128 AVEC un enfant
@@ -2975,11 +3566,14 @@ def _build_ssacond_array(conditions: List[dict], lib) -> Optional[object]:
         s.min_count  = max(1, min_count) if min_count > 0 else 1
         s.exclude    = 1 if min_count <= 0 else 0
         if t == "logic_or":             # (19/10) « at least N of its conditions »
-            try:
-                s.min_count = max(1, int(params.get("min_pass", 1) or 1))
-            except (TypeError, ValueError):
-                s.min_count = 1
-            s.exclude = 0
+            nk = sum(1 for o in enabled if int(o.get("relative", 0) or 0) == i + 1)
+            lo, hi = gate_bounds(params, nk)              # (q532) … at most, exactly, none, all
+            if hi is not None:
+                if not new_gates:
+                    _NATIVE["problem"] = _NATIVE_OLD_MSG
+                    return None
+                s.rav_depth = hi + 1
+            s.min_count, s.exclude = lo, 0
         s.skip_ref   = 1 if cond.get("ignore_ref") else 0
         # biome / noise sample « Yield individual samples » (cubiomes-viewer count == 1)
         s.yield_samples = 1 if (t in ("biome_sample", "noise_sample")
@@ -3006,8 +3600,8 @@ def _build_ssacond_array(conditions: List[dict], lib) -> Optional[object]:
             s.struct_type = 1 if t == "lava_lake" else 0
             s.variant_filter = {"underground": 5, "surface": 6}.get(params.get("variant"), 0)
             ylo, yhi = feature116_yrange(params)
-            s.height_ymin = ylo if ylo > 0 else -1e9
-            s.height_ymax = yhi if yhi < 255 else 1e9
+            s.height_ymin = ylo if ylo > FEAT_Y[0] else -1e9
+            s.height_ymax = yhi if yhi < FEAT_Y[1] else 1e9
 
         # variant_filter (village abandoned, igloo basement, end ship, dense
         # fortress, start pieces) — see variant_code()
@@ -3024,6 +3618,32 @@ def _build_ssacond_array(conditions: List[dict], lib) -> Optional[object]:
         except: s.step = 0
         if t == "spiral":                     # (q446) grid on the reference position
             s.spiral_rel = 1 if spiral_on_reference(params) else 0
+        if t == "spiral":                     # (q522) how many places, how far apart
+            s.min_count, s.exclude, s.rav_len = spiral_places(params)[0], 0, spiral_places(params)[1]
+        if t == "distance":
+            s.min_count, s.exclude = 1, 0
+            s.rav_depth, s.rav_len = distance_range(params)
+            if distance_middle(params):                   # (23/12)
+                if not hasattr(lib, "ssa_has_middle"):
+                    _NATIVE["problem"] = _NATIVE_OLD_MSG
+                    return None
+                s.rav_width = 1
+        if t == "ring":                 # (q520) see session_engine.c, CTYPE_RING
+            pts = ring_points(params)
+            s.step, s.min_count, s.exclude = len(pts), ring_need(params), 0
+            sizes = ring_radii(params)
+            if len(sizes) > 1:                            # (q532) every size from … to …
+                if not new_gates:
+                    _NATIVE["problem"] = _NATIVE_OLD_MSG
+                    return None
+                pts = ring_dirs(params)
+                s.rav_depth, s.rav_len, s.rav_width = sizes[0], sizes[-1], ring_step(params)
+            for k, (_deg, dx, dz) in enumerate(pts):
+                s.biomes_incl[k], s.biomes_excl[k] = dx, dz
+        if t == "difference":           # (q532) see diff_value (C)
+            s.min_count, s.exclude = 1, 0
+        if cond.get("from_origin") and s.parent_idx:      # (q519) under an OR / NOT
+            s.spiral_rel |= 2
         if t == "elytra_spawn":               # (24/10) the radius rides in step
             try:
                 s.step = max(1000, min(30000, int(params.get("radius", 10000) or 10000)))
@@ -3050,9 +3670,10 @@ def _build_ssacond_array(conditions: List[dict], lib) -> Optional[object]:
         # Cubiomes-viewer convention: y=256 (real coord) which maps to r.y=64
         # (sea level) when scale=4. This is what monteCarloBiomes expects to
         # sample at the surface.
-        s.biome_y     = params.get("y", 256)
+        s.biome_y     = biome_y_of(params)                   # (q504) Top / Fixed Y / Surface
         s.biome_match_any = (1 if params.get("match_any", False) else 0) \
-            | (2 if params.get("approx", False) else 0)       # CV FLG_APPROX
+            | (2 if params.get("approx", False) else 0) \
+            | (4 if biome_y_mode(params) == "surface" else 0)  # (q504) at the cell's approx. surface
 
         # Sampling step: "1/4 (fast)" → scale=4, "1/1 (precise)" → scale=1
         blocks_scale = params.get("blocks_scale", "1/4 (fast)")
@@ -3215,6 +3836,10 @@ def _build_ssacond_array(conditions: List[dict], lib) -> Optional[object]:
         _fill_np(s.cn_ok_hi, params.get("ok_hi",[INT_MAX]*NP_MAX))
         _fill_np(s.cn_ex_lo, params.get("ex_lo",[INT_MIN]*NP_MAX))
         _fill_np(s.cn_ex_hi, params.get("ex_hi",[INT_MAX]*NP_MAX))
+        try:
+            s.cn_inv = int(params.get("cn_inv", 0) or 0)
+        except (TypeError, ValueError):
+            s.cn_inv = 0
         # ── Crunchiness ──
         if t == "crunchiness":
             # Climate: stored as int (NP_TEMPERATURE=0, NP_HUMIDITY=1,
@@ -3224,10 +3849,10 @@ def _build_ssacond_array(conditions: List[dict], lib) -> Optional[object]:
             except (TypeError, ValueError):
                 s.crunch_climate = 2
 
-            # Build octave mask. A: bits 0..5, B: bits 16..21
+            # Build octave mask. A: bits 0..8, B: bits 16..24 (18/12: 9 pairs, was 6)
             octs = params.get("octaves", {}) or {}
             mask = 0
-            for i in range(6):
+            for i in range(9):
                 if octs.get(f"{i}A"): mask |= (1 << i)
                 if octs.get(f"{i}B"): mask |= (1 << (16 + i))
             s.crunch_octave_mask = mask
@@ -3237,9 +3862,9 @@ def _build_ssacond_array(conditions: List[dict], lib) -> Optional[object]:
             # to the C engine, not "Equal" label.
             weighting = params.get("weighting", "Equal")
             custom_w = params.get("custom_weights", {}) or {}
-            weights = [0.0] * 12
+            weights = [0.0] * 18
             checked_slots = []
-            for i in range(6):
+            for i in range(9):
                 for sub_i, s_letter in enumerate("AB"):
                     slot = f"{i}{s_letter}"
                     if octs.get(slot):
@@ -3294,7 +3919,7 @@ def _build_ssacond_array(conditions: List[dict], lib) -> Optional[object]:
         else:
             s.crunch_climate     = 0
             s.crunch_octave_mask = 0
-            for i in range(12):
+            for i in range(18):
                 s.crunch_weights[i] = 0.0
             s.crunch_mode = 0
             s.crunch_threshold = 0.0
@@ -3327,6 +3952,12 @@ def _build_ssacond_array(conditions: List[dict], lib) -> Optional[object]:
             s.height_ymax   = 0.0
             s.height_invert = 0
 
+        if t == "difference":           # (q532) what, how the area is read, the bounds of the difference
+            lo, hi = difference_range(params)
+            s.climate_para = DIFF_WHAT.get(params.get("what", "height"), -1)
+            s.climate_mode = DIFF_STAT.get(params.get("stat", "mean"), 0)
+            s.climate_vmin, s.climate_vmax = max(lo, -1e30), min(hi, 1e30)
+
         # Locate climate center — coarse flood fill (01/10). Fields reused:
         # biome_scale = cell size in blocks, biome_min_size / biome_tolerance =
         # min / max region size in cells (0 = no max), min_count = 1 when the
@@ -3346,10 +3977,13 @@ def _build_ssacond_array(conditions: List[dict], lib) -> Optional[object]:
             except (TypeError, ValueError):
                 s.biome_tolerance = 0
             _me = int(s.cond_idx)
-            _kids = any(int(o.get("relative", 0) or 0) == _me for o in enabled)
+            _kids = any(int(o.get("relative", 0) or 0) == _me for o in enabled) or (
+                s.parent_idx and enabled[s.parent_idx - 1].get("type") == "distance")      # (q522)
             s.min_count = 1 if (_kids or params.get("_need_center")) else 0
             s.exclude = 0
             s.climate_mode = (4 if s.climate_vmin > -1e29 else 0) | (8 if s.climate_vmax < 1e29 else 0)
+            if params.get("clip") and s.biome_tolerance > 0:    # (18/12, ShowMe7) only inside the area
+                s.climate_mode |= 16
 
     return arr, n
 
@@ -3361,6 +3995,7 @@ def _build_ssacond_array(conditions: List[dict], lib) -> Optional[object]:
 def evaluate_seed(conditions: List[dict], seed: int, mc_version: int,
                    lib: CubiomesLib) -> Tuple[bool, str]:
     """Evaluate all enabled conditions for one seed (Python path)."""
+    conditions = for_version(conditions, mc_version)     # (q504)
     conditions = active_conditions(conditions)
     enabled_indices = list(range(len(conditions)))
     if not enabled_indices:
@@ -3576,7 +4211,7 @@ def _below_normal_priority():
 
 
 def _hybrid_loop(gpu_scan, cpu_test, warmup, seed_start, total, num_workers,
-                 stop_event, on_progress, gpu_chunk=1 << 17, cpu_chunk=1 << 14):
+                 stop_event, on_progress, gpu_chunk=1 << 17, cpu_chunk=1 << 18):
     """Adaptive CPU+GPU co-processing over one seed range (work-stealing).
 
     A single GPU thread pulls big chunks, runs the FP32 prefilter, and pushes the
@@ -3594,8 +4229,12 @@ def _hybrid_loop(gpu_scan, cpu_test, warmup, seed_start, total, num_workers,
     changes. The GPU thread never validates, so it stays ~100% busy; the only hot
     CPU threads are the `num_workers` validators (ed's 12-thread CPU rule). If the
     GPU fails mid-run, its current chunk is handed to the CPU and the CPU workers
-    finish the whole range -> still correct, just CPU-speed."""
+    finish the whole range -> still correct, just CPU-speed.
+    cpu_test.raw (optional): the test for the raw pieces (never seen by the GPU).
+    cpu_chunk: the largest raw piece (they adapt to ~0.3 s). (q514) 16 384 was a few ms
+    for a cheap session: thousands of pieces a second, each with its share of Python."""
     import threading, queue as _q, concurrent.futures as _cf
+    raw_test = getattr(cpu_test, "raw", None) or cpu_test
     warmup()                       # build g_child_order single-threaded (then thread-safe)
     # Pause / Resume (08/10): a chunk counts once ALL its seeds are checked (its
     # GPU survivors validated, or its raw seeds full-tested) without a Stop in
@@ -3701,14 +4340,14 @@ def _hybrid_loop(gpu_scan, cpu_test, warmup, seed_start, total, num_workers,
 
     vcost = {"piece": 64}                          # survivors per validation piece (~0.3 s)
 
-    def _safe_test(item):                          # a bad chunk must not kill a validator
+    def _safe_test(item, test=cpu_test):           # a bad chunk must not kill a validator
         if isinstance(item, tuple):                # (survivors, [pieces left, chunk size])
             seeds, rec = item
         else:
             seeds, rec = item, None
         _t = _time.perf_counter()
         try:                                       # (would shrink the pool & could stall
-            cpu_test(seeds)                        # the GPU on a full queue in long runs)
+            test(seeds)                            # the GPU on a full queue in long runs)
         except Exception:
             import traceback; traceback.print_exc()
         _d = _time.perf_counter() - _t
@@ -3754,7 +4393,7 @@ def _hybrid_loop(gpu_scan, cpu_test, warmup, seed_start, total, num_workers,
             c = _take(csz)                         # else: full-test a raw chunk
             if c is not None:
                 _t0 = _time.perf_counter()
-                _safe_test(_seed_arange(c[0], c[1]))
+                _safe_test(_seed_arange(c[0], c[1]), raw_test)
                 _dt = _time.perf_counter() - _t0
                 if _dt < 0.15 and csz < int(cpu_chunk):
                     csz *= 2
@@ -3806,6 +4445,27 @@ _NATIVE_OLD_MSG = ("the native engine (libcubiomes) is older than SSA's code: se
                    "and without the GPU — rebuild it: py tools/build_native.py --cubiomes, then restart SSA")
 _NATIVE = {"problem": None}            # None: not checked yet, "": fine, else the message
 _SAID = set()                           # messages already printed once
+
+
+def max_conds(lib=None):
+    """(q523) How many active conditions the native engine takes (128 before q523)."""
+    try:
+        if lib is None:
+            from cubiomes_wrap import CubiomesLib
+            lib = CubiomesLib()._lib
+        return int(lib.ssa_max_conds())
+    except Exception:
+        return 128
+
+
+def too_many_conditions(conditions):
+    """(q523) '' or why this session runs in Python: more conditions than the native engine takes."""
+    n, top = len(active_conditions(conditions)), max_conds()
+    if n <= top:
+        return ""
+    return (f"{n} active conditions, the native engine takes {top}: this search runs in Python, much slower and "
+            "without the GPU" + (" — rebuild it for 256: py tools/build_native.py --cubiomes, then restart SSA"
+                                 if top < 256 and n <= 256 else " — a Ring counts for one condition"))
 
 
 def native_problem():
@@ -4521,7 +5181,9 @@ def _run_biome_filter_gpu_search(enabled, fcond, seed_start, seed_count, mc_vers
     xs = _np.ascontiguousarray(_np.repeat(_np.arange(rx1, rx1 + rw, dtype=_np.int32), rh))
     zs = _np.ascontiguousarray(_np.tile(_np.arange(rz1, rz1 + rh, dtype=_np.int32), rw))
     # y EXACTLY as the C biome_filter handler: r.y = biome_y >> 2 at scale 4
-    y4 = int(params.get("y", 256)) >> 2
+    if biome_y_mode(params) == "surface":     # (q504) a Y per cell: the CPU engine only
+        return _gpu_decline("its Y is « Surface » (a height per cell: CPU only)")
+    y4 = biome_y_of(params) >> 2
 
     raw = lib._lib
     res = _build_ssacond_array(enabled, raw)
@@ -4660,7 +5322,9 @@ def _run_biome_center_gpu_search(enabled, ccond, seed_start, seed_count, mc_vers
         return _gpu_decline(f"its area ({rw}×{rh} cells of 4 blocks) is above the GPU grid limit")
     xs = _np.ascontiguousarray(_np.repeat(_np.arange(rx1, rx1 + rw, dtype=_np.int32), rh))
     zs = _np.ascontiguousarray(_np.tile(_np.arange(rz1, rz1 + rh, dtype=_np.int32), rw))
-    y4 = int(params.get("y", 256)) >> 2            # mirror C: r.y = biome_y >> 2 (scale 4)
+    if biome_y_mode(params) == "surface":     # (q504) a Y per cell: the CPU engine only
+        return _gpu_decline("its Y is « Surface » (a height per cell: CPU only)")
+    y4 = biome_y_of(params) >> 2                   # mirror C: r.y = biome_y >> 2 (scale 4)
 
     raw = lib._lib
     res = _build_ssacond_array(enabled, raw)
@@ -5522,6 +6186,7 @@ def evaluate_session(conditions, seed_start, seed_count, mc_version, num_workers
     """The search. options (08/10, "48-bit family"): hide_sisters = one seed per
     family; struct_only = the structure seed alone decides. A nested call (an
     engine running part of a session) keeps the options of the outer one."""
+    conditions = for_version(conditions, mc_version)     # (q504) biomes of another version: left out
     depth = getattr(_OPT_TLS, "depth", 0)
     if depth == 0:
         _OPT_TLS.opts = dict(options or {})
@@ -5557,7 +6222,7 @@ def _evaluate_session_outer(conditions, seed_start, seed_count, mc_version, num_
     if on_profile is None or seed_list is not None:
         return _evaluate_session_impl(*args)
     n = len(active_conditions(conditions))
-    if n == 0 or n > 128:
+    if n == 0 or n > max_conds():
         return _evaluate_session_impl(*args)
     try:                        # a libcubiomes older than p101 has no counters: no
         if not hasattr(CubiomesLib()._lib, "ssa_test_seeds_batch_prof"):   # empty rows
@@ -5618,17 +6283,44 @@ def cost_order_wanted() -> bool:
         return True
 
 
+# (17/12) « parents first » (session_engine.c ssa_set_parents_first): with 2+ top-level conditions
+# that have children, the structure parents are tested alone before any subtree. Same seeds.
+PARENTS_FIRST = None
+
+
+def parents_first_wanted() -> bool:
+    if PARENTS_FIRST is not None:
+        return bool(PARENTS_FIRST)
+    try:
+        from qtui import prefs
+        return bool(prefs.get("parents_first"))
+    except Exception:
+        return True
+
+
 def apply_cost_order() -> bool:
-    """Gives the engine the order setting; False when its library is too old to know it."""
+    """Gives the engine the order settings; False when its library is too old to know it."""
     try:
         from cubiomes_wrap import get_lib
-        fn = getattr(get_lib()._lib, "ssa_set_cost_order", None)
+        lib = get_lib()._lib
+        fn = getattr(lib, "ssa_set_cost_order", None)
+        fp = getattr(lib, "ssa_set_parents_first", None)
     except Exception:
-        fn = None
+        fn = fp = None
+    if fp is not None:
+        fp(ctypes.c_int(1 if parents_first_wanted() else 0))
     if fn is None:
         return False
     fn(ctypes.c_int(1 if cost_order_wanted() else 0))
     return True
+
+
+def parents_first_supported() -> bool:
+    try:
+        from cubiomes_wrap import get_lib
+        return getattr(get_lib()._lib, "ssa_set_parents_first", None) is not None
+    except Exception:
+        return False
 
 
 def cost_order_supported() -> bool:
@@ -5650,7 +6342,7 @@ def _fam_opts(search_mode):
 
 _WHOLE_SEED_TYPES = {"precise_y", "height", "biome_filter", "biome_sample", "biome_center",
                      "climate_minmax", "climate_center", "crunchiness", "noise_sample",
-                     "nether_biomes", "spawn", "spawn116_preset", "mansion_spawn116_preset",
+                     "nether_biomes", "spawn", "spawn116_preset", "mansion_spawn116_preset", "difference",
                      "elytra_spawn_preset", "spawn_feature116", "dungeon_spawn116_preset",
                      "lavalake_spawn116_preset"}
 
@@ -5667,7 +6359,7 @@ def struct_only_blocker(conditions):
         act = [c for c in conditions if c.get("enabled", True)]
     for c in act:
         if c.get("type") in ("dungeon", "lava_lake"):
-            return "1.16 dungeons / lava lakes depend on the biomes (the whole seed)"
+            return "dungeons / lava lakes depend on the terrain (the whole seed)"
     for c in act:                     # (31/10) terrain / biomes / climate: the 64 bits
         if c.get("type") in _WHOLE_SEED_TYPES:
             return "Exact Y, Approx Y, biomes and climate depend on the whole seed (64 bits)"
@@ -6398,11 +7090,17 @@ def _evaluate_session_impl0(
                     _cc = _v_arr[_pos]
                     if int(_cc.ctype) != 19:
                         raise _GpuDecline("the crunchiness condition was not found in the C array")
-                    _ch = (ct.c_uint64 * 2)(); _ol = (ct.c_uint64 * 6)(); _oh = (ct.c_uint64 * 6)()
-                    _wa = (ct.c_float * 6)(); _wb = (ct.c_float * 6)()
+                    _ch = (ct.c_uint64 * 2)(); _ol = (ct.c_uint64 * 9)(); _oh = (ct.c_uint64 * 9)()
+                    _wa = (ct.c_float * 9)(); _wb = (ct.c_float * 9)()
                     _kp = _raw_v.ssa_crunch_gpu_params(
                         int(_cc.crunch_climate), int(_v_large), int(_cc.crunch_octave_mask),
-                        _cc.crunch_weights, _ch, _ol, _oh, _wa, _wb, 6)
+                        _cc.crunch_weights, _ch, _ol, _oh, _wa, _wb, 9)
+                    _gpu_p = _gc.crunch_max_pairs()     # (18/12) 6 with a CUDA library built before
+                    if _kp > _gpu_p:
+                        if any(_wa[i] or _wb[i] for i in range(_gpu_p, _kp)):
+                            raise _GpuDecline("octaves 6A-8B need the rebuilt GPU library "
+                                              "(py tools/build_native.py --unit gaider_cuda)")
+                        _kp = _gpu_p
                     return dict(clim_hash=(_ch[0], _ch[1]), oct_lo=list(_ol[:_kp]),
                                 oct_hi=list(_oh[:_kp]), w_a=list(_wa[:_kp]), w_b=list(_wb[:_kp]),
                                 threshold=float(_cc.crunch_threshold),
@@ -6514,6 +7212,12 @@ def _evaluate_session_impl0(
                                 break
                             with _emit_lock:
                                 on_match(int(out[k]), "")
+
+                    # (q514) the pieces the CPU threads take themselves were never scanned on the
+                    # GPU: straight to the full test. Looking each of their seeds up in _cand held
+                    # Python ~2 ms per 16 384 seeds, one thread at a time: 22 threads queued behind
+                    # it, CPU and GPU idle, the window frozen (Ed 22/12, Cherry_crater_spawn_v1)
+                    _validate.raw = _validate_c
 
                 if on_mode is not None:
                     try: on_mode(3)            # 3 = GPU (CUDA) + C validation
